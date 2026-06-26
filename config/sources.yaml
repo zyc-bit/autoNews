@@ -1,0 +1,16 @@
+rss:
+  - name: arXiv cs.AI
+    url: https://export.arxiv.org/rss/cs.AI
+    source_type: arxiv
+  - name: arXiv cs.LG
+    url: https://export.arxiv.org/rss/cs.LG
+    source_type: arxiv
+  - name: arXiv q-bio
+    url: https://export.arxiv.org/rss/q-bio
+    source_type: arxiv
+  - name: Nature Machine Intelligence
+    url: https://www.nature.com/natmachintell.rss
+    source_type: rss
+  - name: DeepMind Blog
+    url: https://deepmind.google/discover/blog/rss.xml
+    source_type: rss

@@ -1,0 +1,99 @@
+topics:
+  - id: ai4s
+    name: AI for Science
+    description: AI systems used to accelerate scientific modeling, simulation, experiment design, and discovery.
+    keywords:
+      - AI for science
+      - scientific machine learning
+      - foundation model for science
+      - molecular discovery
+      - protein design
+      - materials discovery
+      - climate model
+      - differentiable simulation
+      - automated laboratory
+      - neural operator
+    negative_keywords:
+      - tutorial
+      - workshop
+      - course
+      - opinion
+      - survey only
+    source_weights:
+      arxiv: 1.15
+      openalex: 1.05
+      semantic_scholar: 1.05
+      rss: 0.90
+    min_score: 0.48
+  - id: agi
+    name: AGI and Agentic Systems
+    description: General intelligence, reasoning, autonomous agents, tool use, alignment, and scalable evaluation.
+    keywords:
+      - artificial general intelligence
+      - AGI
+      - autonomous agent
+      - tool use
+      - reasoning model
+      - planning
+      - alignment
+      - scalable oversight
+      - world model
+      - multimodal agent
+    negative_keywords:
+      - crypto
+      - marketing
+      - prompt list
+      - beginner guide
+    source_weights:
+      arxiv: 1.10
+      openalex: 1.00
+      semantic_scholar: 1.00
+      rss: 0.95
+    min_score: 0.50
+  - id: scientific_discovery
+    name: Automated Scientific Discovery
+    description: Closed-loop hypothesis generation, experiment planning, literature mining, and discovery agents.
+    keywords:
+      - scientific discovery
+      - hypothesis generation
+      - experiment planning
+      - closed-loop discovery
+      - literature-based discovery
+      - AI scientist
+      - lab automation
+      - active learning
+      - robotic scientist
+    negative_keywords:
+      - science fiction
+      - press roundup
+      - undergraduate
+    source_weights:
+      arxiv: 1.15
+      openalex: 1.05
+      semantic_scholar: 1.05
+      rss: 0.90
+    min_score: 0.48
+  - id: superintelligent_compute
+    name: Superintelligent Fusion Computing
+    description: Large-scale AI compute, neuromorphic or hybrid systems, accelerated simulation, and AI-compute co-design.
+    keywords:
+      - superintelligence
+      - AI compute
+      - fusion computing
+      - neuromorphic
+      - wafer-scale
+      - optical computing
+      - quantum machine learning
+      - accelerator
+      - energy efficient AI
+      - distributed training
+    negative_keywords:
+      - gaming benchmark
+      - stock price
+      - consumer GPU sale
+    source_weights:
+      arxiv: 1.05
+      openalex: 1.00
+      semantic_scholar: 1.00
+      rss: 0.95
+    min_score: 0.50
