@@ -14,6 +14,9 @@ export type Item = {
   rank: number | null;
   title: string;
   summary: string | null;
+  title_zh: string | null;
+  summary_zh: string | null;
+  category: string | null;
   url: string;
   source: string | null;
   source_type: string | null;

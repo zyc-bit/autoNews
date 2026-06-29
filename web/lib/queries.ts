@@ -1,59 +1,32 @@
 import { getSupabase } from "./supabase";
 import type { Item, Run } from "./types";
 
-export type RunWithItems = { run: Run; items: Item[] };
-
-/** 最新一天的报告及其条目。 */
-export async function getLatestRun(): Promise<RunWithItems | null> {
-  const supabase = getSupabase();
-  if (!supabase) return null;
-  const { data: run, error } = await supabase
-    .from("runs")
-    .select("*")
-    .order("report_date", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (error || !run) return null;
-  const items = await getItemsForDate(run.report_date as string);
-  return { run: run as Run, items };
-}
-
-/** 指定日期（YYYY-MM-DD）的报告及其条目。 */
-export async function getRunByDate(date: string): Promise<RunWithItems | null> {
-  const supabase = getSupabase();
-  if (!supabase) return null;
-  const { data: run, error } = await supabase
-    .from("runs")
-    .select("*")
-    .eq("report_date", date)
-    .maybeSingle();
-  if (error || !run) return null;
-  const items = await getItemsForDate(date);
-  return { run: run as Run, items };
-}
-
-async function getItemsForDate(date: string): Promise<Item[]> {
+/** 跨天信号流：最近 days 天的所有条目，最新在前。 */
+export async function listSignals(days = 60): Promise<Item[]> {
   const supabase = getSupabase();
   if (!supabase) return [];
+  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
   const { data, error } = await supabase
     .from("items")
     .select("*")
-    .eq("report_date", date)
+    .gte("report_date", since)
+    .order("report_date", { ascending: false })
     .order("rank", { ascending: true, nullsFirst: false })
     .order("total_score", { ascending: false });
   if (error || !data) return [];
   return data as Item[];
 }
 
-/** 所有有报告的日期，最新在前。 */
-export async function listRunDates(limit = 90): Promise<string[]> {
+/** 最新一天的速递（顶部摘要卡用）。 */
+export async function getLatestBrief(): Promise<Run | null> {
   const supabase = getSupabase();
-  if (!supabase) return [];
+  if (!supabase) return null;
   const { data, error } = await supabase
     .from("runs")
-    .select("report_date")
+    .select("*")
     .order("report_date", { ascending: false })
-    .limit(limit);
-  if (error || !data) return [];
-  return data.map((r) => r.report_date as string);
+    .limit(1)
+    .maybeSingle();
+  if (error || !data) return null;
+  return data as Run;
 }

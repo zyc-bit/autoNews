@@ -1,28 +1,43 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { getLatestRun, type RunWithItems } from "@/lib/queries";
-import RunView from "@/components/RunView";
-import EmptyState from "@/components/EmptyState";
+import { useEffect, useMemo, useState } from "react";
+import type { Item, Run } from "@/lib/types";
+import { listSignals, getLatestBrief } from "@/lib/queries";
+import SignalList from "@/components/SignalList";
+import SignalDetail from "@/components/SignalDetail";
 import Loading from "@/components/Loading";
+import EmptyState from "@/components/EmptyState";
 
 export default function Home() {
-  const [data, setData] = useState<RunWithItems | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [signals, setSignals] = useState<Item[] | null>(null);
+  const [brief, setBrief] = useState<Run | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    getLatestRun().then((d) => {
+    Promise.all([listSignals(), getLatestBrief()]).then(([s, b]) => {
       if (!active) return;
-      setData(d);
-      setLoading(false);
+      setSignals(s);
+      setBrief(b);
+      if (s.length > 0) setSelectedId(s[0].id);
     });
     return () => {
       active = false;
     };
   }, []);
 
-  if (loading) return <Loading />;
-  if (!data) return <EmptyState />;
-  return <RunView run={data.run} items={data.items} />;
+  const selected = useMemo(
+    () => signals?.find((s) => s.id === selectedId) ?? null,
+    [signals, selectedId],
+  );
+
+  if (signals === null) return <Loading />;
+  if (signals.length === 0) return <EmptyState />;
+
+  return (
+    <div className="md:flex md:h-full">
+      <SignalList signals={signals} brief={brief} selectedId={selectedId} onSelect={setSelectedId} />
+      <SignalDetail item={selected} />
+    </div>
+  );
 }
