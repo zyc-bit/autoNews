@@ -1,13 +1,22 @@
+"use client";
+
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { listRunDates } from "@/lib/queries";
 import { formatDate } from "@/lib/format";
 import EmptyState from "@/components/EmptyState";
+import Loading from "@/components/Loading";
 
-export const revalidate = 600;
+export default function ArchivePage() {
+  const [dates, setDates] = useState<string[] | null>(null);
 
-export default async function ArchivePage() {
-  const dates = await listRunDates();
+  useEffect(() => {
+    listRunDates().then(setDates);
+  }, []);
+
+  if (dates === null) return <Loading />;
   if (dates.length === 0) return <EmptyState />;
+
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-bold tracking-tight">历史</h1>
@@ -15,7 +24,7 @@ export default async function ArchivePage() {
         {dates.map((d) => (
           <li key={d}>
             <Link
-              href={`/daily/${d}`}
+              href={`/daily?date=${d}`}
               className="flex items-center justify-between py-3 text-sm hover:text-blue-600"
             >
               <span>{formatDate(d)}</span>

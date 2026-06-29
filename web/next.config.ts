@@ -1,7 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // 暂未引入 ESLint 配置，避免 build 因缺少 eslint 而中断。
+  // 静态导出到 out/，适配 Cloudflare Pages（纯静态托管）。
+  output: "export",
+  images: { unoptimized: true },
   eslint: { ignoreDuringBuilds: true },
 };
 
