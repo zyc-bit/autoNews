@@ -11,3 +11,7 @@ class MissingAnthropicConfig(AutoNewsError):
 
 class ConfigError(AutoNewsError):
     """Raised when project configuration is invalid."""
+
+
+class SupabaseError(AutoNewsError):
+    """Raised when mirroring a run into Supabase fails."""

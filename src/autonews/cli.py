@@ -61,6 +61,12 @@ def run(
         console.print(f"Markdown: {run_result.paths.markdown}")
         console.print(f"JSON: {run_result.paths.json}")
     console.print(f"Items: {len(run_result.items)}")
+    if run_result.metadata.get("supabase") == "synced":
+        console.print("[green]Supabase: synced.[/green]")
+    elif "supabase_error" in run_result.metadata:
+        console.print(
+            f"[yellow]Supabase sync failed:[/yellow] {run_result.metadata['supabase_error']}"
+        )
 
 
 @app.command("report")

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 
+import httpx
+
 from autonews.claude import ClaudeNewsOrchestrator
+from autonews.exceptions import SupabaseError
 from autonews.fetchers import fetch_all_sources
 from autonews.models import NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.render import render_report, rerender_run
@@ -17,10 +21,13 @@ from autonews.storage import (
     load_seen_keys,
     save_items,
     save_run,
+    save_run_supabase,
     write_run_files,
 )
 from autonews.timeutils import parse_duration
 from autonews.topics import TopicsConfig
+
+logger = logging.getLogger(__name__)
 
 
 def sample_records(now: datetime | None = None) -> list[SourceRecord]:
@@ -140,6 +147,18 @@ async def run_news_workflow(
     await save_items(settings.database_path, items)
     run = write_run_files(run, settings.output_dir)
     await save_run(settings.database_path, run)
+    if not dry_run and settings.supabase_url and settings.supabase_service_role_key:
+        try:
+            await save_run_supabase(
+                run,
+                base_url=settings.supabase_url,
+                service_role_key=settings.supabase_service_role_key,
+            )
+            run.metadata["supabase"] = "synced"
+        except (SupabaseError, httpx.HTTPError) as exc:
+            # Best-effort mirror: local SQLite + report files already saved.
+            logger.warning("Supabase sync failed (local copy saved): %s", exc)
+            run.metadata["supabase_error"] = str(exc)
     return run
 
 

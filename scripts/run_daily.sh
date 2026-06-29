@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+#
+# autoNews 每日运行包装脚本（供本地 cron 调用）。
+# cron 的环境非常精简（PATH 短、不加载 shell profile、工作目录是 $HOME），
+# 因此这里显式设置 PATH、cd 到项目根，并加上加锁、超时与按天日志。
+#
+# 手动测试： scripts/run_daily.sh run --dry-run
+# 正常每日： scripts/run_daily.sh            （等价于 run --since 24h --limit 30）
+
+set -uo pipefail
+
+# 1) 先把 PATH 设好（必须在调用任何外部命令之前；cron 下 PATH 可能近乎为空）
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+# 2) 定位项目根（脚本所在目录的上一级）并切换过去
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+cd "$PROJECT_DIR" || { echo "cannot cd to $PROJECT_DIR" >&2; exit 1; }
+
+# 3) 日志：.runtime/logs/run-YYYY-MM-DD.log
+LOG_DIR="$PROJECT_DIR/.runtime/logs"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/run-$(date +%Y-%m-%d).log"
+
+# 4) 运行参数：默认抓取近 24h、最多 30 条；命令行可覆盖（便于手动 dry-run 测试）
+if [ "$#" -gt 0 ]; then
+  ARGS=("$@")
+else
+  ARGS=(run --since 24h --limit 30)
+fi
+
+# 5) flock 防止与上一次尚未结束的运行重叠
+exec 9>"$PROJECT_DIR/.runtime/cron.lock"
+if ! flock -n 9; then
+  echo "[$(date -Is)] previous run still active, skipping" >>"$LOG_FILE"
+  exit 0
+fi
+
+# 6) 执行（带超时，默认 30 分钟，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
+{
+  echo "[$(date -Is)] starting: uv run autonews ${ARGS[*]}  (cwd=$PROJECT_DIR)"
+  timeout "${AUTONEWS_TIMEOUT:-1800}" uv run autonews "${ARGS[@]}"
+  code=$?
+  echo "[$(date -Is)] finished exit=$code"
+  exit "$code"
+} >>"$LOG_FILE" 2>&1

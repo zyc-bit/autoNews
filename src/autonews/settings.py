@@ -20,6 +20,7 @@ ALLOWED_CLAUDE_ENV_KEYS = (
     "ANTHROPIC_MODEL",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_AGENT_SDK_CLIENT_APP",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
 )
 
 CLAUDE_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_")
@@ -40,6 +41,8 @@ class AppSettings(BaseSettings):
     database_path: Path = Field(default=Path(".runtime/autonews.sqlite3"))
     topics_path: Path = Field(default=Path("config/topics.yaml"))
     sources_path: Path = Field(default=Path("config/sources.yaml"))
+    supabase_url: str | None = None
+    supabase_service_role_key: str | None = None
 
     @field_validator(
         "output_dir",
@@ -59,6 +62,10 @@ class AppSettings(BaseSettings):
     @property
     def claude_config_dir(self) -> Path:
         return self.runtime_dir / "claude-config"
+
+    @property
+    def supabase_enabled(self) -> bool:
+        return bool(self.supabase_url and self.supabase_service_role_key)
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -109,6 +116,8 @@ def load_project_settings(
         ),
         topics_path=Path(raw_env.get("AUTO_NEWS_TOPICS_PATH") or "config/topics.yaml"),
         sources_path=Path(raw_env.get("AUTO_NEWS_SOURCES_PATH") or "config/sources.yaml"),
+        supabase_url=raw_env.get("SUPABASE_URL") or None,
+        supabase_service_role_key=raw_env.get("SUPABASE_SERVICE_ROLE_KEY") or None,
     )
 
 
@@ -126,6 +135,12 @@ def build_claude_env(settings: AppSettings) -> dict[str, str]:
         "ANTHROPIC_MODEL": settings.anthropic_model,
         "CLAUDE_CONFIG_DIR": str(settings.claude_config_dir),
         "CLAUDE_AGENT_SDK_CLIENT_APP": "autonews/0.1.0",
+        # Third-party / Bedrock-backed gateways reject the experimental
+        # anthropic-beta headers Claude Code attaches by default (e.g. the
+        # newer prompt-caching flag), returning "400 invalid beta flag".
+        # Disabling them keeps requests to the plain Messages format. Remove
+        # this line if you use the official Anthropic API and want those betas.
+        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
     if settings.anthropic_base_url:
         env["ANTHROPIC_BASE_URL"] = settings.anthropic_base_url

@@ -6,8 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import aiosqlite
+import httpx
 import orjson
 
+from autonews.exceptions import SupabaseError
 from autonews.models import CandidateItem, NewsRun, ReportPaths
 from autonews.scoring import item_keys_from_candidate
 
@@ -165,3 +167,95 @@ def load_run_json(output_dir: Path, date: str) -> NewsRun:
     path = output_dir / "data" / f"{date}.json"
     payload = orjson.loads(path.read_bytes())
     return NewsRun.model_validate(payload)
+
+
+def _supabase_run_row(run: NewsRun) -> dict[str, object]:
+    return {
+        "report_date": report_date(run),
+        "run_id": run.id,
+        "generated_at": run.generated_at.isoformat(),
+        "since": run.since,
+        "item_limit": run.limit,
+        "dry_run": run.dry_run,
+        "used_claude": run.used_claude,
+        "topics": run.topics,
+        "summary_markdown": run.markdown,
+        "metadata": run.metadata,
+    }
+
+
+def _supabase_item_row(item: CandidateItem, date: str, rank: int) -> dict[str, object]:
+    return {
+        "id": item.id,
+        "report_date": date,
+        "rank": rank,
+        "title": item.title,
+        "summary": item.summary,
+        "url": item.url,
+        "source": item.source,
+        "source_type": item.source_type,
+        "published_at": item.published_at.isoformat(),
+        "authors": item.authors,
+        "doi": item.doi,
+        "arxiv_id": item.arxiv_id,
+        "topic_ids": item.topic_ids,
+        "evidence_urls": item.evidence_urls,
+        "reasons": item.reasons,
+        "risk_flags": item.risk_flags,
+        "score": item.score.model_dump(),
+        "total_score": item.score.total,
+    }
+
+
+async def _post_rows(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    rows: list[dict[str, object]],
+) -> None:
+    response = await client.post(url, headers=headers, json=rows)
+    if response.is_error:
+        raise SupabaseError(
+            f"upsert failed ({response.status_code}) at {url}: {response.text[:500]}"
+        )
+
+
+async def save_run_supabase(
+    run: NewsRun,
+    *,
+    base_url: str,
+    service_role_key: str,
+    client: httpx.AsyncClient | None = None,
+    timeout: float = 30.0,
+) -> None:
+    """Mirror a run into Supabase via PostgREST upsert (runs first, then items).
+
+    Uses the service_role key, which bypasses RLS — call this server-side only,
+    never from the browser. Best-effort: the caller is expected to catch errors
+    so a Supabase outage never fails the local run.
+    """
+
+    rest_url = base_url.rstrip("/") + "/rest/v1"
+    headers = {
+        "apikey": service_role_key,
+        "Authorization": f"Bearer {service_role_key}",
+        "Content-Type": "application/json",
+        # merge-duplicates = upsert on primary key; return=minimal skips the body.
+        "Prefer": "resolution=merge-duplicates,return=minimal",
+    }
+    date = report_date(run)
+    run_row = _supabase_run_row(run)
+    item_rows = [
+        _supabase_item_row(item, date, rank) for rank, item in enumerate(run.items)
+    ]
+
+    owns_client = client is None
+    client = client or httpx.AsyncClient(timeout=timeout)
+    try:
+        # runs must be upserted before items (items.report_date references runs).
+        await _post_rows(client, f"{rest_url}/runs", headers, [run_row])
+        if item_rows:
+            await _post_rows(client, f"{rest_url}/items", headers, item_rows)
+    finally:
+        if owns_client:
+            await client.aclose()
