@@ -67,6 +67,9 @@ class CandidateItem(BaseModel):
     score: ScoreBreakdown = Field(default_factory=ScoreBreakdown)
     reasons: list[str] = Field(default_factory=list)
     risk_flags: list[str] = Field(default_factory=list)
+    title_zh: str | None = None
+    summary_zh: str | None = None
+    category: str | None = None
 
 
 class ReportPaths(BaseModel):

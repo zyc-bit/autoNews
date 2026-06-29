@@ -130,6 +130,17 @@ async def run_news_workflow(
         metadata["claude_risk_flags"] = "; ".join(
             str(flag) for flag in synthesis.get("risk_flags", [])
         )
+        zh_by_id = {
+            entry["id"]: entry
+            for entry in synthesis.get("items", [])
+            if isinstance(entry, dict) and entry.get("id")
+        }
+        for item in items:
+            entry = zh_by_id.get(item.id)
+            if entry:
+                item.title_zh = entry.get("title_zh") or None
+                item.summary_zh = entry.get("summary_zh") or None
+                item.category = entry.get("category") or None
         used_claude = True
 
     run = NewsRun(

@@ -202,6 +202,9 @@ def _supabase_item_row(item: CandidateItem, date: str, rank: int) -> dict[str, o
         "evidence_urls": item.evidence_urls,
         "reasons": item.reasons,
         "risk_flags": item.risk_flags,
+        "title_zh": item.title_zh,
+        "summary_zh": item.summary_zh,
+        "category": item.category,
         "score": item.score.model_dump(),
         "total_score": item.score.total,
     }

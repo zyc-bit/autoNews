@@ -29,18 +29,41 @@ OUTPUT_FORMAT: dict[str, Any] = {
     "schema": {
         "type": "object",
         "additionalProperties": False,
-        "required": ["markdown", "selected_item_ids", "risk_flags"],
+        "required": ["markdown", "selected_item_ids", "risk_flags", "items"],
         "properties": {
             "markdown": {"type": "string"},
             "selected_item_ids": {"type": "array", "items": {"type": "string"}},
             "risk_flags": {"type": "array", "items": {"type": "string"}},
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "title_zh", "summary_zh", "category"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "title_zh": {"type": "string"},
+                        "summary_zh": {"type": "string"},
+                        "category": {
+                            "type": "string",
+                            "enum": ["研究", "产品", "观点", "政策", "行业", "其他"],
+                        },
+                    },
+                },
+            },
         },
     },
 }
 
-SYSTEM_PROMPT = """You are autoNews, a careful frontier research brief agent.
-Prioritize primary sources and academic evidence. Be concise, mark uncertainty, and
-do not overclaim. Return only the requested structured output."""
+SYSTEM_PROMPT = """You are autoNews, a careful frontier research brief agent writing for
+Chinese-speaking researchers. Prioritize primary sources and academic evidence. Be concise,
+mark uncertainty, and do not overclaim.
+
+Write all prose in Simplified Chinese, but KEEP technical and academic terms in their original
+English: model names, method names, datasets, metrics, and proper nouns (e.g. Transformer, RLHF,
+diffusion, arXiv, Claude, GPT, DINOv2). Do not translate those.
+
+Return only the requested structured output."""
 
 
 def build_agents(model: str | None = None) -> dict[str, AgentDefinition]:
@@ -179,8 +202,14 @@ class ClaudeNewsOrchestrator:
         }
         return (
             "Create a frontier news digest from these pre-scored candidates. "
-            "You may call the autoNews MCP tools for verification if needed. "
-            "Keep the Markdown compact, evidence-led, and explicit about risks.\n\n"
+            "You may call the autoNews MCP tools for verification if needed.\n\n"
+            "Output requirements:\n"
+            "- `markdown`: a compact, evidence-led brief written in Simplified Chinese; "
+            "keep academic/technical terms and proper nouns in English.\n"
+            "- `items`: for EACH id kept in `selected_item_ids`, return an object with `id`, "
+            "`title_zh` (a concise Chinese headline), `summary_zh` (2-3 Chinese sentences), and "
+            "`category` (exactly one of 研究/产品/观点/政策/行业/其他). Keep technical terms in English.\n"
+            "- `risk_flags`: be explicit about uncertainty or weak evidence.\n\n"
             + orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8")
         )
 
