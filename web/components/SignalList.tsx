@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { Item, Run } from "@/lib/types";
+import type { ItemSummary, Run } from "@/lib/types";
 import { recencyBucket, BUCKETS } from "@/lib/format";
 import BriefCard from "./BriefCard";
 import SignalRow from "./SignalRow";
@@ -14,7 +14,7 @@ export default function SignalList({
   selectedId,
   onSelect,
 }: {
-  signals: Item[];
+  signals: ItemSummary[];
   brief: Run | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
@@ -36,7 +36,7 @@ export default function SignalList({
   );
 
   const groups = useMemo(() => {
-    const m: Record<string, Item[]> = {};
+    const m: Record<string, ItemSummary[]> = {};
     for (const s of filtered) {
       const b = recencyBucket(s.report_date);
       (m[b] ||= []).push(s);

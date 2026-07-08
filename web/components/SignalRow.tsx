@@ -1,4 +1,4 @@
-import type { Item } from "@/lib/types";
+import type { ItemSummary } from "@/lib/types";
 import { relativeTime } from "@/lib/format";
 
 export default function SignalRow({
@@ -6,7 +6,7 @@ export default function SignalRow({
   active,
   onSelect,
 }: {
-  item: Item;
+  item: ItemSummary;
   active: boolean;
   onSelect: (id: string) => void;
 }) {

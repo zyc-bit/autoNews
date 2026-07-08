@@ -1,11 +1,18 @@
 "use client";
 
 import { useState } from "react";
-import type { Item } from "@/lib/types";
+import type { ItemView } from "@/lib/types";
 import { formatDate } from "@/lib/format";
 import Markdown from "./Markdown";
 
-export default function SignalDetail({ item }: { item: Item | null }) {
+/** item 可能只含列表轻量字段（详情请求还在路上，bodyLoading=true），全字段到位后自动补全。 */
+export default function SignalDetail({
+  item,
+  bodyLoading = false,
+}: {
+  item: ItemView | null;
+  bodyLoading?: boolean;
+}) {
   const [lang, setLang] = useState<"zh" | "en">("zh");
 
   if (!item) {
@@ -79,11 +86,13 @@ export default function SignalDetail({ item }: { item: Item | null }) {
           <div className="prose prose-slate max-w-none dark:prose-invert">
             <p>{summary}</p>
           </div>
+        ) : bodyLoading ? (
+          <p className="text-sm text-slate-400">正文加载中…</p>
         ) : (
           <p className="text-sm text-slate-400">暂无正文。</p>
         )}
 
-        {isZh && !body && summary && (
+        {isZh && !body && summary && !bodyLoading && (
           <p className="mt-3 text-xs text-slate-400">
             （这条暂未生成深度解读，先显示摘要；下次运行会补全 top 信号的正文）
           </p>

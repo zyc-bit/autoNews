@@ -34,6 +34,27 @@ export type Item = {
   created_at: string; // 精确时刻（timestamptz）
 };
 
+// 列表查询只取这些轻量列（body_zh / summary / reasons 等大字段选中后由 getSignal 按需取）。
+// 数组与 ItemSummary 通过 (typeof ...)[number] 保持同步，增删列改这里即可。
+export const ITEM_SUMMARY_COLUMNS = [
+  "id",
+  "report_date",
+  "title",
+  "title_zh",
+  "summary_zh",
+  "category",
+  "url",
+  "source",
+  "published_at",
+  "created_at",
+  "total_score",
+] as const;
+
+export type ItemSummary = Pick<Item, (typeof ITEM_SUMMARY_COLUMNS)[number]>;
+
+/** 详情视图：列表已有的轻量字段 + 按需加载的全字段（未加载完成时缺省）。 */
+export type ItemView = ItemSummary & Partial<Item>;
+
 export type Run = {
   report_date: string; // 纯日历日 YYYY-MM-DD（date）：显示用 formatDate，不做时区偏移
   run_id: string;
