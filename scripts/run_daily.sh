@@ -36,10 +36,10 @@ if ! flock -n 9; then
   exit 0
 fi
 
-# 6) 执行（带超时，默认 30 分钟，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
+# 6) 执行（带超时，默认 6 小时，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
 {
   echo "[$(date -Is)] starting: uv run autonews ${ARGS[*]}  (cwd=$PROJECT_DIR)"
-  timeout "${AUTONEWS_TIMEOUT:-1800}" uv run autonews "${ARGS[@]}"
+  timeout "${AUTONEWS_TIMEOUT:-21600}" uv run autonews "${ARGS[@]}"
   code=$?
   echo "[$(date -Is)] finished exit=$code"
   exit "$code"

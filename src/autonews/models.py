@@ -8,6 +8,14 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
+PRIVATE_METADATA_KEYS = {
+    "ai_provider",
+    "agent_selected_item_ids",
+    "agent_risk_flags",
+    "openai_selected_item_ids",
+    "openai_risk_flags",
+}
+
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
@@ -70,6 +78,7 @@ class CandidateItem(BaseModel):
     title_zh: str | None = None
     summary_zh: str | None = None
     category: str | None = None
+    body_zh: str | None = None
 
 
 class ReportPaths(BaseModel):
@@ -83,9 +92,13 @@ class NewsRun(BaseModel):
     since: str
     limit: int
     dry_run: bool = False
-    used_claude: bool = False
     topics: list[str] = Field(default_factory=list)
     items: list[CandidateItem] = Field(default_factory=list)
     markdown: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
     paths: ReportPaths | None = None
+
+    @field_validator("metadata", mode="after")
+    @classmethod
+    def remove_private_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return {key: item for key, item in value.items() if key not in PRIVATE_METADATA_KEYS}

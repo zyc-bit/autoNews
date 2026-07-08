@@ -5,8 +5,8 @@ class AutoNewsError(RuntimeError):
     """Base exception for user-facing workflow errors."""
 
 
-class MissingAnthropicConfig(AutoNewsError):
-    """Raised when a Claude operation lacks project-local credentials."""
+class MissingOpenAIConfig(AutoNewsError):
+    """Raised when an OpenAI operation lacks project-local credentials."""
 
 
 class ConfigError(AutoNewsError):

@@ -14,3 +14,28 @@ rss:
   - name: DeepMind Blog
     url: https://deepmind.google/discover/blog/rss.xml
     source_type: rss
+  # Industry and lab blogs.
+  - name: Anthropic News
+    url: https://www.anthropic.com/news
+    source_type: anthropic_news
+  - name: OpenAI News
+    url: https://openai.com/news/rss.xml
+    source_type: rss
+  - name: Google Research Blog
+    url: https://research.google/blog/rss/
+    source_type: rss
+  - name: Google AI Blog
+    url: https://blog.google/technology/ai/rss/
+    source_type: rss
+  - name: Microsoft Research Blog
+    url: https://www.microsoft.com/en-us/research/feed/
+    source_type: rss
+  - name: NVIDIA Developer Blog
+    url: https://developer.nvidia.com/blog/feed/
+    source_type: rss
+  - name: Hugging Face Blog
+    url: https://huggingface.co/blog/feed.xml
+    source_type: rss
+  - name: Cohere Blog
+    url: https://cohere.com/blog/rss.xml
+    source_type: rss

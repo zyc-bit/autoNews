@@ -28,7 +28,6 @@ def render_report(
     since: str,
     items: list[CandidateItem],
     topic_names: dict[str, str],
-    used_claude: bool,
     dry_run: bool,
     metadata: dict[str, object] | None = None,
 ) -> str:
@@ -38,7 +37,7 @@ def render_report(
         "",
         f"Generated: {date}",
         f"Window: last {since}",
-        f"Mode: {'dry-run sample' if dry_run else 'live'}; Claude synthesis: {'yes' if used_claude else 'no'}",
+        f"Mode: {'dry-run sample' if dry_run else 'live'}",
         "",
         "## Executive Picks",
         "",
@@ -52,9 +51,11 @@ def render_report(
         )
     for index, item in enumerate(items, start=1):
         topics = ", ".join(topic_names.get(topic_id, topic_id) for topic_id in item.topic_ids)
+        title = item.title_zh or item.title
+        summary = item.summary_zh or item.summary
         lines.extend(
             [
-                f"### {index}. [{item.title}]({item.url})",
+                f"### {index}. [{title}]({item.url})",
                 "",
                 f"- Source: {item.source} ({item.source_type})",
                 f"- Published: {item.published_at.astimezone(UTC).date().isoformat()}",
@@ -64,8 +65,12 @@ def render_report(
                 "",
             ]
         )
-        if item.summary:
-            lines.extend([item.summary.strip(), ""])
+        if item.title_zh and item.title_zh != item.title:
+            lines.extend([f"Original title: {item.title}", ""])
+        if summary:
+            lines.extend([summary.strip(), ""])
+        if item.body_zh:
+            lines.extend(["#### Deep Dive", "", item.body_zh.strip(), ""])
         if item.reasons:
             lines.extend(["Why selected:", *[f"- {reason}" for reason in item.reasons], ""])
         if item.evidence_urls:
@@ -96,7 +101,6 @@ def rerender_run(run: NewsRun, topic_names: dict[str, str]) -> NewsRun:
         since=run.since,
         items=run.items,
         topic_names=topic_names,
-        used_claude=run.used_claude,
         dry_run=run.dry_run,
         metadata=run.metadata,
     )

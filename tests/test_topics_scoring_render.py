@@ -73,7 +73,6 @@ def test_render_markdown_contains_evidence(project_root):
         since="24h",
         items=[item],
         topic_names={topic.id: topic.name for topic in topics.topics},
-        used_claude=False,
         dry_run=True,
         metadata={"records_collected": 1},
     )

@@ -30,7 +30,6 @@ def _sample_run() -> NewsRun:
         generated_at=datetime(2026, 6, 25, 12, 0, tzinfo=UTC),
         since="24h",
         limit=5,
-        used_claude=True,
         topics=["ai4s"],
         items=[item],
         markdown="# Brief",
@@ -63,6 +62,7 @@ async def test_save_run_supabase_upserts_runs_then_items():
     assert run_row["report_date"] == "2026-06-25"
     assert run_row["item_limit"] == 5  # NewsRun.limit -> item_limit
     assert run_row["summary_markdown"] == "# Brief"
+    assert "used_ai" not in run_row
 
     item_row = captured[1][1][0]
     assert item_row["id"] == "item-1"

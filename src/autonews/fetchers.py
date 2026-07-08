@@ -7,7 +7,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 
 import feedparser
 import httpx
@@ -19,6 +19,7 @@ from autonews.topics import TopicConfig, build_topic_query
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 OPENALEX_API_URL = "https://api.openalex.org/works"
 SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
+ANTHROPIC_NEWS_URL = "https://www.anthropic.com/news"
 
 
 def _entry_datetime(entry: Any) -> datetime:
@@ -43,6 +44,29 @@ def _clean_text(value: str | None) -> str:
     stripped = re.sub(r"<[^>]+>", " ", value)
     stripped = html.unescape(stripped)
     return re.sub(r"\s+", " ", stripped).strip()
+
+
+def _parse_anthropic_date(value: str, fallback: datetime) -> datetime:
+    cleaned = _clean_text(value)
+    for fmt in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return fallback
+
+
+def _first_clean_match(pattern: str, text: str) -> str:
+    match = re.search(pattern, text, flags=re.I | re.S)
+    return _clean_text(match.group(1)) if match else ""
+
+
+def _summary_from_anthropic_block(block: str, title: str, date_text: str) -> str:
+    for match in re.finditer(r"<p[^>]*>(.*?)</p>", block, flags=re.I | re.S):
+        summary = _clean_text(match.group(1))
+        if summary and summary not in {title, date_text}:
+            return summary
+    return ""
 
 
 def _abstract_from_openalex(value: Any) -> str:
@@ -105,6 +129,72 @@ async def fetch_rss_source(
         if record.published_at >= since:
             records.append(record)
     return records
+
+
+def parse_anthropic_news_records(
+    html_text: str,
+    *,
+    source_name: str = "Anthropic News",
+    since: datetime | None = None,
+    limit: int = 50,
+) -> list[SourceRecord]:
+    """Parse Anthropic's official news page into source records."""
+
+    cutoff = since or datetime.min.replace(tzinfo=UTC)
+    records: list[SourceRecord] = []
+    seen_urls: set[str] = set()
+    pattern = r'(<a\s+[^>]*href=["\'](?P<href>/news/[^"\']+)["\'][^>]*>.*?</a>)'
+    for match in re.finditer(pattern, html_text, flags=re.I | re.S):
+        if len(records) >= limit:
+            break
+        href = match.group("href").rstrip("\\")
+        url = urljoin(ANTHROPIC_NEWS_URL, href)
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        block = match.group(1)
+        title = (
+            _first_clean_match(r'<h[1-6][^>]*class=["\'][^"\']*title[^"\']*["\'][^>]*>(.*?)</h[1-6]>', block)
+            or _first_clean_match(r'<[^>]+class=["\'][^"\']*__title[^"\']*["\'][^>]*>(.*?)</[^>]+>', block)
+            or _first_clean_match(r"<h[1-6][^>]*>(.*?)</h[1-6]>", block)
+        )
+        if not title:
+            continue
+        date_text = _first_clean_match(r"<time[^>]*>(.*?)</time>", block)
+        published_at = _parse_anthropic_date(date_text, utc_now())
+        if published_at < cutoff:
+            continue
+        summary = _summary_from_anthropic_block(block, title, date_text)
+        records.append(
+            SourceRecord(
+                id=stable_hash(url),
+                title=title,
+                summary=summary,
+                url=url,
+                source=source_name,
+                source_type="anthropic_news",
+                published_at=published_at,
+                metadata={"raw_date": date_text},
+            )
+        )
+    return records
+
+
+async def fetch_anthropic_news_source(
+    client: httpx.AsyncClient,
+    source: RssSource,
+    *,
+    since: datetime,
+    limit: int = 50,
+) -> list[SourceRecord]:
+    response = await client.get(source.url)
+    response.raise_for_status()
+    return parse_anthropic_news_records(
+        response.text,
+        source_name=source.name,
+        since=since,
+        limit=limit,
+    )
 
 
 async def search_arxiv(
@@ -269,7 +359,11 @@ async def fetch_all_sources(
 ) -> list[SourceRecord]:
     since = utc_now() - since_delta
     records: list[SourceRecord] = []
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        timeout=20.0,
+        follow_redirects=True,
+        trust_env=False,
+    ) as client:
         for topic in topics:
             for fetcher in (search_arxiv, search_openalex, search_semantic_scholar):
                 try:
@@ -280,6 +374,13 @@ async def fetch_all_sources(
                     continue
         for source in rss_sources:
             try:
+                if source.source_type == "anthropic_news":
+                    records.extend(
+                        await fetch_anthropic_news_source(
+                            client, source, since=since, limit=per_rss_limit
+                        )
+                    )
+                    continue
                 records.extend(
                     await fetch_rss_source(
                         client, source, since=since, limit=per_rss_limit

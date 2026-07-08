@@ -17,9 +17,8 @@ create table if not exists public.runs (
   since            text,                                   -- = NewsRun.since（如 "24h"）
   item_limit       int,                                    -- = NewsRun.limit（limit 是 SQL 保留字，改名）
   dry_run          boolean not null default false,
-  used_claude      boolean not null default false,
   topics           text[] not null default '{}',
-  summary_markdown text,                                   -- = NewsRun.markdown（Claude 综合的当日正文）
+  summary_markdown text,                                   -- = NewsRun.markdown（当日正文）
   metadata         jsonb not null default '{}'::jsonb,     -- = NewsRun.metadata
   created_at       timestamptz not null default now()
 );
@@ -44,9 +43,10 @@ create table if not exists public.items (
   evidence_urls text[] not null default '{}',              -- 可追溯证据链
   reasons       text[] not null default '{}',
   risk_flags    text[] not null default '{}',
-  title_zh      text,                                       -- Claude 中文化标题
-  summary_zh    text,                                       -- Claude 中文化摘要
+  title_zh      text,                                       -- 中文化标题
+  summary_zh    text,                                       -- 中文化摘要
   category      text,                                       -- 研究/产品/观点/政策/行业/其他
+  body_zh       text,                                       -- 中文深度博客正文（Markdown）
   score         jsonb  not null default '{}'::jsonb,        -- 完整 ScoreBreakdown
   total_score   numeric,                                   -- = score.total，冗余单列便于排序/筛选
   created_at    timestamptz not null default now()
@@ -58,6 +58,7 @@ create index if not exists items_total_score_idx on public.items (total_score de
 -- 为已存在的表补充中文化列（幂等；新建表时上面的 create table 已含这些列）
 alter table public.items add column if not exists title_zh   text;
 alter table public.items add column if not exists summary_zh text;
+alter table public.items add column if not exists body_zh    text;
 alter table public.items add column if not exists category   text;
 
 -- =====================================================================

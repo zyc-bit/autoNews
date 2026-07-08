@@ -45,7 +45,7 @@ export default function SignalList({
   }, [filtered]);
 
   return (
-    <div className="w-full border-b border-slate-200 md:h-full md:w-[420px] md:shrink-0 md:overflow-y-auto md:border-b-0 md:border-r dark:border-slate-800">
+    <div className="w-full border-b border-slate-200 md:h-full md:flex-1 md:overflow-y-auto md:border-b-0 md:border-r dark:border-slate-800">
       <div className="space-y-3 p-4">
         <BriefCard run={brief} />
         <input

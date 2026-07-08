@@ -177,7 +177,6 @@ def _supabase_run_row(run: NewsRun) -> dict[str, object]:
         "since": run.since,
         "item_limit": run.limit,
         "dry_run": run.dry_run,
-        "used_claude": run.used_claude,
         "topics": run.topics,
         "summary_markdown": run.markdown,
         "metadata": run.metadata,
@@ -205,6 +204,7 @@ def _supabase_item_row(item: CandidateItem, date: str, rank: int) -> dict[str, o
         "title_zh": item.title_zh,
         "summary_zh": item.summary_zh,
         "category": item.category,
+        "body_zh": item.body_zh,
         "score": item.score.model_dump(),
         "total_score": item.score.total,
     }
@@ -253,7 +253,7 @@ async def save_run_supabase(
     ]
 
     owns_client = client is None
-    client = client or httpx.AsyncClient(timeout=timeout)
+    client = client or httpx.AsyncClient(timeout=timeout, trust_env=False)
     try:
         # runs must be upserted before items (items.report_date references runs).
         await _post_rows(client, f"{rest_url}/runs", headers, [run_row])

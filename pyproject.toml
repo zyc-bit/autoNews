@@ -5,14 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "autonews"
 version = "0.1.0"
-description = "Academic-first frontier news workflow powered by Claude Agent SDK."
+description = "Academic-first frontier news workflow powered by agent SDKs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "aiosqlite>=0.20.0",
-  "claude-agent-sdk>=0.2.110",
   "feedparser>=6.0.11",
   "httpx>=0.28.0",
+  "openai-agents",
   "orjson>=3.10.0",
   "pydantic>=2.10.0",
   "pydantic-settings>=2.7.0",

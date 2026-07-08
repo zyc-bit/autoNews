@@ -11,7 +11,7 @@ from autonews.workflow import rerender_report_for_date, run_news_workflow
 
 @pytest.mark.asyncio
 async def test_dry_run_workflow_writes_report_without_key(project_root):
-    settings = load_project_settings(project_root, require_anthropic_key=False)
+    settings = load_project_settings(project_root, require_openai_key=False)
     topics = load_topics(settings.topics_path)
     sources = load_sources(settings.sources_path)
 
@@ -22,7 +22,7 @@ async def test_dry_run_workflow_writes_report_without_key(project_root):
         since="24h",
         limit=5,
         dry_run=True,
-        use_claude=False,
+        use_ai=False,
     )
 
     assert run.paths is not None
@@ -33,7 +33,7 @@ async def test_dry_run_workflow_writes_report_without_key(project_root):
 
 
 def test_rerender_report_for_date(project_root):
-    settings = load_project_settings(project_root, require_anthropic_key=False)
+    settings = load_project_settings(project_root, require_openai_key=False)
     topics = load_topics(settings.topics_path)
     sources = load_sources(settings.sources_path)
 
@@ -47,7 +47,7 @@ def test_rerender_report_for_date(project_root):
             since="24h",
             limit=5,
             dry_run=True,
-            use_claude=False,
+            use_ai=False,
         )
     )
     rerendered = rerender_report_for_date(

@@ -76,7 +76,11 @@ async def validate_sources_live(
 ) -> SourceValidationReport:
     report = validate_sources_config(config)
     issues = list(report.issues)
-    async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout_seconds,
+        follow_redirects=True,
+        trust_env=False,
+    ) as client:
         for source in config.rss:
             try:
                 response = await client.get(source.url)
