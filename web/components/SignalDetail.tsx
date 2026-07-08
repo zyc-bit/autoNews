@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ItemView } from "@/lib/types";
 import { formatDate } from "@/lib/format";
 import Markdown from "./Markdown";
@@ -14,6 +14,12 @@ export default function SignalDetail({
   bodyLoading?: boolean;
 }) {
   const [lang, setLang] = useState<"zh" | "en">("zh");
+  const scrollRef = useRef<HTMLElement>(null);
+
+  // 切换条目时回到顶部（否则缓存命中的条目会停留在上一条的滚动位置）。
+  useEffect(() => {
+    scrollRef.current?.scrollTo(0, 0);
+  }, [item?.id]);
 
   if (!item) {
     return (
@@ -35,7 +41,7 @@ export default function SignalDetail({
   const hasEn = Boolean(item.title || item.summary);
 
   return (
-    <article className="w-full overflow-y-auto p-6 md:h-full md:flex-[2] md:p-10">
+    <article ref={scrollRef} className="w-full overflow-y-auto p-6 md:h-full md:flex-[2] md:p-10">
       <div className="mx-auto max-w-3xl">
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
           {item.category && (
