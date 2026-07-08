@@ -54,8 +54,17 @@ export default function SignalDetail({
           {item.source && <span>{item.source}</span>}
           {item.published_at && <span>· {formatDate(item.published_at)}</span>}
           {score != null && (
-            <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-              评分 {score.toFixed(1)}
+            <span
+              className="flex items-center gap-1.5"
+              title="综合评分（0–1）：相关性 / 新颖性 / 可信度 / 影响力加权"
+            >
+              <span className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                <span
+                  className="block h-full rounded-full bg-indigo-500"
+                  style={{ width: `${Math.min(100, Math.max(0, score * 100))}%` }}
+                />
+              </span>
+              <span className="tabular-nums">{score.toFixed(2)}</span>
             </span>
           )}
           <span className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -96,7 +105,7 @@ export default function SignalDetail({
               </span>
             )}
             {topics.map((t) => (
-              <span key={t} className="text-blue-500">
+              <span key={t} className="text-indigo-500 dark:text-indigo-400">
                 #{t}
               </span>
             ))}
@@ -148,7 +157,7 @@ export default function SignalDetail({
                     href={u}
                     target="_blank"
                     rel="noreferrer"
-                    className="break-all text-blue-600 hover:underline"
+                    className="break-all text-indigo-600 hover:underline dark:text-indigo-400"
                   >
                     [{i + 1}] {u}
                   </a>
@@ -163,7 +172,7 @@ export default function SignalDetail({
             href={item.url}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center rounded-lg bg-slate-900 px-4 py-2 text-sm text-white hover:opacity-90 dark:bg-slate-100 dark:text-slate-900"
+            className="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white transition-colors hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-400"
           >
             阅读原文 →
           </a>

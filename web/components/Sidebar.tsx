@@ -13,13 +13,15 @@ export default function Sidebar({
   const itemCls = (active: boolean) =>
     `flex w-full items-center justify-between rounded-md px-3 py-2 text-left transition-colors ${
       active
-        ? "bg-slate-100 font-medium dark:bg-slate-800"
+        ? "bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300"
         : "text-slate-500 hover:bg-slate-100/70 dark:text-slate-400 dark:hover:bg-slate-800/50"
     }`;
   return (
     <aside className="hidden w-52 shrink-0 flex-col border-r border-slate-200 md:flex md:h-full dark:border-slate-800">
       <div className="px-4 py-4">
-        <div className="font-semibold">autoNews</div>
+        <div className="font-semibold">
+          auto<span className="text-indigo-600 dark:text-indigo-400">News</span>
+        </div>
         <div className="text-xs text-slate-400">前沿动态 · 可追溯</div>
       </div>
 

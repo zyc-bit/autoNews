@@ -135,7 +135,7 @@ export default function SignalList({
           onChange={(e) => setQuery(e.target.value)}
           placeholder="搜索信号…（按 / 聚焦）"
           aria-label="搜索信号"
-          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-slate-400 dark:border-slate-700 dark:bg-slate-900"
+          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none transition-shadow focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-indigo-600 dark:focus:ring-indigo-950"
         />
         <div className="flex flex-wrap gap-1.5">
           {categories.map(({ name, count }) => (
@@ -145,8 +145,8 @@ export default function SignalList({
               aria-pressed={category === name}
               className={`rounded-full px-2.5 py-1 text-xs transition-colors ${
                 category === name
-                  ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300"
+                  ? "bg-indigo-600 text-white dark:bg-indigo-500"
+                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
               }`}
             >
               {name} <span className="tabular-nums opacity-55">{count}</span>

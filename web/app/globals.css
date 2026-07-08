@@ -16,6 +16,20 @@
 body {
   background: var(--background);
   color: var(--foreground);
+  /* 显式中文字体栈：避免 Linux/Windows 上回退到观感很差的默认字体 */
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    sans-serif;
 }
 
 /* 细幽灵滚动条：默认低调，hover 时加深；替代浏览器默认的粗滚动条。 */
