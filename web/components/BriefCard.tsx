@@ -1,24 +1,40 @@
 import type { Run } from "@/lib/types";
 import { formatDate } from "@/lib/format";
-import Markdown from "./Markdown";
+import { briefPicks } from "@/lib/brief";
 
-/** 顶部「每日速递」摘要卡。 */
-export default function BriefCard({ run }: { run: Run | null }) {
-  if (!run || !run.summary_markdown) return null;
+/** 窄栏顶部的「每日速递」入口卡；点击后在右侧阅读区展开全文。 */
+export default function BriefCard({
+  run,
+  active,
+  onSelect,
+}: {
+  run: Run | null;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  if (!run?.summary_markdown) return null;
+  const picks = briefPicks(run.summary_markdown);
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-      <div className="mb-2 flex items-center gap-2 text-sm">
+    <button
+      onClick={onSelect}
+      aria-current={active}
+      className={`block w-full rounded-xl border p-3 text-left transition-colors ${
+        active
+          ? "border-indigo-300 bg-indigo-50/70 dark:border-indigo-800 dark:bg-indigo-950/35"
+          : "border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:bg-slate-800/60"
+      }`}
+    >
+      <span className="flex items-baseline gap-2 text-sm">
         <span className="font-semibold">每日速递</span>
-        <span className="text-slate-400">{formatDate(run.report_date)}</span>
-      </div>
-      <details>
-        <summary className="cursor-pointer select-none text-xs text-blue-600">
-          展开 / 收起
-        </summary>
-        <div className="mt-3 text-sm">
-          <Markdown>{run.summary_markdown}</Markdown>
-        </div>
-      </details>
-    </section>
+        <span className="ml-auto shrink-0 text-xs font-normal text-slate-400">
+          {formatDate(run.report_date)}
+        </span>
+      </span>
+      {picks.length > 0 && (
+        <span className="mt-1 line-clamp-2 text-xs leading-5 text-slate-400 dark:text-slate-500">
+          {picks.length} 条精选：{picks.join(" · ")}
+        </span>
+      )}
+    </button>
   );
 }

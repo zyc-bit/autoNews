@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import type { ItemSummary, Run } from "@/lib/types";
 import { recencyBucket, BUCKETS } from "@/lib/format";
+import { BRIEF_ID } from "@/lib/brief";
 import BriefCard from "./BriefCard";
 import SignalRow from "./SignalRow";
 
@@ -68,7 +69,7 @@ export default function SignalList({
   return (
     <div className="w-full border-b border-slate-200 md:h-full md:flex-1 md:overflow-y-auto md:border-b-0 md:border-r dark:border-slate-800">
       <div className="space-y-3 p-4">
-        <BriefCard run={brief} />
+        <BriefCard run={brief} active={selectedId === BRIEF_ID} onSelect={() => onSelect(BRIEF_ID)} />
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}

@@ -35,6 +35,20 @@ export function formatDate(value: string | null): string {
   });
 }
 
+/** 「M月D日 HH:mm」（北京时间），用于精确时刻的紧凑展示。 */
+export function formatDateTime(value: string | null): string {
+  if (!value) return "";
+  const dt = new Date(value);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleString("zh-CN", {
+    timeZone: DISPLAY_TZ,
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 /**
  * 相对时间（基于绝对时间差，与时区无关）。
  * 对「未来」时间戳（时区/数据只精确到天导致）钳为「刚刚」，避免误报。

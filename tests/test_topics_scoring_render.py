@@ -77,6 +77,6 @@ def test_render_markdown_contains_evidence(project_root):
         metadata={"records_collected": 1},
     )
 
-    assert "# AutoNews Frontier Brief - 2026-06-25" in markdown
+    assert "# 每日前沿速递 - 2026-06-25" in markdown
     assert "https://arxiv.org/abs/2606.1" in markdown
     assert "records_collected: 1" in markdown

@@ -27,7 +27,7 @@ async def test_dry_run_workflow_writes_report_without_key(project_root):
 
     assert run.paths is not None
     assert run.items
-    assert "dry-run sample" in run.markdown
+    assert "dry-run 样例" in run.markdown
     assert settings.database_path.exists()
     assert load_run_json(settings.output_dir, run.generated_at.date().isoformat()).id == run.id
 

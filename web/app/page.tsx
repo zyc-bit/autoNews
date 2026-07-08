@@ -3,8 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Item, ItemSummary, Run } from "@/lib/types";
 import { listSignals, getSignal, getLatestBrief } from "@/lib/queries";
+import { BRIEF_ID } from "@/lib/brief";
 import SignalList from "@/components/SignalList";
 import SignalDetail from "@/components/SignalDetail";
+import BriefDetail from "@/components/BriefDetail";
 import Loading from "@/components/Loading";
 import EmptyState from "@/components/EmptyState";
 
@@ -22,7 +24,9 @@ export default function Home() {
       if (!active) return;
       setSignals(s);
       setBrief(b);
-      if (s.length > 0) setSelectedId(s[0].id);
+      // 落地视图：优先今日速递，其次第一条信号。
+      if (b?.summary_markdown) setSelectedId(BRIEF_ID);
+      else if (s.length > 0) setSelectedId(s[0].id);
     });
     return () => {
       active = false;
@@ -31,7 +35,7 @@ export default function Home() {
 
   // 选中后按需拉全字段（body_zh 等）；active 防止过期响应覆盖新选择。
   useEffect(() => {
-    if (!selectedId || detailCache.current.has(selectedId)) return;
+    if (!selectedId || selectedId === BRIEF_ID || detailCache.current.has(selectedId)) return;
     let active = true;
     getSignal(selectedId).then((d) => {
       if (!active || !d) return;
@@ -57,7 +61,11 @@ export default function Home() {
   return (
     <div className="md:flex md:h-full">
       <SignalList signals={signals} brief={brief} selectedId={selectedId} onSelect={setSelectedId} />
-      <SignalDetail item={selected} bodyLoading={selected != null && !("body_zh" in selected)} />
+      {selectedId === BRIEF_ID && brief ? (
+        <BriefDetail run={brief} />
+      ) : (
+        <SignalDetail item={selected} bodyLoading={selected != null && !("body_zh" in selected)} />
+      )}
     </div>
   );
 }
