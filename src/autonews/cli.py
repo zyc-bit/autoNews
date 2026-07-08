@@ -123,6 +123,7 @@ def sync(
                 run,
                 base_url=settings.supabase_url,
                 service_role_key=settings.supabase_service_role_key,
+                extended=settings.supabase_extended_schema,
             )
         )
     except (AutoNewsError, FileNotFoundError) as exc:

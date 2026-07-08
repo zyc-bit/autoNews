@@ -13,6 +13,19 @@ topics:
       - differentiable simulation
       - automated laboratory
       - neural operator
+      - drug discovery
+      - weather forecasting
+    keywords_zh:
+      - 科学智能
+      - AI for Science
+      - 蛋白质设计
+      - 分子生成
+      - 材料发现
+      - 药物发现
+      - 神经算子
+      - 科学大模型
+      - 气象预报
+      - 自动化实验室
     negative_keywords:
       - tutorial
       - workshop
@@ -23,6 +36,8 @@ topics:
       arxiv: 1.15
       openalex: 1.05
       semantic_scholar: 1.05
+      hf_papers: 1.10
+      wechat: 0.95
       rss: 0.90
     min_score: 0.48
   - id: agi
@@ -32,6 +47,7 @@ topics:
       - artificial general intelligence
       - AGI
       - autonomous agent
+      - agentic
       - tool use
       - reasoning model
       - planning
@@ -39,6 +55,18 @@ topics:
       - scalable oversight
       - world model
       - multimodal agent
+      - reinforcement learning
+    keywords_zh:
+      - 通用人工智能
+      - 智能体
+      - 自主智能体
+      - 推理模型
+      - 大模型
+      - 多模态
+      - 世界模型
+      - 对齐
+      - 强化学习
+      - 工具调用
     negative_keywords:
       - crypto
       - marketing
@@ -48,6 +76,8 @@ topics:
       arxiv: 1.10
       openalex: 1.00
       semantic_scholar: 1.00
+      hf_papers: 1.10
+      wechat: 0.95
       rss: 0.95
     min_score: 0.50
   - id: scientific_discovery
@@ -63,6 +93,16 @@ topics:
       - lab automation
       - active learning
       - robotic scientist
+      - self-driving laboratory
+    keywords_zh:
+      - 科学发现
+      - 假设生成
+      - AI 科学家
+      - 自动化科研
+      - 闭环实验
+      - 文献挖掘
+      - 主动学习
+      - 机器人科学家
     negative_keywords:
       - science fiction
       - press roundup
@@ -71,6 +111,8 @@ topics:
       arxiv: 1.15
       openalex: 1.05
       semantic_scholar: 1.05
+      hf_papers: 1.10
+      wechat: 0.95
       rss: 0.90
     min_score: 0.48
   - id: superintelligent_compute
@@ -87,6 +129,17 @@ topics:
       - accelerator
       - energy efficient AI
       - distributed training
+      - inference optimization
+    keywords_zh:
+      - 超级智能
+      - 算力
+      - 神经形态
+      - 光计算
+      - 量子机器学习
+      - 加速器
+      - 分布式训练
+      - 推理优化
+      - 芯片
     negative_keywords:
       - gaming benchmark
       - stock price
@@ -95,5 +148,46 @@ topics:
       arxiv: 1.05
       openalex: 1.00
       semantic_scholar: 1.00
+      hf_papers: 1.05
+      wechat: 0.95
       rss: 0.95
     min_score: 0.50
+  - id: frontier_labs
+    name: Frontier Labs and Industry
+    description: Frontier model releases, product launches, safety/policy moves, and industry dynamics from major AI labs.
+    academic_search: false
+    keywords:
+      - frontier model
+      - model release
+      - GPT
+      - Claude
+      - Gemini
+      - Llama
+      - open weights
+      - benchmark
+      - AI safety
+      - AI policy
+      - funding round
+      - API
+    keywords_zh:
+      - 前沿模型
+      - 模型发布
+      - 开源模型
+      - 开源权重
+      - 大语言模型
+      - 融资
+      - 发布会
+      - AI 安全
+      - AI 监管
+      - 榜单
+      - 落地
+    negative_keywords:
+      - rumor
+      - stock tip
+      - giveaway
+    source_weights:
+      rss: 1.00
+      anthropic_news: 1.15
+      hackernews: 0.85
+      wechat: 1.00
+    min_score: 0.42

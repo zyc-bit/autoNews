@@ -16,10 +16,17 @@ class RssSource(BaseModel):
     name: str
     url: str
     source_type: str = "rss"
+    language: str = "en"
+    weight: float | None = None
+    enabled: bool = True
 
 
 class SourcesConfig(BaseModel):
     rss: list[RssSource] = Field(default_factory=list)
+
+    @property
+    def active(self) -> list[RssSource]:
+        return [source for source in self.rss if source.enabled]
 
 
 class SourceValidationIssue(BaseModel):
@@ -81,7 +88,7 @@ async def validate_sources_live(
         follow_redirects=True,
         trust_env=False,
     ) as client:
-        for source in config.rss:
+        for source in config.active:
             try:
                 response = await client.get(source.url)
                 if response.status_code >= 400:
@@ -100,4 +107,4 @@ async def validate_sources_live(
                         message=str(exc),
                     )
                 )
-    return SourceValidationReport(ok=not issues, checked=len(config.rss), issues=issues)
+    return SourceValidationReport(ok=not issues, checked=len(config.active), issues=issues)

@@ -169,8 +169,8 @@ def load_run_json(output_dir: Path, date: str) -> NewsRun:
     return NewsRun.model_validate(payload)
 
 
-def _supabase_run_row(run: NewsRun) -> dict[str, object]:
-    return {
+def _supabase_run_row(run: NewsRun, *, extended: bool = False) -> dict[str, object]:
+    row = {
         "report_date": report_date(run),
         "run_id": run.id,
         "generated_at": run.generated_at.isoformat(),
@@ -181,10 +181,16 @@ def _supabase_run_row(run: NewsRun) -> dict[str, object]:
         "summary_markdown": run.markdown,
         "metadata": run.metadata,
     }
+    if extended:
+        # 仅在已应用 schema.sql 新增列时写入专用列（否则 brief 走 metadata jsonb）。
+        row["brief_zh"] = run.brief_zh
+    return row
 
 
-def _supabase_item_row(item: CandidateItem, date: str, rank: int) -> dict[str, object]:
-    return {
+def _supabase_item_row(
+    item: CandidateItem, date: str, rank: int, *, extended: bool = False
+) -> dict[str, object]:
+    row = {
         "id": item.id,
         "report_date": date,
         "rank": rank,
@@ -208,6 +214,10 @@ def _supabase_item_row(item: CandidateItem, date: str, rank: int) -> dict[str, o
         "score": item.score.model_dump(),
         "total_score": item.score.total,
     }
+    if extended:
+        row["key_points"] = item.key_points
+        row["analysis_confidence"] = item.analysis_confidence
+    return row
 
 
 async def _post_rows(
@@ -230,12 +240,17 @@ async def save_run_supabase(
     service_role_key: str,
     client: httpx.AsyncClient | None = None,
     timeout: float = 30.0,
+    extended: bool = False,
 ) -> None:
     """Mirror a run into Supabase via PostgREST upsert (runs first, then items).
 
     Uses the service_role key, which bypasses RLS — call this server-side only,
     never from the browser. Best-effort: the caller is expected to catch errors
     so a Supabase outage never fails the local run.
+
+    `extended=True` also writes the columns added by the latest schema.sql
+    (runs.brief_zh, items.key_points/analysis_confidence); keep it False until
+    that migration has been applied, or the upsert will 400 on unknown columns.
     """
 
     rest_url = base_url.rstrip("/") + "/rest/v1"
@@ -247,9 +262,10 @@ async def save_run_supabase(
         "Prefer": "resolution=merge-duplicates,return=minimal",
     }
     date = report_date(run)
-    run_row = _supabase_run_row(run)
+    run_row = _supabase_run_row(run, extended=extended)
     item_rows = [
-        _supabase_item_row(item, date, rank) for rank, item in enumerate(run.items)
+        _supabase_item_row(item, date, rank, extended=extended)
+        for rank, item in enumerate(run.items)
     ]
 
     owns_client = client is None

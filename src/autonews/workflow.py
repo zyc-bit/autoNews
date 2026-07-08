@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
 
 from autonews.exceptions import SupabaseError
-from autonews.fetchers import fetch_all_sources
+from autonews.fetchers import FetchResult, fetch_all_sources
 from autonews.models import NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.openai_agents import OpenAINewsOrchestrator
 from autonews.render import render_report, rerender_run
@@ -29,9 +30,6 @@ from autonews.timeutils import parse_duration
 from autonews.topics import TopicsConfig
 
 logger = logging.getLogger(__name__)
-
-# 每天最多为评分 top N 条信号生成深度博客正文。
-BLOG_LIMIT = 20
 
 
 def sample_records(now: datetime | None = None) -> list[SourceRecord]:
@@ -80,6 +78,21 @@ def sample_records(now: datetime | None = None) -> list[SourceRecord]:
     return records
 
 
+def _summarize_sources(fetch_result: FetchResult) -> dict[str, object]:
+    """把逐源健康统计压缩成可入库的运行元数据。"""
+
+    by_type = Counter()
+    for stat in fetch_result.stats:
+        if stat.status == "ok":
+            by_type[stat.source_type] += stat.count
+    return {
+        "sources_total": len(fetch_result.stats),
+        "sources_ok": fetch_result.ok_sources,
+        "sources_failed": [stat.name for stat in fetch_result.failed_sources],
+        "records_by_type": dict(by_type),
+    }
+
+
 async def run_news_workflow(
     *,
     settings: AppSettings,
@@ -100,29 +113,65 @@ async def run_news_workflow(
     await init_db(settings.database_path)
     seen_keys = await load_seen_keys(settings.database_path)
     _progress(f"加载历史去重键 {len(seen_keys)} 条")
+
+    metadata: dict[str, object] = {"seen_keys_loaded": len(seen_keys)}
+
     if dry_run:
         records = sample_records()
         _progress(f"dry-run:使用样例数据 {len(records)} 条")
     else:
-        _progress(f"抓取信源中(回溯窗口 {since})…")
-        records = await fetch_all_sources(
+        _progress(f"抓取信源中(回溯窗口 {since},{len(sources.active)} 个启用源并行)…")
+        fetch_result = await fetch_all_sources(
             topics.topics,
-            sources.rss,
+            sources.active,
             since_delta=since_delta,
             per_topic_limit=max(10, limit),
         )
-        _progress(f"抓取完成,收到原始记录 {len(records)} 条")
-    _progress("打分与去重中…")
-    items = score_and_dedupe(records, topics.topics, seen_keys, limit=limit)
-    _progress(f"筛选出 {len(items)} 条入选信号")
-    topic_names = {topic.id: topic.name for topic in topics.topics}
-    metadata = {
-        "records_collected": len(records),
-        "items_selected": len(items),
-        "seen_keys_loaded": len(seen_keys),
-    }
+        records = fetch_result.records
+        metadata.update(_summarize_sources(fetch_result))
+        failed = fetch_result.failed_sources
+        _progress(
+            f"抓取完成:{len(records)} 条原始记录,来源 {fetch_result.ok_sources} 成功"
+            + (f",{len(failed)} 失败({', '.join(s.name for s in failed[:4])}…)" if failed else "")
+        )
 
+    topic_names = {topic.id: topic.name for topic in topics.topics}
     generated_at = utc_now()
+    brief_zh = ""
+
+    run_ai = use_ai and not dry_run
+    if run_ai:
+        # 软预筛：保留关键词命中的边缘条目，交给 triage 智能体做语义判断。
+        candidates = score_and_dedupe(
+            records, topics.topics, seen_keys, limit=settings.triage_cap, soft=True
+        )
+        _progress(f"软预筛得到 {len(candidates)} 条候选进入多智能体管线")
+        orchestrator = OpenAINewsOrchestrator(settings, topics)
+        result = await orchestrator.run_pipeline(
+            items=candidates,
+            since=since,
+            limit=limit,
+            deep_dive_limit=settings.deep_dive_limit,
+            on_progress=_progress,
+        )
+        items = result.items
+        brief_zh = result.brief_zh
+        metadata["items_selected"] = len(items)
+        metadata["records_collected"] = len(records)
+        metadata["stage_stats"] = result.stage_stats
+        metadata["themes"] = result.themes
+        metadata["selected_item_ids"] = ",".join(result.selected_item_ids)
+        metadata["risk_flags"] = "; ".join(str(flag) for flag in result.risk_flags)
+        # 通过 jsonb metadata 传导给前端，无需 Supabase 迁移即可读取导读。
+        if brief_zh:
+            metadata["brief_zh"] = brief_zh
+    else:
+        # 严格路径（--no-ai / dry-run）：按 min_score 硬阈值确定最终报告。
+        items = score_and_dedupe(records, topics.topics, seen_keys, limit=limit, soft=False)
+        _progress(f"筛选出 {len(items)} 条入选信号")
+        metadata["items_selected"] = len(items)
+        metadata["records_collected"] = len(records)
+
     markdown = render_report(
         generated_at=generated_at,
         since=since,
@@ -130,59 +179,8 @@ async def run_news_workflow(
         topic_names=topic_names,
         dry_run=dry_run,
         metadata=metadata,
+        brief_zh=brief_zh,
     )
-    if use_ai and not dry_run:
-        orchestrator = OpenAINewsOrchestrator(settings, topics)
-        _progress("综合分析中(此步较慢,通常需要 30–120 秒)…")
-        synthesis = await orchestrator.synthesize(
-            items=items,
-            since=since,
-            limit=limit,
-        )
-        markdown = synthesis.get("markdown") or markdown
-        selected_item_ids = ",".join(
-            str(item_id) for item_id in synthesis.get("selected_item_ids", [])
-        )
-        risk_flags = "; ".join(
-            str(flag) for flag in synthesis.get("risk_flags", [])
-        )
-        metadata["selected_item_ids"] = selected_item_ids
-        metadata["risk_flags"] = risk_flags
-        zh_by_id = {
-            entry["id"]: entry
-            for entry in synthesis.get("items", [])
-            if isinstance(entry, dict) and entry.get("id")
-        }
-        for item in items:
-            entry = zh_by_id.get(item.id)
-            if entry:
-                item.title_zh = entry.get("title_zh") or None
-                item.summary_zh = entry.get("summary_zh") or None
-                item.category = entry.get("category") or None
-        _progress("综合完成,已生成中文报告")
-        blog_targets = items[:BLOG_LIMIT]
-        if blog_targets:
-            _progress(
-                f"为 top {len(blog_targets)} 条撰写深度博客"
-                "(可能需要数分钟)…"
-            )
-            bodies = await orchestrator.write_blogs(
-                items=blog_targets,
-                topic_names=topic_names,
-                on_item=_progress,
-            )
-            for item in items:
-                if item.id in bodies:
-                    item.body_zh = bodies[item.id]
-            _progress(f"博客撰写完成,共 {len(bodies)}/{len(blog_targets)} 篇")
-        markdown = render_report(
-            generated_at=generated_at,
-            since=since,
-            items=items,
-            topic_names=topic_names,
-            dry_run=dry_run,
-            metadata=metadata,
-        )
 
     run = NewsRun(
         id=stable_hash(f"{datetime.now(UTC).isoformat()}:{since}:{limit}:{dry_run}"),
@@ -193,6 +191,7 @@ async def run_news_workflow(
         topics=[topic.id for topic in topics.topics],
         items=items,
         markdown=markdown,
+        brief_zh=brief_zh,
         metadata=metadata,
     )
     _progress("保存条目与报告文件到本地…")
@@ -206,6 +205,7 @@ async def run_news_workflow(
                 run,
                 base_url=settings.supabase_url,
                 service_role_key=settings.supabase_service_role_key,
+                extended=settings.supabase_extended_schema,
             )
             run.metadata["supabase"] = "synced"
             _progress("Supabase 同步完成")

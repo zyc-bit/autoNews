@@ -1,41 +1,189 @@
+# autoNews 信息源配置。
+#
+# 字段说明：
+#   source_type: arxiv / rss / wechat / hf_papers / hackernews / anthropic_news
+#                （wechat = 公众号经 RSS 桥接；hf_papers = Hugging Face Daily Papers JSON API）
+#   language:    en / zh，影响正文抽取与提示词上下文
+#   weight:      可信度权重覆盖（不填则按 topics.yaml 里 source_type 的权重）
+#   enabled:     false 表示暂不抓取（列出以便随时启用）
+#
+# 注意：本机直连网络无法访问部分境外站点（OpenAI/Nature/Substack 等）。
+# 配置 .env 的 AUTONEWS_HTTP_PROXY 后可将下方 "需代理" 分组的源改为 enabled: true。
+# 全部源的可达性可用 `uv run autonews sources validate --live` 检查。
+
 rss:
+  # ================= 学术论文（一手来源，最高权重） =================
   - name: arXiv cs.AI
     url: https://export.arxiv.org/rss/cs.AI
     source_type: arxiv
   - name: arXiv cs.LG
     url: https://export.arxiv.org/rss/cs.LG
     source_type: arxiv
+  - name: arXiv cs.CL
+    url: https://export.arxiv.org/rss/cs.CL
+    source_type: arxiv
+  - name: arXiv cs.MA
+    url: https://export.arxiv.org/rss/cs.MA
+    source_type: arxiv
   - name: arXiv q-bio
     url: https://export.arxiv.org/rss/q-bio
     source_type: arxiv
-  - name: Nature Machine Intelligence
-    url: https://www.nature.com/natmachintell.rss
-    source_type: rss
-  - name: DeepMind Blog
-    url: https://deepmind.google/discover/blog/rss.xml
-    source_type: rss
-  # Industry and lab blogs.
+  # 社区精选论文（每日 ~50 篇，含点赞数，信噪比高）
+  - name: HF Daily Papers
+    url: https://huggingface.co/api/daily_papers
+    source_type: hf_papers
+    weight: 1.15
+
+  # ================= 实验室 / 大厂官方博客 =================
   - name: Anthropic News
     url: https://www.anthropic.com/news
     source_type: anthropic_news
-  - name: OpenAI News
-    url: https://openai.com/news/rss.xml
+    weight: 1.1
+  - name: Google DeepMind Blog
+    url: https://deepmind.google/blog/rss.xml
     source_type: rss
+    weight: 1.1
   - name: Google Research Blog
     url: https://research.google/blog/rss/
     source_type: rss
-  - name: Google AI Blog
-    url: https://blog.google/technology/ai/rss/
-    source_type: rss
+    weight: 1.05
   - name: Microsoft Research Blog
     url: https://www.microsoft.com/en-us/research/feed/
     source_type: rss
-  - name: NVIDIA Developer Blog
-    url: https://developer.nvidia.com/blog/feed/
-    source_type: rss
+    weight: 1.05
   - name: Hugging Face Blog
     url: https://huggingface.co/blog/feed.xml
     source_type: rss
-  - name: Cohere Blog
-    url: https://cohere.com/blog/rss.xml
+  - name: BAIR Blog
+    url: https://bair.berkeley.edu/blog/feed.xml
     source_type: rss
+    weight: 1.05
+
+  # ================= 科学 / 研究机构新闻 =================
+  - name: MIT News AI
+    url: https://news.mit.edu/rss/topic/artificial-intelligence2
+    source_type: rss
+  - name: Quanta Magazine
+    url: https://api.quantamagazine.org/feed/
+    source_type: rss
+  - name: Science News
+    url: https://www.science.org/rss/news_current.xml
+    source_type: rss
+    weight: 1.05
+
+  # ================= 英文行业观察 / 评论 =================
+  - name: Interconnects
+    url: https://www.interconnects.ai/feed
+    source_type: rss
+  - name: Simon Willison
+    url: https://simonwillison.net/atom/everything/
+    source_type: rss
+  - name: Ars Technica AI
+    url: https://arstechnica.com/ai/feed/
+    source_type: rss
+    weight: 0.85
+  - name: TechCrunch AI
+    url: https://techcrunch.com/category/artificial-intelligence/feed/
+    source_type: rss
+    weight: 0.8
+  - name: The Verge AI
+    url: https://www.theverge.com/rss/ai-artificial-intelligence/index.xml
+    source_type: rss
+    weight: 0.8
+  - name: Hacker News 热帖
+    url: https://hnrss.org/frontpage?points=100
+    source_type: hackernews
+    weight: 0.75
+
+  # ================= 中文科技媒体（多为公众号同步内容） =================
+  - name: 量子位
+    url: https://www.qbitai.com/feed
+    source_type: rss
+    language: zh
+    weight: 0.9
+  - name: InfoQ 中国
+    url: https://www.infoq.cn/feed
+    source_type: rss
+    language: zh
+    weight: 0.85
+  - name: Solidot
+    url: https://www.solidot.org/index.rss
+    source_type: rss
+    language: zh
+    weight: 0.8
+  - name: 36氪
+    url: https://36kr.com/feed
+    source_type: rss
+    language: zh
+    weight: 0.7
+  - name: 钛媒体
+    url: https://www.tmtpost.com/rss.xml
+    source_type: rss
+    language: zh
+    weight: 0.7
+  # 机器之心官网 RSS 从本机访问不稳定（经常超时/空 feed），建议走公众号桥接
+  - name: 机器之心
+    url: https://www.jiqizhixin.com/rss
+    source_type: rss
+    language: zh
+    weight: 0.9
+    enabled: false
+
+  # ================= 微信公众号（经 RSS 桥接，见 docs/wechat-sources.md） =================
+  # 部署 wewe-rss / wechat2rss 后，把桥接生成的 feed URL 填到 url 并置 enabled: true。
+  # source_type 固定为 wechat，语言为 zh。
+  - name: 新智元（公众号）
+    url: http://127.0.0.1:4000/feeds/REPLACE_ME.atom
+    source_type: wechat
+    language: zh
+    weight: 0.85
+    enabled: false
+  - name: 机器之心（公众号）
+    url: http://127.0.0.1:4000/feeds/REPLACE_ME.atom
+    source_type: wechat
+    language: zh
+    weight: 0.9
+    enabled: false
+  - name: 量子位智库（公众号）
+    url: http://127.0.0.1:4000/feeds/REPLACE_ME.atom
+    source_type: wechat
+    language: zh
+    weight: 0.85
+    enabled: false
+
+  # ================= 需代理（配置 AUTONEWS_HTTP_PROXY 后可启用） =================
+  - name: OpenAI News
+    url: https://openai.com/news/rss.xml
+    source_type: rss
+    weight: 1.1
+    enabled: false
+  - name: Nature Machine Intelligence
+    url: https://www.nature.com/natmachintell.rss
+    source_type: rss
+    weight: 1.1
+    enabled: false
+  - name: Nature News
+    url: https://www.nature.com/nature.rss
+    source_type: rss
+    weight: 1.05
+    enabled: false
+  - name: NVIDIA Developer Blog
+    url: https://developer.nvidia.com/blog/feed/
+    source_type: rss
+    enabled: false
+  - name: Alignment Forum
+    url: https://www.alignmentforum.org/feed.xml
+    source_type: rss
+    enabled: false
+  - name: Import AI (Jack Clark)
+    url: https://importai.substack.com/feed
+    source_type: rss
+    enabled: false
+  - name: ChinAI
+    url: https://chinai.substack.com/feed
+    source_type: rss
+    enabled: false
+  - name: Google AI Blog
+    url: https://blog.google/technology/ai/rss/
+    source_type: rss
+    enabled: false

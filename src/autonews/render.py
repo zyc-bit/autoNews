@@ -22,6 +22,15 @@ def _fmt_authors(item: CandidateItem) -> str:
     return f"{', '.join(item.authors[:3])} 等"
 
 
+def _fmt_category(item: CandidateItem) -> str:
+    tags = []
+    if item.category:
+        tags.append(item.category)
+    if item.analysis_confidence:
+        tags.append(f"证据置信度：{item.analysis_confidence}")
+    return " · ".join(tags)
+
+
 def render_report(
     *,
     generated_at: datetime,
@@ -30,6 +39,7 @@ def render_report(
     topic_names: dict[str, str],
     dry_run: bool,
     metadata: dict[str, object] | None = None,
+    brief_zh: str = "",
 ) -> str:
     date = generated_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
@@ -39,9 +49,10 @@ def render_report(
         f"数据窗口：近 {since}",
         f"模式：{'dry-run 样例' if dry_run else '正式'}",
         "",
-        "## 今日精选",
-        "",
     ]
+    if brief_zh.strip():
+        lines.extend(["## 今日导读", "", brief_zh.strip(), ""])
+    lines.extend(["## 今日精选", ""])
     if not items:
         lines.extend(
             [
@@ -53,10 +64,13 @@ def render_report(
         topics = ", ".join(topic_names.get(topic_id, topic_id) for topic_id in item.topic_ids)
         title = item.title_zh or item.title
         summary = item.summary_zh or item.summary
+        lines.append(f"### {index}. [{title}]({item.url})")
+        lines.append("")
+        category = _fmt_category(item)
+        if category:
+            lines.append(f"- 分类：{category}")
         lines.extend(
             [
-                f"### {index}. [{title}]({item.url})",
-                "",
                 f"- 来源：{item.source}（{item.source_type}）",
                 f"- 发表：{item.published_at.astimezone(UTC).date().isoformat()}",
                 f"- 作者：{_fmt_authors(item)}",
@@ -69,6 +83,8 @@ def render_report(
             lines.extend([f"原题：{item.title}", ""])
         if summary:
             lines.extend([summary.strip(), ""])
+        if item.key_points:
+            lines.extend(["要点：", *[f"- {point}" for point in item.key_points], ""])
         if item.body_zh:
             lines.extend(["#### 深度解读", "", item.body_zh.strip(), ""])
         if item.reasons:
@@ -81,8 +97,9 @@ def render_report(
         [
             "## 方法说明",
             "",
-            "- 信源来自学术 API 与配置的 RSS 源。",
-            "- 条目经主题关键词匹配，按 DOI/arXiv id/URL/标题相似度去重，并从相关性、新颖性、可信度与影响力四个维度评分。",
+            "- 信源来自学术 API、Hugging Face Daily Papers、官方博客与中文科技媒体/公众号（经 RSS 桥接）。",
+            "- 候选经关键词软预筛后，由 triage/cluster/analyst/writer/reviewer/editor 多智能体管线做语义筛选、跨源去重、精读、深度解读与事实核查。",
+            "- 深度解读基于抓取的原文全文做 grounding，并经审校智能体核对，降低臆造。",
             "- 通过 SQLite 历史记录降低跨轮次的重复推送。",
             "",
         ]
@@ -90,6 +107,8 @@ def render_report(
     if metadata:
         lines.extend(["## 运行元数据", ""])
         for key, value in sorted(metadata.items()):
+            if key == "brief_zh":
+                continue  # 已作为「今日导读」展示，footer 不再重复
             lines.append(f"- {key}: {value}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -103,5 +122,6 @@ def rerender_run(run: NewsRun, topic_names: dict[str, str]) -> NewsRun:
         topic_names=topic_names,
         dry_run=run.dry_run,
         metadata=run.metadata,
+        brief_zh=run.brief_zh,
     )
     return run

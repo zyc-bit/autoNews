@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
+import logging
+import os
 import re
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -16,10 +20,71 @@ from autonews.models import SourceRecord, stable_hash, utc_now
 from autonews.sources import RssSource
 from autonews.topics import TopicConfig, build_topic_query
 
+logger = logging.getLogger(__name__)
+
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 OPENALEX_API_URL = "https://api.openalex.org/works"
 SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
 ANTHROPIC_NEWS_URL = "https://www.anthropic.com/news"
+HF_DAILY_PAPERS_URL = "https://huggingface.co/api/daily_papers"
+
+# 桌面浏览器 UA：部分站点对默认 httpx UA 返回 403/挑战页。
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+DEFAULT_HEADERS = {"User-Agent": DEFAULT_USER_AGENT}
+
+# RSS/网页正文抽取时的存储上限，避免把整篇长文塞进 summary。
+SUMMARY_CHAR_CAP = 4000
+
+# 抓取并发上限（信号量），避免一次性打爆所有源。
+FETCH_CONCURRENCY = 10
+
+
+@dataclass
+class SourceStat:
+    """单个信源一次抓取的健康状况，用于运行元数据与排障。"""
+
+    name: str
+    source_type: str
+    status: str = "ok"  # ok / empty / error
+    count: int = 0
+    error: str | None = None
+
+
+@dataclass
+class FetchResult:
+    records: list[SourceRecord] = field(default_factory=list)
+    stats: list[SourceStat] = field(default_factory=list)
+
+    @property
+    def ok_sources(self) -> int:
+        return sum(1 for stat in self.stats if stat.status == "ok")
+
+    @property
+    def failed_sources(self) -> list[SourceStat]:
+        return [stat for stat in self.stats if stat.status == "error"]
+
+
+def http_proxy_from_env() -> str | None:
+    """可选代理：读取 AUTO_NEWS_HTTP_PROXY（因为客户端用 trust_env=False）。"""
+
+    return (
+        os.environ.get("AUTO_NEWS_HTTP_PROXY")
+        or os.environ.get("AUTONEWS_HTTP_PROXY")
+        or None
+    )
+
+
+def make_client(*, timeout: float = 20.0, proxy: str | None = None) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=True,
+        trust_env=False,
+        headers=DEFAULT_HEADERS,
+        proxy=proxy,
+    )
 
 
 def _entry_datetime(entry: Any) -> datetime:
@@ -44,6 +109,30 @@ def _clean_text(value: str | None) -> str:
     stripped = re.sub(r"<[^>]+>", " ", value)
     stripped = html.unescape(stripped)
     return re.sub(r"\s+", " ", stripped).strip()
+
+
+def _longest_content(entry: Any) -> str:
+    """取 feed entry 里最长的正文块（content:encoded / content 数组）。"""
+
+    best = ""
+    contents = entry.get("content") or []
+    if isinstance(contents, list):
+        for block in contents:
+            value = block.get("value") if isinstance(block, dict) else None
+            if value and len(value) > len(best):
+                best = value
+    return best
+
+
+def _entry_summary(entry: Any) -> str:
+    """优先取全文正文，回退到 summary/description；清洗并截断。"""
+
+    raw = _longest_content(entry)
+    fallback = entry.get("summary") or entry.get("description") or ""
+    if len(fallback) > len(raw):
+        raw = fallback
+    cleaned = _clean_text(raw)
+    return cleaned[:SUMMARY_CHAR_CAP]
 
 
 def _parse_anthropic_date(value: str, fallback: datetime) -> datetime:
@@ -90,7 +179,7 @@ def _extract_arxiv_id(url: str) -> str | None:
 def _record_from_feed_entry(entry: Any, source: str, source_type: str) -> SourceRecord:
     url = entry.get("link") or entry.get("id") or ""
     title = _clean_text(entry.get("title")) or url
-    summary = _clean_text(entry.get("summary") or entry.get("description"))
+    summary = _entry_summary(entry)
     authors = []
     for author in entry.get("authors", []) or []:
         if isinstance(author, dict) and author.get("name"):
@@ -124,11 +213,75 @@ async def fetch_rss_source(
     response.raise_for_status()
     feed = feedparser.parse(response.content)
     records: list[SourceRecord] = []
-    for entry in feed.entries[:limit]:
+    for entry in feed.entries:
         record = _record_from_feed_entry(entry, source.name, source.source_type)
         if record.published_at >= since:
             records.append(record)
-    return records
+    # 先按时间过滤再截断，避免头部旧条目挤掉窗口内的新条目。
+    records.sort(key=lambda item: item.published_at, reverse=True)
+    return records[:limit]
+
+
+async def fetch_hf_daily_papers(
+    client: httpx.AsyncClient,
+    source: RssSource,
+    *,
+    since: datetime,
+    limit: int = 60,
+) -> list[SourceRecord]:
+    """Hugging Face Daily Papers：社区精选论文 JSON API。"""
+
+    response = await client.get(source.url)
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list):
+        return []
+    records: list[SourceRecord] = []
+    for entry in payload:
+        paper = entry.get("paper") if isinstance(entry, dict) else None
+        if not isinstance(paper, dict):
+            continue
+        arxiv_id = paper.get("id")
+        url = f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else paper.get("url")
+        if not url:
+            continue
+        published_raw = (
+            paper.get("publishedAt") or entry.get("publishedAt") or entry.get("date")
+        )
+        try:
+            published_at = (
+                datetime.fromisoformat(str(published_raw).replace("Z", "+00:00"))
+                if published_raw
+                else since
+            )
+            if published_at.tzinfo is None:
+                published_at = published_at.replace(tzinfo=UTC)
+        except ValueError:
+            published_at = since
+        if published_at < since:
+            continue
+        authors = [
+            a.get("name")
+            for a in paper.get("authors", []) or []
+            if isinstance(a, dict) and a.get("name")
+        ]
+        upvotes = paper.get("upvotes") or 0
+        records.append(
+            SourceRecord(
+                id=stable_hash(f"arxiv:{arxiv_id}" if arxiv_id else url),
+                title=_clean_text(paper.get("title")) or url,
+                summary=_clean_text(paper.get("summary"))[:SUMMARY_CHAR_CAP],
+                url=url,
+                source=source.name,
+                source_type="hf_papers",
+                published_at=published_at,
+                authors=authors,
+                arxiv_id=arxiv_id,
+                metadata={"upvotes": upvotes, "num_comments": paper.get("numComments")},
+            )
+        )
+    records.sort(key=lambda item: item.published_at, reverse=True)
+    return records[:limit]
 
 
 def parse_anthropic_news_records(
@@ -234,6 +387,10 @@ async def search_openalex(
         "filter": f"from_publication_date:{since.date().isoformat()}",
         "sort": "publication_date:desc",
         "per-page": str(limit),
+        # 提供联系邮箱可进入 OpenAlex "polite pool"，大幅降低 429 概率。
+        "mailto": os.environ.get("AUTO_NEWS_CONTACT_EMAIL")
+        or os.environ.get("AUTONEWS_CONTACT_EMAIL")
+        or "autonews-bot@users.noreply.github.com",
     }
     response = await client.get(OPENALEX_API_URL, params=params)
     response.raise_for_status()
@@ -287,7 +444,10 @@ async def search_semantic_scholar(
         "limit": str(limit),
         "fields": "title,abstract,url,authors,year,publicationDate,externalIds,citationCount",
     }
-    response = await client.get(SEMANTIC_SCHOLAR_API_URL, params=params)
+    # 无 key 时 Semantic Scholar 限流极严（共享池），有 key 则放宽。
+    api_key = os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+    headers = {"x-api-key": api_key} if api_key else None
+    response = await client.get(SEMANTIC_SCHOLAR_API_URL, params=params, headers=headers)
     response.raise_for_status()
     papers = response.json().get("data", [])
     records: list[SourceRecord] = []
@@ -349,43 +509,101 @@ async def fetch_url_metadata(client: httpx.AsyncClient, url: str) -> dict[str, s
     }
 
 
+async def _run_with_retry(coro_factory, *, retries: int = 1):
+    """执行抓取协程，失败后重试 `retries` 次；返回结果或抛出最后一次异常。"""
+
+    attempt = 0
+    while True:
+        try:
+            return await coro_factory()
+        except (httpx.HTTPError, ValueError) as exc:
+            if attempt >= retries:
+                raise exc
+            attempt += 1
+            await asyncio.sleep(0.8 * attempt)
+
+
+def _rss_fetcher_for(source: RssSource):
+    if source.source_type == "anthropic_news":
+        return fetch_anthropic_news_source
+    if source.source_type == "hf_papers":
+        return fetch_hf_daily_papers
+    return fetch_rss_source
+
+
 async def fetch_all_sources(
     topics: list[TopicConfig],
     rss_sources: list[RssSource],
     *,
     since_delta: timedelta,
     per_topic_limit: int = 25,
-    per_rss_limit: int = 50,
-) -> list[SourceRecord]:
+    per_rss_limit: int = 60,
+    proxy: str | None = None,
+) -> FetchResult:
+    """并行抓取所有学术 API 与配置源，返回记录与逐源健康统计。"""
+
     since = utc_now() - since_delta
-    records: list[SourceRecord] = []
-    async with httpx.AsyncClient(
-        timeout=20.0,
-        follow_redirects=True,
-        trust_env=False,
-    ) as client:
-        for topic in topics:
-            for fetcher in (search_arxiv, search_openalex, search_semantic_scholar):
+    proxy = proxy if proxy is not None else http_proxy_from_env()
+    sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+    # OpenAlex / Semantic Scholar 限流严格：串行化 + 礼貌间隔，避免 429。
+    strict_lock = asyncio.Lock()
+    result = FetchResult()
+
+    async with make_client(proxy=proxy) as client:
+
+        async def run_labeled(name: str, source_type: str, factory, *, retries: int = 1):
+            async with sem:
+                stat = SourceStat(name=name, source_type=source_type)
                 try:
-                    records.extend(
-                        await fetcher(client, topic, since=since, limit=per_topic_limit)
-                    )
-                except httpx.HTTPError:
-                    continue
-        for source in rss_sources:
-            try:
-                if source.source_type == "anthropic_news":
-                    records.extend(
-                        await fetch_anthropic_news_source(
-                            client, source, since=since, limit=per_rss_limit
-                        )
-                    )
-                    continue
-                records.extend(
-                    await fetch_rss_source(
-                        client, source, since=since, limit=per_rss_limit
+                    records = await _run_with_retry(factory, retries=retries)
+                except (httpx.HTTPError, ValueError) as exc:
+                    stat.status = "error"
+                    stat.error = f"{type(exc).__name__}: {exc}"[:200]
+                    logger.warning("fetch failed for %s: %s", name, exc)
+                    return stat, []
+                stat.count = len(records)
+                stat.status = "ok" if records else "empty"
+                return stat, records
+
+        async def strict_call(fetcher, topic):
+            async with strict_lock:
+                await asyncio.sleep(1.1)  # 礼貌间隔，进入慢速安全区
+                return await fetcher(client, topic, since=since, limit=per_topic_limit)
+
+        tasks = []
+        # 学术 API：仅对 academic_search=True 的主题发查询。
+        for topic in topics:
+            if not topic.academic_search:
+                continue
+            tasks.append(
+                run_labeled(
+                    f"arXiv API · {topic.id}",
+                    "arxiv",
+                    lambda t=topic: search_arxiv(client, t, since=since, limit=per_topic_limit),
+                )
+            )
+            for fetcher, label in ((search_openalex, "OpenAlex"), (search_semantic_scholar, "Semantic Scholar")):
+                tasks.append(
+                    run_labeled(
+                        f"{label} · {topic.id}",
+                        fetcher.__name__.replace("search_", ""),
+                        lambda f=fetcher, t=topic: strict_call(f, t),
+                        retries=2,
                     )
                 )
-            except httpx.HTTPError:
-                continue
-    return records
+        # 配置源（RSS / HF papers / Anthropic 页面 / 公众号桥接）。
+        for source in rss_sources:
+            fetcher = _rss_fetcher_for(source)
+            tasks.append(
+                run_labeled(
+                    source.name,
+                    source.source_type,
+                    lambda f=fetcher, s=source: f(client, s, since=since, limit=per_rss_limit),
+                )
+            )
+
+        for stat, records in await asyncio.gather(*tasks):
+            result.stats.append(stat)
+            result.records.extend(records)
+
+    return result

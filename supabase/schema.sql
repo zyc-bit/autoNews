@@ -61,6 +61,13 @@ alter table public.items add column if not exists summary_zh text;
 alter table public.items add column if not exists body_zh    text;
 alter table public.items add column if not exists category   text;
 
+-- 多智能体管线新增列：analyst 要点/置信度与 editor 当日导读。
+-- 应用后，把 .env 的 AUTO_NEWS_SUPABASE_EXTENDED 置 1，写入端才会填这些专用列；
+-- 在此之前导读仍通过 runs.metadata->>'brief_zh'（jsonb）传给前端。
+alter table public.items add column if not exists key_points          text[] not null default '{}';
+alter table public.items add column if not exists analysis_confidence text;
+alter table public.runs  add column if not exists brief_zh            text;
+
 -- =====================================================================
 -- 3. comments：评论挂在具体 item 上
 -- =====================================================================

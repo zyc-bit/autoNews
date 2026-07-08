@@ -79,6 +79,9 @@ class CandidateItem(BaseModel):
     summary_zh: str | None = None
     category: str | None = None
     body_zh: str | None = None
+    # 由 analyst 智能体产出：要点与证据置信度（高/中/低）。
+    key_points: list[str] = Field(default_factory=list)
+    analysis_confidence: str | None = None
 
 
 class ReportPaths(BaseModel):
@@ -95,6 +98,8 @@ class NewsRun(BaseModel):
     topics: list[str] = Field(default_factory=list)
     items: list[CandidateItem] = Field(default_factory=list)
     markdown: str = ""
+    # 当日编辑导读（由 editor 智能体产出）。
+    brief_zh: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
     paths: ReportPaths | None = None
 

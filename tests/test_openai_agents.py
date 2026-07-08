@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import orjson
 import pytest
 
 from autonews import openai_agents
-from autonews.models import SourceRecord
-from autonews.openai_agents import BriefOutput, OpenAINewsOrchestrator
-from autonews.scoring import score_and_dedupe
+from autonews.models import CandidateItem, ScoreBreakdown
+from autonews.openai_agents import OpenAINewsOrchestrator
 from autonews.settings import load_project_settings
 from autonews.topics import load_topics
 
@@ -18,28 +19,45 @@ class FakeAgent:
         self.kwargs = kwargs
         self.name = kwargs.get("name", "")
 
-    def as_tool(self, *, tool_name: str, tool_description: str):
-        return {
-            "tool_name": tool_name,
-            "tool_description": tool_description,
-            "agent": self,
-        }
-
 
 def fake_function_tool(func):
     return func
 
 
+def _out(payload: dict) -> SimpleNamespace:
+    return SimpleNamespace(final_output=orjson.dumps(payload).decode())
+
+
+def _mk(i: int, *, score: float = 0.6) -> CandidateItem:
+    return CandidateItem(
+        id=f"id{i}",
+        title=f"Paper {i} on protein design",
+        summary="A scientific discovery system for protein design." * 2,
+        url=f"https://arxiv.org/abs/2606.{i}",
+        source="arXiv",
+        source_type="arxiv",
+        published_at=datetime.now(UTC),
+        arxiv_id=f"2606.{i}",
+        topic_ids=["ai4s"],
+        score=ScoreBreakdown(total=score),
+    )
+
+
 @pytest.mark.asyncio
-async def test_openai_orchestrator_uses_project_openai_env_and_structured_output(
-    project_root,
-    monkeypatch,
+async def test_run_pipeline_uses_project_env_and_applies_structured_output(
+    project_root, monkeypatch
 ):
     monkeypatch.setattr(
         openai_agents,
         "_load_agents_sdk",
         lambda: (FakeAgent, SimpleNamespace(run=None), fake_function_tool),
     )
+
+    async def fake_enrich(items, **kwargs):
+        return {item.id: f"FULLTEXT {item.title}" for item in items}
+
+    monkeypatch.setattr(openai_agents, "enrich_items", fake_enrich)
+
     (project_root / ".env").write_text(
         "OPENAI_API_KEY=project-key\n"
         "OPENAI_BASE_URL=https://gateway.example/v1\n"
@@ -48,51 +66,71 @@ async def test_openai_orchestrator_uses_project_openai_env_and_structured_output
     )
     settings = load_project_settings(project_root)
     topics = load_topics(settings.topics_path)
-    items = score_and_dedupe(
-        [
-            SourceRecord(
-                id="1",
-                title="AI for science improves protein design",
-                summary="A scientific discovery system for protein design.",
-                url="https://arxiv.org/abs/2606.1",
-                source="arXiv",
-                source_type="arxiv",
-                arxiv_id="2606.1",
-            )
-        ],
-        topics.topics,
-        set(),
-        limit=5,
-    )
-    seen = {}
+    items = [_mk(i, score=0.7 - 0.01 * i) for i in range(3)]
+
+    seen: dict[str, str] = {}
+    calls: dict[str, int] = {}
 
     async def fake_run(agent, prompt):
-        seen["agent"] = agent
-        seen["prompt"] = prompt
-        seen["openai_api_key"] = os.environ["OPENAI_API_KEY"]
-        seen["openai_base_url"] = os.environ["OPENAI_BASE_URL"]
-        seen["openai_model"] = os.environ["OPENAI_MODEL"]
-        return SimpleNamespace(
-            final_output=BriefOutput(
-                markdown="# Mock OpenAI Brief\n",
-                selected_item_ids=[items[0].id],
-                risk_flags=[],
-                items=[],
+        name = agent.name
+        stage = name.split("-")[0]
+        calls[stage] = calls.get(stage, 0) + 1
+        seen["api_key"] = os.environ["OPENAI_API_KEY"]
+        seen["base_url"] = os.environ["OPENAI_BASE_URL"]
+        seen["model"] = os.environ["OPENAI_MODEL"]
+        seen["model_attr"] = agent.kwargs["model"]
+        if stage == "triage":
+            ids = [item.id for item in items]
+            return _out(
+                {"items": [{"id": x, "keep": True, "importance": 0.9 - 0.1 * n, "category": "研究"} for n, x in enumerate(ids)]}
             )
-        )
+        if stage == "cluster":
+            # fold id2 into id0
+            return _out({"clusters": [{"primary_id": "id0", "duplicate_ids": ["id2"], "theme": "同一工作"}]})
+        if stage == "analyst":
+            iid = orjson.loads(prompt[prompt.index("{") :])["id"]
+            return _out(
+                {"id": iid, "title_zh": f"中文{iid}", "summary_zh": "中文摘要。", "category": "研究",
+                 "key_points": ["要点A"], "novelty": "新意", "confidence": "高", "caveats": ["注意"]}
+            )
+        if stage == "writer":
+            return _out({"body_zh": "## 正文\n内容。"})
+        if stage == "reviewer":
+            return _out({"verdict": "通过", "issues": [], "corrected_body_zh": ""})
+        if stage == "editor":
+            return _out({"brief_zh": "今日导读。", "themes": ["主题"], "selected_item_ids": ["id1", "id0"], "risk_flags": ["证据有限"]})
+        return _out({})
 
-    result = await OpenAINewsOrchestrator(
-        settings,
-        topics,
-        run_func=fake_run,
-    ).synthesize(items=items, since="24h", limit=5)
+    result = await OpenAINewsOrchestrator(settings, topics, run_func=fake_run).run_pipeline(
+        items=items, since="24h", limit=3, deep_dive_limit=1
+    )
 
-    assert result["markdown"] == "# Mock OpenAI Brief\n"
-    assert seen["agent"].kwargs["model"] == "gpt-5.5"
-    assert seen["openai_api_key"] == "project-key"
-    assert seen["openai_base_url"] == "https://gateway.example/v1"
-    assert seen["openai_model"] == "gpt-5.5"
-    assert "pre-scored candidates" in seen["prompt"]
+    # 项目 .env 的 OpenAI 配置被隔离环境注入
+    assert seen["api_key"] == "project-key"
+    assert seen["base_url"] == "https://gateway.example/v1"
+    assert seen["model"] == "gpt-5.5"
+    assert seen["model_attr"] == "gpt-5.5"
+
+    # 六阶段都被调用
+    assert calls["triage"] == 1
+    assert calls["cluster"] == 1
+    assert calls["editor"] == 1
+    assert calls["writer"] == 1  # deep_dive_limit=1
+    assert calls["reviewer"] == 1
+
+    # id2 被聚合进 id0 -> 只剩 2 条，且 id0 拿到 id2 的证据链接
+    assert len(result.items) == 2
+    assert result.stage_stats["clusters_merged"] == 1
+    id0 = next(it for it in result.items if it.id == "id0")
+    assert "https://arxiv.org/abs/2606.2" in id0.evidence_urls
+    assert id0.title_zh == "中文id0"
+    assert id0.key_points == ["要点A"]
+    assert id0.analysis_confidence == "高"
+
+    # editor 的排序被采用
+    assert [it.id for it in result.items] == ["id1", "id0"]
+    assert result.brief_zh == "今日导读。"
+    assert any(it.body_zh for it in result.items)
 
 
 def test_openai_output_parser_accepts_embedded_json():

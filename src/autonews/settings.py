@@ -34,6 +34,12 @@ class AppSettings(BaseSettings):
     sources_path: Path = Field(default=Path("config/sources.yaml"))
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
+    # 已对 Supabase 应用 supabase/schema.sql 的新增列后置 True，才写 brief_zh/key_points 等新列。
+    supabase_extended_schema: bool = False
+    # 多智能体管线调参（可用 .env 覆盖）
+    agent_concurrency: int = 6
+    triage_cap: int = 60
+    deep_dive_limit: int = 20
 
     @field_validator(
         "output_dir",
@@ -105,6 +111,11 @@ def load_project_settings(
         sources_path=Path(raw_env.get("AUTO_NEWS_SOURCES_PATH") or "config/sources.yaml"),
         supabase_url=raw_env.get("SUPABASE_URL") or None,
         supabase_service_role_key=raw_env.get("SUPABASE_SERVICE_ROLE_KEY") or None,
+        supabase_extended_schema=str(raw_env.get("AUTO_NEWS_SUPABASE_EXTENDED") or "").lower()
+        in {"1", "true", "yes"},
+        agent_concurrency=int(raw_env.get("AUTO_NEWS_AGENT_CONCURRENCY") or 6),
+        triage_cap=int(raw_env.get("AUTO_NEWS_TRIAGE_CAP") or 60),
+        deep_dive_limit=int(raw_env.get("AUTO_NEWS_DEEP_DIVE_LIMIT") or 20),
     )
 
 

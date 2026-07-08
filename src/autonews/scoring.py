@@ -53,11 +53,12 @@ def _keyword_hits(text: str, keywords: list[str]) -> int:
 
 def _topic_match(record: SourceRecord, topic: TopicConfig) -> tuple[float, list[str]]:
     text = f"{record.title} {record.summary}".lower()
-    positive_hits = _keyword_hits(text, topic.keywords)
+    keywords = topic.match_keywords
+    positive_hits = _keyword_hits(text, keywords)
     negative_hits = _keyword_hits(text, topic.negative_keywords)
     if positive_hits == 0:
         return 0.0, []
-    relevance = min(1.0, (positive_hits / max(3, len(topic.keywords) / 3)) - negative_hits * 0.15)
+    relevance = min(1.0, (positive_hits / max(3, len(keywords) / 3)) - negative_hits * 0.15)
     reasons = [f"{topic.id}: {positive_hits} keyword match(es)"]
     if negative_hits:
         reasons.append(f"{topic.id}: {negative_hits} noise keyword(s)")
@@ -72,6 +73,8 @@ def score_record(
     record: SourceRecord,
     topics: list[TopicConfig],
     seen_keys: set[str],
+    *,
+    soft: bool = False,
 ) -> CandidateItem | None:
     matched_topics: list[str] = []
     reasons: list[str] = []
@@ -101,7 +104,9 @@ def score_record(
     impact = min(1.0, 0.35 + relevance * 0.45 + citation_bonus)
     total = round(relevance * 0.38 + novelty * 0.22 + credibility * 0.20 + impact * 0.20, 4)
 
-    if total < min(min_thresholds):
+    # soft=True 时保留关键词命中的边缘条目，交给 triage 智能体做语义判断；
+    # soft=False（如 --no-ai 路径）按主题 min_score 硬性过滤。
+    if not soft and total < min(min_thresholds):
         return None
 
     risk_flags = []
@@ -180,11 +185,12 @@ def score_and_dedupe(
     seen_keys: set[str],
     *,
     limit: int,
+    soft: bool = False,
 ) -> list[CandidateItem]:
     scored = [
         candidate
         for record in records
-        if (candidate := score_record(record, topics, seen_keys)) is not None
+        if (candidate := score_record(record, topics, seen_keys, soft=soft)) is not None
     ]
     return dedupe_candidates(scored)[:limit]
 
