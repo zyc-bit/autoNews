@@ -9,9 +9,13 @@ import Markdown from "./Markdown";
 export default function SignalDetail({
   item,
   bodyLoading = false,
+  starred = false,
+  onToggleStar,
 }: {
   item: ItemView | null;
   bodyLoading?: boolean;
+  starred?: boolean;
+  onToggleStar?: () => void;
 }) {
   const [lang, setLang] = useState<"zh" | "en">("zh");
   const scrollRef = useRef<HTMLElement>(null);
@@ -54,14 +58,29 @@ export default function SignalDetail({
               评分 {score.toFixed(1)}
             </span>
           )}
-          {hasEn && (
-            <button
-              onClick={() => setLang(isZh ? "en" : "zh")}
-              className="ml-auto shrink-0 rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              {isZh ? "看英文原始摘要" : "看中文解读"}
-            </button>
-          )}
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            {onToggleStar && (
+              <button
+                onClick={onToggleStar}
+                aria-pressed={starred}
+                className={`rounded-md border px-2 py-1 text-xs transition-colors ${
+                  starred
+                    ? "border-amber-300 bg-amber-50 text-amber-600 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-400"
+                    : "border-slate-200 text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                }`}
+              >
+                {starred ? "★ 已收藏" : "☆ 收藏"}
+              </button>
+            )}
+            {hasEn && (
+              <button
+                onClick={() => setLang(isZh ? "en" : "zh")}
+                className="rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                {isZh ? "看英文原始摘要" : "看中文解读"}
+              </button>
+            )}
+          </span>
         </div>
 
         <h1 className="mt-3 text-2xl font-bold leading-tight text-slate-900 dark:text-slate-50">

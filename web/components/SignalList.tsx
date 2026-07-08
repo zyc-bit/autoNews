@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ItemSummary, Run } from "@/lib/types";
 import { recencyBucket, BUCKETS } from "@/lib/format";
 import { BRIEF_ID } from "@/lib/brief";
@@ -15,14 +15,19 @@ export default function SignalList({
   brief,
   selectedId,
   onSelect,
+  readIds,
+  emptyHint,
 }: {
   signals: ItemSummary[];
   brief: Run | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  readIds?: Set<string>;
+  emptyHint?: string;
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("全部");
+  const searchRef = useRef<HTMLInputElement>(null);
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
@@ -61,6 +66,60 @@ export default function SignalList({
     return m;
   }, [filtered]);
 
+  /** 键盘导航用的可见顺序：速递入口在最前，然后按分组展开。 */
+  const flatIds = useMemo(() => {
+    const ids: string[] = [];
+    if (brief?.summary_markdown) ids.push(BRIEF_ID);
+    for (const b of BUCKETS) for (const s of groups[b] ?? []) ids.push(s.id);
+    return ids;
+  }, [groups, brief]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      const inInput =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target.isContentEditable;
+      if (inInput) {
+        if (e.key === "Escape") {
+          setQuery("");
+          (target as HTMLInputElement).blur();
+        }
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (e.key === "Escape") {
+        setQuery("");
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "j" || e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        const idx = selectedId ? flatIds.indexOf(selectedId) : -1;
+        const nextIdx =
+          e.key === "ArrowDown" || e.key === "j"
+            ? Math.min(idx + 1, flatIds.length - 1)
+            : Math.max(idx - 1, 0);
+        const next = flatIds[nextIdx];
+        if (next) onSelect(next);
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "o") && selectedId && selectedId !== BRIEF_ID) {
+        // 焦点在按钮上的 Enter 交给原生 click，避免双重动作
+        if (e.key === "Enter" && target.closest("button")) return;
+        const item = signals.find((s) => s.id === selectedId);
+        if (item?.url) window.open(item.url, "_blank", "noopener,noreferrer");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [flatIds, selectedId, onSelect, signals]);
+
   const clearFilters = () => {
     setQuery("");
     setCategory("全部");
@@ -71,9 +130,10 @@ export default function SignalList({
       <div className="space-y-3 p-4">
         <BriefCard run={brief} active={selectedId === BRIEF_ID} onSelect={() => onSelect(BRIEF_ID)} />
         <input
+          ref={searchRef}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索信号…"
+          placeholder="搜索信号…（按 / 聚焦）"
           aria-label="搜索信号"
           className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-slate-400 dark:border-slate-700 dark:bg-slate-900"
         />
@@ -98,13 +158,15 @@ export default function SignalList({
       <div className="pb-8">
         {filtered.length === 0 && (
           <div className="px-4 py-8 text-center text-sm text-slate-400">
-            <p>没有匹配的信号</p>
-            <button
-              onClick={clearFilters}
-              className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
-            >
-              清除筛选
-            </button>
+            <p>{emptyHint ?? "没有匹配的信号"}</p>
+            {(query || category !== "全部") && (
+              <button
+                onClick={clearFilters}
+                className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                清除筛选
+              </button>
+            )}
           </div>
         )}
         {BUCKETS.map((b) => {
@@ -116,7 +178,13 @@ export default function SignalList({
                 {b} · {list.length}
               </div>
               {list.map((s) => (
-                <SignalRow key={s.id} item={s} active={s.id === selectedId} onSelect={onSelect} />
+                <SignalRow
+                  key={s.id}
+                  item={s}
+                  active={s.id === selectedId}
+                  read={readIds?.has(s.id) ?? false}
+                  onSelect={onSelect}
+                />
               ))}
             </div>
           );

@@ -1,5 +1,21 @@
-// 左侧固定导航栏。本阶段为只读展示，收藏/登录/关注领域订阅在 B 阶段接入。
-export default function Sidebar() {
+export type SidebarView = "all" | "starred";
+
+/** 左侧固定导航栏。收藏为 localStorage 本地方案；登录/评论/领域订阅在 B 阶段接入。 */
+export default function Sidebar({
+  view,
+  onViewChange,
+  starredCount,
+}: {
+  view: SidebarView;
+  onViewChange: (view: SidebarView) => void;
+  starredCount: number;
+}) {
+  const itemCls = (active: boolean) =>
+    `flex w-full items-center justify-between rounded-md px-3 py-2 text-left transition-colors ${
+      active
+        ? "bg-slate-100 font-medium dark:bg-slate-800"
+        : "text-slate-500 hover:bg-slate-100/70 dark:text-slate-400 dark:hover:bg-slate-800/50"
+    }`;
   return (
     <aside className="hidden w-52 shrink-0 flex-col border-r border-slate-200 md:flex md:h-full dark:border-slate-800">
       <div className="px-4 py-4">
@@ -8,12 +24,13 @@ export default function Sidebar() {
       </div>
 
       <nav className="space-y-0.5 px-2 text-sm">
-        <span className="flex items-center rounded-md bg-slate-100 px-3 py-2 font-medium dark:bg-slate-800">
+        <button className={itemCls(view === "all")} onClick={() => onViewChange("all")}>
           今日信号
-        </span>
-        <span className="flex items-center justify-between rounded-md px-3 py-2 text-slate-400">
-          收藏 <span className="text-[10px]">待登录</span>
-        </span>
+        </button>
+        <button className={itemCls(view === "starred")} onClick={() => onViewChange("starred")}>
+          收藏
+          <span className="text-xs tabular-nums text-slate-400">{starredCount}</span>
+        </button>
       </nav>
 
       <div className="mt-6 px-4 text-xs font-medium uppercase tracking-wide text-slate-400">
@@ -24,8 +41,9 @@ export default function Sidebar() {
         <span className="block rounded-md px-3 py-1.5">AGI</span>
       </div>
 
-      <div className="mt-auto border-t border-slate-200 px-4 py-3 text-xs text-slate-400 dark:border-slate-800">
-        登录 / 评论 / 收藏即将上线
+      <div className="mt-auto space-y-1 border-t border-slate-200 px-4 py-3 text-xs text-slate-400 dark:border-slate-800">
+        <div>↑↓ 或 j/k 切换 · o 打开原文 · / 搜索</div>
+        <div>登录 / 评论即将上线</div>
       </div>
     </aside>
   );
