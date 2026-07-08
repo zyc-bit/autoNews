@@ -17,3 +17,34 @@ body {
   background: var(--background);
   color: var(--foreground);
 }
+
+/* 细幽灵滚动条：默认低调，hover 时加深；替代浏览器默认的粗滚动条。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(148 163 184 / 0.35) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background: rgb(148 163 184 / 0.35);
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(148 163 184 / 0.6);
+}
+@media (prefers-color-scheme: dark) {
+  * {
+    scrollbar-color: rgb(71 85 105 / 0.5) transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: rgb(71 85 105 / 0.5);
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: rgb(100 116 139 / 0.7);
+  }
+}
