@@ -66,6 +66,9 @@ def _topic_match(record: SourceRecord, topic: TopicConfig) -> tuple[float, list[
 
 
 def _source_weight(record: SourceRecord, topic: TopicConfig) -> float:
+    override = record.metadata.get("source_weight")
+    if isinstance(override, (int, float)) and override > 0:
+        return float(override)
     return topic.source_weights.get(record.source_type, topic.source_weights.get(record.source, 0.9))
 
 

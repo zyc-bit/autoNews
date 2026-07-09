@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from autonews.fetchers import parse_anthropic_news_records
+from autonews.fetchers import parse_anthropic_news_records, parse_html_news_records
 
 
 def test_parse_anthropic_news_records():
@@ -30,3 +30,39 @@ def test_parse_anthropic_news_records():
     assert records[0].source == "Anthropic News"
     assert records[0].source_type == "anthropic_news"
     assert records[0].published_at == datetime(2026, 7, 2, tzinfo=UTC)
+
+
+def test_parse_html_news_records_requires_same_site_and_date():
+    html = """
+    <main>
+      <article>
+        <a href="/news/day0-glm">Day0 适配智谱 GLM-5.2，国产算力生态继续扩展</a>
+        <span>2026-07-08</span>
+      </article>
+      <article>
+        <a href="https://other.example/news/copied">站外转载不应进入候选</a>
+        <span>2026-07-08</span>
+      </article>
+      <article>
+        <a href="/news/no-date">没有日期的旧入口不应进入候选</a>
+      </article>
+      <article>
+        <a href="/news/old">旧新闻会被 since 过滤</a>
+        <span>2026-06-01</span>
+      </article>
+      <a href="/about">关于我们</a>
+    </main>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Example News",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert len(records) == 1
+    assert records[0].title == "Day0 适配智谱 GLM-5.2，国产算力生态继续扩展"
+    assert records[0].url == "https://example.com/news/day0-glm"
+    assert records[0].source_type == "html_news"
+    assert records[0].published_at == datetime(2026, 7, 8, tzinfo=UTC)

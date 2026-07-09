@@ -94,3 +94,27 @@ def test_soft_prescreen_keeps_borderline_items():
     soft = score_and_dedupe([record], [topic], set(), limit=10, soft=True)
     assert len(strict) == 0
     assert len(soft) == 1
+
+
+def test_source_weight_metadata_overrides_type_weight():
+    topic = TopicConfig(
+        id="frontier_labs",
+        name="Frontier Labs",
+        keywords=["model release", "AI compute"],
+        source_weights={"html_news": 0.6},
+        min_score=0.1,
+    )
+    record = SourceRecord(
+        id="official-1",
+        title="AI compute model release lands on domestic accelerators",
+        summary="The model release is supported by a domestic AI compute stack.",
+        url="https://example.org/news/official-1",
+        source="Official",
+        source_type="html_news",
+        published_at=datetime.now(UTC),
+        metadata={"source_weight": 1.2},
+    )
+
+    item = score_and_dedupe([record], [topic], set(), limit=10)[0]
+
+    assert item.score.credibility == 1.0

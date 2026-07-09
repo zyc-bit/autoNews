@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlparse
 
 import feedparser
 import httpx
@@ -37,9 +37,31 @@ DEFAULT_HEADERS = {"User-Agent": DEFAULT_USER_AGENT}
 
 # RSS/网页正文抽取时的存储上限，避免把整篇长文塞进 summary。
 SUMMARY_CHAR_CAP = 4000
+HTML_NEWS_SUMMARY_CAP = 1000
 
 # 抓取并发上限（信号量），避免一次性打爆所有源。
 FETCH_CONCURRENCY = 10
+
+NOISE_LINK_TEXTS = {
+    "首页",
+    "更多",
+    "查看更多",
+    "查看详情",
+    "详情",
+    "新闻",
+    "新闻动态",
+    "新闻资讯",
+    "产品",
+    "解决方案",
+    "关于我们",
+    "联系我们",
+    "加入我们",
+    "隐私政策",
+    "法律声明",
+    "用户协议",
+    "登录",
+    "注册",
+}
 
 
 @dataclass
@@ -150,6 +172,18 @@ def _first_clean_match(pattern: str, text: str) -> str:
     return _clean_text(match.group(1)) if match else ""
 
 
+def _same_site(left: str, right: str) -> bool:
+    def normalize(host: str) -> str:
+        return host.lower().removeprefix("www.")
+
+    return normalize(urlparse(left).netloc) == normalize(urlparse(right).netloc)
+
+
+def _without_fragment(url: str) -> str:
+    parsed = urlparse(url)
+    return parsed._replace(fragment="").geturl()
+
+
 def _summary_from_anthropic_block(block: str, title: str, date_text: str) -> str:
     for match in re.finditer(r"<p[^>]*>(.*?)</p>", block, flags=re.I | re.S):
         summary = _clean_text(match.group(1))
@@ -176,7 +210,18 @@ def _extract_arxiv_id(url: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _record_from_feed_entry(entry: Any, source: str, source_type: str) -> SourceRecord:
+def _metadata_with_weight(
+    metadata: dict[str, Any] | None = None, source_weight: float | None = None
+) -> dict[str, Any]:
+    merged = dict(metadata or {})
+    if source_weight is not None:
+        merged["source_weight"] = source_weight
+    return merged
+
+
+def _record_from_feed_entry(
+    entry: Any, source: str, source_type: str, source_weight: float | None = None
+) -> SourceRecord:
     url = entry.get("link") or entry.get("id") or ""
     title = _clean_text(entry.get("title")) or url
     summary = _entry_summary(entry)
@@ -198,7 +243,7 @@ def _record_from_feed_entry(entry: Any, source: str, source_type: str) -> Source
         authors=authors,
         doi=doi,
         arxiv_id=arxiv_id,
-        metadata={"raw_id": entry.get("id")},
+        metadata=_metadata_with_weight({"raw_id": entry.get("id")}, source_weight),
     )
 
 
@@ -214,7 +259,7 @@ async def fetch_rss_source(
     feed = feedparser.parse(response.content)
     records: list[SourceRecord] = []
     for entry in feed.entries:
-        record = _record_from_feed_entry(entry, source.name, source.source_type)
+        record = _record_from_feed_entry(entry, source.name, source.source_type, source.weight)
         if record.published_at >= since:
             records.append(record)
     # 先按时间过滤再截断，避免头部旧条目挤掉窗口内的新条目。
@@ -277,7 +322,10 @@ async def fetch_hf_daily_papers(
                 published_at=published_at,
                 authors=authors,
                 arxiv_id=arxiv_id,
-                metadata={"upvotes": upvotes, "num_comments": paper.get("numComments")},
+                metadata=_metadata_with_weight(
+                    {"upvotes": upvotes, "num_comments": paper.get("numComments")},
+                    source.weight,
+                ),
             )
         )
     records.sort(key=lambda item: item.published_at, reverse=True)
@@ -288,6 +336,7 @@ def parse_anthropic_news_records(
     html_text: str,
     *,
     source_name: str = "Anthropic News",
+    source_weight: float | None = None,
     since: datetime | None = None,
     limit: int = 50,
 ) -> list[SourceRecord]:
@@ -327,7 +376,7 @@ def parse_anthropic_news_records(
                 source=source_name,
                 source_type="anthropic_news",
                 published_at=published_at,
-                metadata={"raw_date": date_text},
+                metadata=_metadata_with_weight({"raw_date": date_text}, source_weight),
             )
         )
     return records
@@ -345,6 +394,150 @@ async def fetch_anthropic_news_source(
     return parse_anthropic_news_records(
         response.text,
         source_name=source.name,
+        source_weight=source.weight,
+        since=since,
+        limit=limit,
+    )
+
+
+def _coerce_date(year: int, month: int, day: int) -> datetime | None:
+    try:
+        return datetime(year, month, day, tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _date_from_html_context(text: str) -> datetime | None:
+    cleaned = _clean_text(text)
+    patterns = (
+        # 2026-07-09 / 2026.07.09 / 2026年07月09日
+        r"(?P<y>20\d{2})\s*[-./年]\s*(?P<m>\d{1,2})\s*[-./月]\s*(?P<d>\d{1,2})\s*日?",
+        # 07.09.2026 / 07-09-2026
+        r"(?P<m>\d{1,2})\s*[-./]\s*(?P<d>\d{1,2})\s*[-./]\s*(?P<y>20\d{2})",
+        # 09. 2026-07 (common after line-wrapped day/month cards)
+        r"(?P<d>\d{1,2})\s*[.]\s*(?P<y>20\d{2})\s*[-./]\s*(?P<m>\d{1,2})",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, cleaned)
+        if not match:
+            continue
+        parts = {key: int(value) for key, value in match.groupdict().items()}
+        parsed = _coerce_date(parts["y"], parts["m"], parts["d"])
+        if parsed:
+            return parsed
+    return None
+
+
+def _anchor_label(block: str) -> str:
+    for pattern in (
+        r"<h[1-6][^>]*>(.*?)</h[1-6]>",
+        r'<[^>]+class=["\'][^"\']*(?:title|headline)[^"\']*["\'][^>]*>(.*?)</[^>]+>',
+    ):
+        value = _first_clean_match(pattern, block)
+        if value:
+            return value
+    for attr in ("title", "aria-label"):
+        value = _first_clean_match(rf'{attr}=["\']([^"\']+)["\']', block)
+        if value:
+            return value
+    text = _clean_text(block)
+    if text:
+        return text
+    return ""
+
+
+def _looks_like_news_title(title: str) -> bool:
+    if not title or title in NOISE_LINK_TEXTS:
+        return False
+    if len(title) < 8 or len(title) > 160:
+        return False
+    if any(noise in title for noise in ("版权所有", "ICP备", "公网安备", "二维码", "扫一扫")):
+        return False
+    has_cjk = any("\u3400" <= char <= "\u9fff" for char in title)
+    if has_cjk:
+        return True
+    return len(title.split()) >= 4
+
+
+def _html_item_context(html_text: str, start: int, end: int) -> str:
+    for tag in ("article", "li", "tr"):
+        prefix = html_text[max(0, start - 1200) : start]
+        suffix = html_text[end : min(len(html_text), end + 1200)]
+        openings = list(re.finditer(rf"<{tag}\b[^>]*>", prefix, flags=re.I))
+        closing = re.search(rf"</{tag}>", suffix, flags=re.I)
+        if openings and closing:
+            block_start = start - len(prefix) + openings[-1].start()
+            block_end = end + closing.end()
+            return html_text[block_start:block_end]
+    return html_text[max(0, start - 220) : min(len(html_text), end + 220)]
+
+
+def parse_html_news_records(
+    html_text: str,
+    *,
+    source_name: str,
+    source_url: str,
+    source_type: str = "html_news",
+    source_weight: float | None = None,
+    since: datetime | None = None,
+    limit: int = 50,
+) -> list[SourceRecord]:
+    """Parse a conservative list of dated news links from a static HTML page."""
+
+    cutoff = since or datetime.min.replace(tzinfo=UTC)
+    records: list[SourceRecord] = []
+    seen_urls: set[str] = set()
+    anchor_pattern = r'(<a\s+[^>]*href=["\'](?P<href>[^"\']+)["\'][^>]*>.*?</a>)'
+    for match in re.finditer(anchor_pattern, html_text, flags=re.I | re.S):
+        block = match.group(1)
+        href = html.unescape(match.group("href")).strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = _without_fragment(urljoin(source_url, href))
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not _same_site(url, source_url):
+            continue
+        title = _anchor_label(block)
+        if not _looks_like_news_title(title):
+            continue
+        context = _html_item_context(html_text, match.start(), match.end())
+        published_at = _date_from_html_context(context)
+        if not published_at or published_at < cutoff:
+            continue
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        records.append(
+            SourceRecord(
+                id=stable_hash(url),
+                title=title,
+                summary=_clean_text(context)[:HTML_NEWS_SUMMARY_CAP],
+                url=url,
+                source=source_name,
+                source_type=source_type,
+                published_at=published_at,
+                metadata=_metadata_with_weight({"source_page": source_url}, source_weight),
+            )
+        )
+    records.sort(key=lambda item: item.published_at, reverse=True)
+    return records[:limit]
+
+
+async def fetch_html_news_source(
+    client: httpx.AsyncClient,
+    source: RssSource,
+    *,
+    since: datetime,
+    limit: int = 50,
+) -> list[SourceRecord]:
+    response = await client.get(source.url)
+    response.raise_for_status()
+    return parse_html_news_records(
+        response.text,
+        source_name=source.name,
+        source_url=source.url,
+        source_type=source.source_type,
+        source_weight=source.weight,
         since=since,
         limit=limit,
     )
@@ -528,6 +721,8 @@ def _rss_fetcher_for(source: RssSource):
         return fetch_anthropic_news_source
     if source.source_type == "hf_papers":
         return fetch_hf_daily_papers
+    if source.source_type == "html_news":
+        return fetch_html_news_source
     return fetch_rss_source
 
 

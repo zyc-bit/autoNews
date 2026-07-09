@@ -1,8 +1,9 @@
 # autoNews 信息源配置。
 #
 # 字段说明：
-#   source_type: arxiv / rss / wechat / hf_papers / hackernews / anthropic_news
+#   source_type: arxiv / rss / wechat / hf_papers / hackernews / anthropic_news / html_news
 #                （wechat = 公众号经 RSS 桥接；hf_papers = Hugging Face Daily Papers JSON API）
+#                （html_news = 静态官网新闻列表页，保守抽取带日期的同站链接）
 #   language:    en / zh，影响正文抽取与提示词上下文
 #   weight:      可信度权重覆盖（不填则按 topics.yaml 里 source_type 的权重）
 #   enabled:     false 表示暂不抓取（列出以便随时启用）
@@ -121,6 +122,26 @@ rss:
     source_type: rss
     language: zh
     weight: 0.7
+  - name: 芯东西
+    url: https://zhidx.com/aichip001
+    source_type: html_news
+    language: zh
+    weight: 0.85
+  - name: 甲子光年
+    url: https://www.jazzyear.com/
+    source_type: html_news
+    language: zh
+    weight: 0.8
+  - name: AI科技评论
+    url: https://m.leiphone.com/author/AI%E7%A7%91%E6%8A%80%E8%AF%84%E8%AE%BA
+    source_type: html_news
+    language: zh
+    weight: 0.8
+  - name: PaperWeekly
+    url: https://www.jiqizhixin.com/columns/paperweekly
+    source_type: html_news
+    language: zh
+    weight: 0.9
   # 机器之心官网 RSS 从本机访问不稳定（经常超时/空 feed），建议走公众号桥接
   - name: 机器之心
     url: https://www.jiqizhixin.com/rss
@@ -128,6 +149,148 @@ rss:
     language: zh
     weight: 0.9
     enabled: false
+
+  # ================= 国产算力 / 芯片 / AI 基础设施官方动态 =================
+  - name: 昇腾 CANN
+    url: https://www.hiascend.com/activities/news
+    source_type: html_news
+    language: zh
+    weight: 1.0
+  - name: 寒武纪科技
+    url: https://www.cambricon.com/index.php?a=lists&c=index&catid=127&m=content
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  # 海光官网未找到稳定公开新闻列表；保留占位，建议优先关注 CAICT/中科曙光/权威媒体里的海光动态。
+  - name: 海光信息
+    url: https://www.hygon.cn/
+    source_type: html_news
+    language: zh
+    weight: 0.9
+    enabled: false
+  - name: 昆仑芯科技
+    url: https://www.kunlunxin.com/news
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 平头哥半导体
+    url: https://www.t-head.cn/news
+    source_type: html_news
+    language: zh
+    weight: 0.9
+  - name: 沐曦股份 MetaX
+    url: https://www.metax-tech.com/news.html
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 摩尔线程
+    url: https://www.mthreads.com/news
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 天数智芯
+    url: https://www.iluvatar.com/news
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 清微智能 Tsingmicro
+    url: https://www.tsingmicro.com/news
+    source_type: html_news
+    language: zh
+    weight: 0.9
+  - name: 壁仞科技 BirenTech
+    url: https://www.birentech.com/news/
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  # 燧原官网未找到稳定公开新闻列表；保留占位，后续可替换为官网新闻页或公众号桥接。
+  - name: 燧原科技 Enflame
+    url: http://www.enflame-tech.com/
+    source_type: html_news
+    language: zh
+    weight: 0.9
+    enabled: false
+  - name: 硅基流动 SiliconFlow
+    url: https://www.siliconflow.cn/news
+    source_type: html_news
+    language: zh
+    weight: 0.9
+  - name: 无问芯穹
+    url: https://www.infinigence-ai.com/
+    source_type: html_news
+    language: zh
+    weight: 0.9
+  - name: 众智 FlagOS
+    url: https://flagos.io/
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 清程极智
+    url: https://www.qc-ai.cn/news
+    source_type: html_news
+    language: zh
+    weight: 0.9
+  - name: 趋境科技
+    url: https://approaching-ai.com/
+    source_type: html_news
+    language: zh
+    weight: 0.85
+
+  # ================= 机构 / 政策 / 算力网络生态 =================
+  - name: 中国信通院 CAICT
+    url: https://www.caict.ac.cn/xwdt/ynxw/
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  # 中国算力大会没有稳定独立 feed；先用 CAICT 动态承接相关大会与中国算力平台消息。
+  - name: 中国算力大会（CAICT 动态占位）
+    url: https://www.caict.ac.cn/xwdt/ynxw/
+    source_type: html_news
+    language: zh
+    weight: 0.8
+    enabled: false
+  - name: 智源研究院
+    url: https://www.baai.ac.cn/zh-cn/news?formCategoryid=87
+    source_type: html_news
+    language: zh
+    weight: 1.0
+  - name: 鹏城实验室科研动态
+    url: https://www.pcl.ac.cn/html/943/
+    source_type: html_news
+    language: zh
+    weight: 1.0
+  # 启元实验室公开官网以招聘/机构信息为主，暂未找到稳定新闻列表。
+  - name: 启元实验室
+    url: https://qiyuanzp.zhiye.com/
+    source_type: html_news
+    language: zh
+    weight: 0.85
+    enabled: false
+  - name: 中科曙光
+    url: https://www.sugon.com/about/news
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 思朗科技 SmartLogic
+    url: https://www.smartlogictech.com/
+    source_type: html_news
+    language: zh
+    weight: 0.85
+  - name: 超算互联网
+    url: https://www.scnet.cn/home/news/active.html
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 人工智能产业发展联盟 AIIA
+    url: https://www.aiiaorg.cn/
+    source_type: html_news
+    language: zh
+    weight: 0.95
+  - name: 一体化算力网（国家数据局）
+    url: https://www.nda.gov.cn/sjj/swdt/mtsy/
+    source_type: html_news
+    language: zh
+    weight: 0.9
 
   # ================= 微信公众号（经 RSS 桥接，见 docs/wechat-sources.md） =================
   # 部署 wewe-rss / wechat2rss 后，把桥接生成的 feed URL 填到 url 并置 enabled: true。
@@ -149,6 +312,18 @@ rss:
     source_type: wechat
     language: zh
     weight: 0.85
+    enabled: false
+  - name: 半导体行业观察（公众号）
+    url: http://127.0.0.1:4000/feeds/REPLACE_ME.atom
+    source_type: wechat
+    language: zh
+    weight: 0.85
+    enabled: false
+  - name: 燧原科技 Enflame（公众号）
+    url: http://127.0.0.1:4000/feeds/REPLACE_ME.atom
+    source_type: wechat
+    language: zh
+    weight: 0.9
     enabled: false
 
   # ================= 需代理（配置 AUTONEWS_HTTP_PROXY 后可启用） =================
