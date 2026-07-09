@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ItemSummary, Run } from "@/lib/types";
 import { recencyBucket, BUCKETS } from "@/lib/format";
 import { BRIEF_ID } from "@/lib/brief";
+import { getTitleDisplay } from "@/lib/title";
 import BriefCard from "./BriefCard";
 import SignalRow from "./SignalRow";
 
@@ -63,7 +64,7 @@ export default function SignalList({
     return signals.filter((s) => {
       if (category !== "全部" && (s.category ?? "未分类") !== category) return false;
       if (query) {
-        const hay = `${s.title_zh ?? ""} ${s.title} ${s.summary_zh ?? ""}`.toLowerCase();
+        const hay = `${getTitleDisplay(s).searchText} ${s.summary_zh ?? ""}`.toLowerCase();
         if (!hay.includes(query.toLowerCase())) return false;
       }
       return true;

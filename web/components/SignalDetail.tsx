@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ItemView } from "@/lib/types";
 import { formatDate } from "@/lib/format";
+import { getTitleDisplay } from "@/lib/title";
 import Markdown from "./Markdown";
 
 /** item 可能只含列表轻量字段（详情请求还在路上，bodyLoading=true），全字段到位后自动补全。 */
@@ -34,7 +35,8 @@ export default function SignalDetail({
   }
 
   const isZh = lang === "zh";
-  const title = isZh ? item.title_zh || item.title : item.title;
+  const title = getTitleDisplay(item);
+  const detailTitle = isZh ? title.primary : item.title;
   const body = isZh ? item.body_zh : null;
   const summary = isZh ? item.summary_zh || item.summary : item.summary;
   const topics = item.topic_ids ?? [];
@@ -93,8 +95,18 @@ export default function SignalDetail({
         </div>
 
         <h1 className="mt-3 text-2xl font-bold leading-tight text-slate-900 dark:text-slate-50">
-          {title}
+          {detailTitle}
         </h1>
+        {isZh && title.original && (
+          <p className="mt-2 text-2xl font-bold leading-tight text-slate-500 dark:text-slate-400">
+            原题：{title.original}
+          </p>
+        )}
+        {!isZh && title.primary && title.primary !== item.title && (
+          <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">
+            中文标题：{title.primary}
+          </p>
+        )}
 
         {(authors.length > 0 || topics.length > 0) && (
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">

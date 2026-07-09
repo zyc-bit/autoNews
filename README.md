@@ -17,6 +17,10 @@
 
 ## Setup
 
+Python commands in this repository should use the project-local `.venv` environment. Keep
+dependency installation and test execution inside `.venv` so local runs do not depend on global
+Python packages.
+
 ```bash
 uv sync
 cp .env.example .env
@@ -56,6 +60,7 @@ uv run autonews sources validate --live   # 检查每个源的可达性
 uv run autonews run --since 24h --limit 30
 uv run autonews run --dry-run
 uv run autonews report --date 2026-06-25
+.venv/bin/python -m pytest               # 使用项目本地虚拟环境运行测试
 ```
 
 `--dry-run` uses deterministic sample records and skips the pipeline plus external HTTP. `sources validate --live` performs live network checks for the **enabled** sources.

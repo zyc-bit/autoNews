@@ -58,6 +58,10 @@ benchmarks, dates, author claims, or conclusions. When the source is thin, say l
 原文信息有限 rather than padding with guesses."""
 
 
+def _has_chinese_text(value: str | None) -> bool:
+    return bool(value and any("\u3400" <= char <= "\u9fff" for char in value))
+
+
 class TriageVerdict(BaseModel):
     id: str
     keep: bool = True
@@ -89,6 +93,15 @@ class AnalystOutput(BaseModel):
     novelty: str = ""
     confidence: Literal["高", "中", "低"] = "中"
     caveats: list[str] = Field(default_factory=list)
+
+
+class TitleTranslationItem(BaseModel):
+    id: str
+    title_zh: str = ""
+
+
+class TitleTranslationOutput(BaseModel):
+    items: list[TitleTranslationItem] = Field(default_factory=list)
 
 
 class BlogOutput(BaseModel):
@@ -302,7 +315,10 @@ class OpenAINewsOrchestrator:
         }
         prompt = (
             "Read the item and produce a grounded structured analysis. Return ONLY JSON with: "
-            "`id`, `title_zh` (concise Chinese headline), `summary_zh` (2-3 Chinese sentences), "
+            "`id`, `title_zh` (required concise Simplified Chinese headline: if the original "
+            "title is already Chinese, reuse/polish that Chinese title; otherwise translate/localize "
+            "the title into Chinese while keeping technical names in English), "
+            "`summary_zh` (2-3 Chinese sentences), "
             f"`category` (one of {'/'.join(CATEGORIES)}), `key_points` (2-4 Chinese bullet strings, "
             "each grounded), `novelty` (one Chinese sentence on what is new), `confidence` "
             "(高/中/低 for evidence strength), `caveats` (0-3 Chinese strings). Keep technical "
@@ -317,6 +333,31 @@ class OpenAINewsOrchestrator:
             return AnalystOutput.model_validate({**raw, "id": raw.get("id") or item.id})
         except Exception:  # noqa: BLE001
             return None
+
+    async def _translate_missing_titles(self, items: list[CandidateItem]) -> dict[str, str]:
+        if not items:
+            return {}
+        instructions = (
+            f"{SYSTEM_PROMPT}\n\nYou are a headline translator for a Chinese research brief."
+        )
+        payload = [{"id": item.id, "title": item.title} for item in items]
+        prompt = (
+            "Translate/localize each title into a concise Simplified Chinese headline. If the "
+            "original title is already Chinese, return that Chinese title unchanged or lightly "
+            "polished. Keep technical terms, model names, datasets, organization names, and product "
+            "names in English. Return ONLY JSON: {\"items\":[{\"id\":\"...\",\"title_zh\":\"...\"}]}.\n\n"
+            + _dumps(payload)
+        )
+        raw = await self._run_structured(
+            name="title-translator", instructions=instructions, prompt=prompt, timeout=90.0
+        )
+        if not isinstance(raw, dict):
+            return {}
+        try:
+            parsed = TitleTranslationOutput.model_validate(raw)
+        except Exception:  # noqa: BLE001
+            return {}
+        return {item.id: item.title_zh.strip() for item in parsed.items if item.title_zh.strip()}
 
     # ---- stage 4: writer --------------------------------------------------------
 
@@ -512,7 +553,18 @@ class OpenAINewsOrchestrator:
                     item.analysis_confidence = note.confidence
                     if note.caveats:
                         item.risk_flags = sorted(set(item.risk_flags) | set(note.caveats))
+                if not item.title_zh and _has_chinese_text(item.title):
+                    item.title_zh = item.title
             stage_stats["analyzed"] = len(notes)
+            missing_title_items = [item for item in primaries if not item.title_zh]
+            if missing_title_items:
+                progress(f"补全 {len(missing_title_items)} 条中文标题…")
+                translations = await self._translate_missing_titles(missing_title_items)
+                for item in missing_title_items:
+                    item.title_zh = translations.get(item.id) or item.title_zh
+                    if not item.title_zh and _has_chinese_text(item.title):
+                        item.title_zh = item.title
+                stage_stats["titles_backfilled"] = sum(1 for item in missing_title_items if item.title_zh)
 
             # Stage 4+5: writer + reviewer —— 高优先级条目深度解读并核查
             deep_items = primaries[: max(0, deep_dive_limit)]

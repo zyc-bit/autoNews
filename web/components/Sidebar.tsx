@@ -2,7 +2,7 @@ import ThemeToggle from "./ThemeToggle";
 
 export type SidebarView = "all" | "starred" | "domain";
 
-// id 对齐 config/topics.yaml 的主题 id（量子计算 / AI推理系统暂无对应后端主题，待补充）。
+// id 对齐 config/topics.yaml 的主题 id（全部五个领域后端均有对应主题）。
 const DOMAINS: { id: string; label: string }[] = [
   { id: "ai4s", label: "AI for Science" },
   { id: "agi", label: "AGI" },

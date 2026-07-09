@@ -191,3 +191,44 @@ topics:
       hackernews: 0.85
       wechat: 1.00
     min_score: 0.42
+  - id: quantum_computing
+    name: Quantum Computing
+    description: Quantum hardware, error correction, algorithms, and the intersection of quantum computing with AI.
+    keywords:
+      - quantum computing
+      - quantum computer
+      - qubit
+      - quantum error correction
+      - fault-tolerant quantum
+      - quantum supremacy
+      - quantum advantage
+      - superconducting qubit
+      - trapped ion
+      - quantum algorithm
+      - quantum machine learning
+      - quantum annealing
+    keywords_zh:
+      - 量子计算
+      - 量子计算机
+      - 量子比特
+      - 量子纠错
+      - 容错量子
+      - 量子霸权
+      - 量子优越性
+      - 超导量子
+      - 离子阱
+      - 量子算法
+      - 量子机器学习
+    negative_keywords:
+      - quantum leap
+      - stock price
+      - marketing
+      - beginner guide
+    source_weights:
+      arxiv: 1.15
+      openalex: 1.05
+      semantic_scholar: 1.05
+      hf_papers: 1.05
+      wechat: 0.95
+      rss: 0.90
+    min_score: 0.50

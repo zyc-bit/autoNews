@@ -6,6 +6,8 @@
 //   * 去掉入选理由/证据/风险 debug 块与结尾的方法说明、运行元数据
 //   * 英文标签本地化（兼容历史数据）
 
+import { localizeTitleFallback } from "./title";
+
 export const BRIEF_ID = "__brief__";
 
 const DEEP_DIVE_RE = /^#{2,6}\s*(Deep Dive|深度解读)\s*$/i;
@@ -16,7 +18,9 @@ const ITEM_BLOCK_RE = /^(Why selected|Evidence|Risks\s*\/\s*caveats|入选理由
 
 /** 提取每条 pick 的标题（入口卡预览用）。 */
 export function briefPicks(md: string): string[] {
-  return [...md.matchAll(/^###\s+\d+[.、]\s*\[([^\]]+)\]/gm)].map((m) => m[1]);
+  return [...md.matchAll(/^###\s+\d+[.、]\s*\[([^\]]+)\]/gm)].map((m) =>
+    localizeTitleFallback(m[1]),
+  );
 }
 
 function localize(line: string): string {
@@ -75,6 +79,17 @@ export function cleanBriefMarkdown(md: string): string {
         if (HEADER_META_RE.test(line)) continue;
       }
     }
+    const heading = line.match(/^(###\s+\d+[.、]\s*)\[([^\]]+)\]\(([^)]+)\)(.*)$/);
+    if (heading) {
+      const [, prefix, rawTitle, url, suffix] = heading;
+      const localizedTitle = localizeTitleFallback(rawTitle);
+      if (localizedTitle && localizedTitle !== rawTitle) {
+        out.push(`${prefix}[${localizedTitle}](${url})${suffix}`, "", `原题：${rawTitle}`);
+        emittedAny = true;
+        continue;
+      }
+    }
+
     const l = localize(line);
     if (l.trim()) emittedAny = true;
     out.push(l);

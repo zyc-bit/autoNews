@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import type { ItemSummary } from "@/lib/types";
+import { getTitleDisplay } from "@/lib/title";
 
 /** 分类 → 色点，与筛选 chips 共用一套语义色。未分类/未知为灰。 */
 export const CATEGORY_DOT: Record<string, string> = {
@@ -31,17 +32,17 @@ export default function SignalRow({
     if (active) ref.current?.scrollIntoView({ block: "nearest" });
   }, [active]);
 
-  const title = item.title_zh || item.title;
+  const title = getTitleDisplay(item);
   const category = item.category ?? "未分类";
   return (
     <button
       ref={ref}
       onClick={() => onSelect(item.id)}
       aria-current={active}
-      className={`block w-full scroll-mt-9 border-l-2 px-4 py-2.5 text-left transition-colors ${
+      className={`block w-full scroll-mt-9 border-b border-l-2 border-slate-200/80 px-4 py-3 text-left transition-colors dark:border-slate-800/80 ${
         active
-          ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/35"
-          : "border-transparent hover:bg-slate-100/70 dark:hover:bg-slate-800/40"
+          ? "border-l-indigo-500 bg-indigo-50/80 shadow-[inset_0_1px_0_rgb(255_255_255_/_0.75)] dark:bg-indigo-950/40 dark:shadow-none"
+          : "border-l-transparent bg-white/70 hover:bg-slate-100/80 dark:bg-slate-950/20 dark:hover:bg-slate-800/50"
       }`}
     >
       <span
@@ -51,8 +52,19 @@ export default function SignalRow({
             : "text-slate-800 dark:text-slate-200"
         }`}
       >
-        {title}
+        {title.primary}
       </span>
+      {title.original && (
+        <span
+          className={`mt-1 block truncate text-sm leading-snug ${
+            read && !active
+              ? "text-slate-400/80 dark:text-slate-500/80"
+              : "text-slate-500 dark:text-slate-400"
+          }`}
+        >
+          原题：{title.original}
+        </span>
+      )}
       <span className="mt-1 flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
         <span
           className={`size-1.5 shrink-0 rounded-full ${CATEGORY_DOT[category] ?? "bg-slate-300 dark:bg-slate-600"}`}

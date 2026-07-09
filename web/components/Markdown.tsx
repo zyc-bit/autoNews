@@ -9,6 +9,22 @@ export default function Markdown({ children }: { children: string }) {
         remarkPlugins={[remarkGfm]}
         components={{
           a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
+          p: ({ node: _node, children, ...props }) => {
+            const text = String(children);
+            const isOriginalTitle = text.startsWith("原题：");
+            return (
+              <p
+                {...props}
+                className={
+                  isOriginalTitle
+                    ? "text-xl font-semibold leading-tight text-slate-500 dark:text-slate-400"
+                    : undefined
+                }
+              >
+                {children}
+              </p>
+            );
+          },
         }}
       >
         {children}

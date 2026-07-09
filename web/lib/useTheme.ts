@@ -6,19 +6,19 @@ import { applyResolvedTheme, resolveTheme, THEME_STORAGE_KEY, type ThemePreferen
 function loadPreference(): ThemePreference {
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return raw === "light" || raw === "dark" || raw === "system" ? raw : "system";
+    return raw === "light" || raw === "dark" || raw === "system" ? raw : "light";
   } catch {
-    return "system";
+    return "light";
   }
 }
 
 /**
- * 主题偏好（浅色/深色/跟随系统）。初始状态固定为 "system"，与静态导出时的构建期
+ * 主题偏好（浅色/深色/跟随系统）。初始状态固定为 "light"，与静态导出时的构建期
  * 渲染结果保持一致，避免 hydration mismatch；挂载后再读取 localStorage 真实偏好。
  * mounted 前 preference 不代表真实偏好，消费方应据此不高亮任何选项。
  */
 export function useTheme() {
-  const [preference, setPreference] = useState<ThemePreference>("system");
+  const [preference, setPreference] = useState<ThemePreference>("light");
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
