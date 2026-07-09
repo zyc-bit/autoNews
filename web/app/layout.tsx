@@ -10,9 +10,15 @@ export const metadata: Metadata = {
   },
 };
 
+// 阻塞执行，避免首屏主题闪烁；key/取值/解析规则需与 lib/theme.ts 保持一致。
+const THEME_INIT_SCRIPT = `(function(){try{var KEY="autonews.theme.v1";var s=localStorage.getItem(KEY);var pref=s==="light"||s==="dark"?s:"system";var dark=pref==="dark"||(pref==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);var root=document.documentElement;root.classList.toggle("dark",dark);root.style.colorScheme=dark?"dark":"light";}catch(e){}})();`;
+
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="zh-CN">
+    <html lang="zh-CN" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
       <body className="antialiased">{children}</body>
     </html>
   );

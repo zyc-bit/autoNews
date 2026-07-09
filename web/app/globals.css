@@ -1,16 +1,16 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
+/* dark: 变体改为由 .dark class 驱动（而非 prefers-color-scheme），配合手动主题切换。 */
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   --background: #f8fafc;
   --foreground: #0f172a;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0b1120;
-    --foreground: #e2e8f0;
-  }
+:root.dark {
+  --background: #0b1120;
+  --foreground: #e2e8f0;
 }
 
 body {
@@ -51,14 +51,39 @@ body {
 *::-webkit-scrollbar-thumb:hover {
   background: rgb(148 163 184 / 0.6);
 }
-@media (prefers-color-scheme: dark) {
-  * {
-    scrollbar-color: rgb(71 85 105 / 0.5) transparent;
-  }
-  *::-webkit-scrollbar-thumb {
-    background: rgb(71 85 105 / 0.5);
-  }
-  *::-webkit-scrollbar-thumb:hover {
-    background: rgb(100 116 139 / 0.7);
-  }
+:root.dark * {
+  scrollbar-color: rgb(71 85 105 / 0.5) transparent;
+}
+:root.dark *::-webkit-scrollbar-thumb {
+  background: rgb(71 85 105 / 0.5);
+}
+:root.dark *::-webkit-scrollbar-thumb:hover {
+  background: rgb(100 116 139 / 0.7);
+}
+
+/* 中间栏（信号列表）滚动条：比全局幽灵滚动条更粗更深，突出「这里可以滚动」。
+   新版 Chrome/Firefox 都已实现标准的 scrollbar-width/-color，会盖过下面 ::-webkit-scrollbar
+   的像素宽度设置，所以这里必须显式把 scrollbar-width 从全局的 thin 改回 auto。 */
+.signal-list-scroll {
+  scrollbar-width: auto;
+  scrollbar-color: rgb(100 116 139 / 0.55) transparent;
+}
+.signal-list-scroll::-webkit-scrollbar {
+  width: 11px;
+}
+.signal-list-scroll::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background: rgb(100 116 139 / 0.55);
+}
+.signal-list-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(100 116 139 / 0.8);
+}
+:root.dark .signal-list-scroll {
+  scrollbar-color: rgb(148 163 184 / 0.45) transparent;
+}
+:root.dark .signal-list-scroll::-webkit-scrollbar-thumb {
+  background: rgb(148 163 184 / 0.45);
+}
+:root.dark .signal-list-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(148 163 184 / 0.7);
 }

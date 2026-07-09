@@ -15,17 +15,27 @@ function load(key: string): Set<string> {
 /**
  * localStorage 持久化的 id 集合（已读 / 收藏用，登录体系上线前的本地方案）。
  * cap 限制持久化数量防止无限增长（保留最新加入的）。
+ * 初始值固定为空集合（与静态导出的服务端渲染结果一致，避免 hydration mismatch），
+ * 挂载后再读真实值；写回 effect 要等真实值加载完成才启用，否则会先把空集合写回去、
+ * 覆盖掉 localStorage 里已有的数据。
  */
 export function useLocalIdSet(key: string, cap = 5000) {
-  const [ids, setIds] = useState<Set<string>>(() => load(key));
+  const [ids, setIds] = useState<Set<string>>(() => new Set());
+  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
+    setIds(load(key));
+    setLoaded(true);
+  }, [key]);
+
+  useEffect(() => {
+    if (!loaded) return;
     try {
       window.localStorage.setItem(key, JSON.stringify([...ids].slice(-cap)));
     } catch {
       // 隐私模式等场景下写入失败可忽略
     }
-  }, [ids, key, cap]);
+  }, [ids, key, cap, loaded]);
 
   const add = useCallback((id: string) => {
     setIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));

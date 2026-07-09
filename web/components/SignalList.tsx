@@ -17,6 +17,12 @@ export default function SignalList({
   onSelect,
   readIds,
   emptyHint,
+  paginated = false,
+  page = 0,
+  hasMore = false,
+  loading = false,
+  onPrevPage,
+  onNextPage,
 }: {
   signals: ItemSummary[];
   brief: Run | null;
@@ -24,10 +30,18 @@ export default function SignalList({
   onSelect: (id: string) => void;
   readIds?: Set<string>;
   emptyHint?: string;
+  /** 翻页视图：隐藏搜索/分类（否则只能筛当前页，容易造成"明明有结果却显示无匹配"），改为翻页控件。 */
+  paginated?: boolean;
+  page?: number;
+  hasMore?: boolean;
+  loading?: boolean;
+  onPrevPage?: () => void;
+  onNextPage?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("全部");
   const searchRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
@@ -44,18 +58,17 @@ export default function SignalList({
     ];
   }, [signals]);
 
-  const filtered = useMemo(
-    () =>
-      signals.filter((s) => {
-        if (category !== "全部" && (s.category ?? "未分类") !== category) return false;
-        if (query) {
-          const hay = `${s.title_zh ?? ""} ${s.title} ${s.summary_zh ?? ""}`.toLowerCase();
-          if (!hay.includes(query.toLowerCase())) return false;
-        }
-        return true;
-      }),
-    [signals, query, category],
-  );
+  const filtered = useMemo(() => {
+    if (paginated) return signals;
+    return signals.filter((s) => {
+      if (category !== "全部" && (s.category ?? "未分类") !== category) return false;
+      if (query) {
+        const hay = `${s.title_zh ?? ""} ${s.title} ${s.summary_zh ?? ""}`.toLowerCase();
+        if (!hay.includes(query.toLowerCase())) return false;
+      }
+      return true;
+    });
+  }, [signals, query, category, paginated]);
 
   const groups = useMemo(() => {
     const m: Record<string, ItemSummary[]> = {};
@@ -73,6 +86,11 @@ export default function SignalList({
     for (const b of BUCKETS) for (const s of groups[b] ?? []) ids.push(s.id);
     return ids;
   }, [groups, brief]);
+
+  // 翻页替换整页内容后回到顶部，避免停留在上一页的滚动位置。
+  useEffect(() => {
+    if (paginated) scrollRef.current?.scrollTo(0, 0);
+  }, [paginated, page]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -126,40 +144,50 @@ export default function SignalList({
   };
 
   return (
-    <div className="w-full border-b border-slate-200 md:h-full md:flex-1 md:overflow-y-auto md:border-b-0 md:border-r dark:border-slate-800">
+    <div
+      ref={scrollRef}
+      className="signal-list-scroll w-full border-b border-slate-200 md:h-full md:flex-1 md:overflow-y-auto md:border-b-0 md:border-r dark:border-slate-800"
+    >
       <div className="space-y-3 p-4">
         <BriefCard run={brief} active={selectedId === BRIEF_ID} onSelect={() => onSelect(BRIEF_ID)} />
-        <input
-          ref={searchRef}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索信号…（按 / 聚焦）"
-          aria-label="搜索信号"
-          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none transition-shadow focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-indigo-600 dark:focus:ring-indigo-950"
-        />
-        <div className="flex flex-wrap gap-1.5">
-          {categories.map(({ name, count }) => (
-            <button
-              key={name}
-              onClick={() => setCategory(name)}
-              aria-pressed={category === name}
-              className={`rounded-full px-2.5 py-1 text-xs transition-colors ${
-                category === name
-                  ? "bg-indigo-600 text-white dark:bg-indigo-500"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-              }`}
-            >
-              {name} <span className="tabular-nums opacity-55">{count}</span>
-            </button>
-          ))}
-        </div>
+        {!paginated && (
+          <>
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索信号…（按 / 聚焦）"
+              aria-label="搜索信号"
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none transition-shadow focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-indigo-600 dark:focus:ring-indigo-950"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {categories.map(({ name, count }) => (
+                <button
+                  key={name}
+                  onClick={() => setCategory(name)}
+                  aria-pressed={category === name}
+                  className={`rounded-full px-2.5 py-1 text-xs transition-colors ${
+                    category === name
+                      ? "bg-indigo-600 text-white dark:bg-indigo-500"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  }`}
+                >
+                  {name} <span className="tabular-nums opacity-55">{count}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
 
       <div className="pb-8">
-        {filtered.length === 0 && (
+        {filtered.length === 0 && loading && (
+          <div className="px-4 py-8 text-center text-sm text-slate-400">加载中…</div>
+        )}
+        {filtered.length === 0 && !loading && (
           <div className="px-4 py-8 text-center text-sm text-slate-400">
             <p>{emptyHint ?? "没有匹配的信号"}</p>
-            {(query || category !== "全部") && (
+            {!paginated && (query || category !== "全部") && (
               <button
                 onClick={clearFilters}
                 className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
@@ -189,6 +217,25 @@ export default function SignalList({
             </div>
           );
         })}
+        {paginated && (
+          <div className="flex items-center justify-center gap-3 px-4 py-4 text-xs">
+            <button
+              onClick={onPrevPage}
+              disabled={page === 0 || loading}
+              className="rounded-md border border-slate-200 px-3 py-1 text-slate-500 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+            >
+              上一页
+            </button>
+            <span className="tabular-nums text-slate-400">第 {page + 1} 页</span>
+            <button
+              onClick={onNextPage}
+              disabled={!hasMore || loading}
+              className="rounded-md border border-slate-200 px-3 py-1 text-slate-500 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+            >
+              下一页
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
