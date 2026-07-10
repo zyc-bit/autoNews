@@ -4,14 +4,14 @@ import { useEffect, useRef } from "react";
 import type { ItemSummary } from "@/lib/types";
 import { getTitleDisplay } from "@/lib/title";
 
-/** 分类 → 色点，与筛选 chips 共用一套语义色。未分类/未知为灰。 */
+/** 分类中文名 → 分类色令牌类名。按设计规范 §3 六类色相映射，与筛选 chips 共用一套语义色；未知/未分类归中性色。 */
 export const CATEGORY_DOT: Record<string, string> = {
-  研究: "bg-sky-500",
-  产品: "bg-violet-500",
-  观点: "bg-amber-500",
-  政策: "bg-rose-500",
-  行业: "bg-cyan-500",
-  其他: "bg-slate-400",
+  研究: "bg-cat-research",
+  产品: "bg-cat-product",
+  观点: "bg-cat-opinion",
+  政策: "bg-cat-policy",
+  行业: "bg-cat-industry",
+  其他: "bg-cat-neutral",
 };
 
 export default function SignalRow({
@@ -34,47 +34,42 @@ export default function SignalRow({
 
   const title = getTitleDisplay(item);
   const category = item.category ?? "未分类";
+
   return (
     <button
       ref={ref}
       onClick={() => onSelect(item.id)}
       aria-current={active}
-      className={`block w-full scroll-mt-9 border-b border-l-2 border-slate-200/80 px-4 py-3 text-left transition-colors dark:border-slate-800/80 ${
+      className={`block w-full scroll-mt-9 border-b border-l-2 border-line px-4 py-3 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand ${
         active
-          ? "border-l-indigo-500 bg-indigo-50/80 shadow-[inset_0_1px_0_rgb(255_255_255_/_0.75)] dark:bg-indigo-950/40 dark:shadow-none"
-          : "border-l-transparent bg-white/70 hover:bg-slate-100/80 dark:bg-slate-950/20 dark:hover:bg-slate-800/50"
+          ? "border-l-brand bg-brand-soft"
+          : "border-l-transparent hover:bg-surface-2"
       }`}
     >
+      {/* 中文标题为主视觉：默认 ink，选中态转品牌色，已读态灰化为 ink-3 以保持已读/未读区分明显。 */}
       <span
-        className={`line-clamp-2 text-sm leading-snug ${
-          read && !active
-            ? "text-slate-400 dark:text-slate-500"
-            : "text-slate-800 dark:text-slate-200"
+        className={`line-clamp-2 text-[15px] font-medium leading-snug ${
+          active ? "text-brand-ink" : read ? "text-ink-3" : "text-ink"
         }`}
       >
         {title.primary}
       </span>
       {title.original && (
         <span
-          className={`mt-1 block truncate text-sm leading-snug ${
-            read && !active
-              ? "text-slate-400/80 dark:text-slate-500/80"
-              : "text-slate-500 dark:text-slate-400"
+          className={`mt-0.5 block truncate text-[13px] leading-snug text-ink-3 ${
+            read && !active ? "opacity-70" : ""
           }`}
         >
           原题：{title.original}
         </span>
       )}
-      <span className="mt-1 flex items-center gap-1.5 text-xs text-slate-400 dark:text-slate-500">
-        <span
-          className={`size-1.5 shrink-0 rounded-full ${CATEGORY_DOT[category] ?? "bg-slate-300 dark:bg-slate-600"}`}
-        />
-        <span className="shrink-0">{category}</span>
+      {/* 元信息行：分类名用 ink-2（比来源/分数稍强，呼应色点），来源与分数用 ink-3。 */}
+      <span className="mt-1.5 flex items-center gap-1.5 text-xs text-ink-3">
+        <span className={`size-1.5 shrink-0 rounded-full ${CATEGORY_DOT[category] ?? "bg-cat-neutral"}`} />
+        <span className="shrink-0 text-ink-2">{category}</span>
         {item.source && <span className="truncate">· {item.source}</span>}
         {item.total_score != null && (
-          <span className="ml-auto shrink-0 text-[10px] tabular-nums">
-            {item.total_score.toFixed(2)}
-          </span>
+          <span className="ml-auto shrink-0 tabular-nums">{item.total_score.toFixed(2)}</span>
         )}
       </span>
     </button>

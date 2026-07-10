@@ -17,7 +17,7 @@ export default function ThemeToggle() {
     <div
       role="group"
       aria-label="主题切换"
-      className="inline-flex gap-0.5 rounded-full bg-slate-200/70 p-0.5 dark:bg-slate-800"
+      className="inline-flex gap-0.5 rounded-lg bg-surface-2 p-0.5"
     >
       {OPTIONS.map((opt) => {
         const active = mounted && preference === opt.value;
@@ -28,10 +28,10 @@ export default function ThemeToggle() {
             title={opt.title}
             aria-pressed={active}
             onClick={() => setPreference(opt.value)}
-            className={`rounded-full px-2.5 py-1 text-xs transition-colors ${
+            className={`rounded-md px-2.5 py-1 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
               active
-                ? "bg-indigo-600 text-white dark:bg-indigo-500"
-                : "text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-700"
+                ? "bg-surface text-ink shadow-sm"
+                : "text-ink-2 hover:text-ink"
             }`}
           >
             {opt.label}

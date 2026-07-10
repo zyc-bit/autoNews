@@ -209,8 +209,15 @@ export default function Home() {
         <DataError message={queryErrorMessage(fatalListError)} onRetry={retryList} />
       </div>
     ) : (
-      <div className="md:flex md:h-full">
-        <div className={mobileDetailOpen ? "hidden md:contents" : "contents"}>
+      <div className="md:flex md:h-full md:min-h-0">
+        {/* 列表栏：固定约 400px，滚动区域交给 SignalList 自身；桌面态用 surface 与阅读区的 canvas 拉开层次。 */}
+        <div
+          className={
+            mobileDetailOpen
+              ? "hidden md:block md:h-full md:min-h-0 md:w-[360px] xl:w-[400px] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
+              : "md:h-full md:min-h-0 md:w-[360px] xl:w-[400px] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
+          }
+        >
           <SignalList
             signals={visibleSignals}
             brief={view === "all" && paged.page === 0 ? brief : null}
@@ -236,12 +243,19 @@ export default function Home() {
             onRetryBrief={loadBrief}
           />
         </div>
-        <div className={mobileDetailOpen ? "block md:contents" : "hidden md:contents"}>
-          <div className="border-b border-slate-200 bg-white px-3 py-2 md:hidden dark:border-slate-800 dark:bg-slate-950">
+        {/* 阅读区：自适应剩余宽度，min-w-0 防止长文本把列宽撑开。 */}
+        <div
+          className={
+            mobileDetailOpen
+              ? "block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:bg-canvas"
+              : "hidden md:block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:bg-canvas"
+          }
+        >
+          <div className="border-b border-line bg-surface px-3 py-2 md:hidden">
             <button
               type="button"
               onClick={() => setMobileDetailOpen(false)}
-              className="rounded-md px-2 py-1.5 text-sm font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/50"
+              className="rounded-md px-2 py-1.5 text-sm font-medium text-brand-ink transition-colors duration-150 hover:bg-brand-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
             >
               ← 返回列表
             </button>
@@ -263,7 +277,7 @@ export default function Home() {
     );
 
   return (
-    <div className="min-h-screen md:flex md:h-screen md:min-h-0 md:overflow-hidden">
+    <div className="min-h-screen bg-canvas text-ink md:flex md:h-screen md:min-h-0 md:overflow-hidden">
       <Sidebar
         view={view}
         onViewChange={handleViewChange}
@@ -271,7 +285,7 @@ export default function Home() {
         activeDomain={domainId}
         onDomainSelect={handleDomainSelect}
       />
-      <main className="min-w-0 md:flex-1 md:overflow-hidden">{content}</main>
+      <main className="min-w-0 bg-canvas md:flex-1 md:overflow-hidden">{content}</main>
     </div>
   );
 }

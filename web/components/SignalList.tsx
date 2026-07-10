@@ -158,7 +158,7 @@ export default function SignalList({
   return (
     <div
       ref={scrollRef}
-      className="signal-list-scroll w-full border-b border-slate-200 md:h-full md:flex-1 md:overflow-y-auto md:border-b-0 md:border-r dark:border-slate-800"
+      className="signal-list-scroll w-full border-b border-line bg-surface md:h-full md:flex-1 md:overflow-y-auto md:border-b-0"
     >
       <div className="space-y-3 p-4">
         <BriefCard run={brief} active={selectedId === BRIEF_ID} onSelect={() => onSelect(BRIEF_ID)} />
@@ -171,7 +171,7 @@ export default function SignalList({
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索信号…（按 / 聚焦）"
               aria-label="搜索信号"
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none transition-shadow focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-indigo-600 dark:focus:ring-indigo-950"
+              className="w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-sm text-ink outline-none transition-colors duration-150 placeholder:text-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
             />
             <div className="flex flex-wrap gap-1.5">
               {categories.map(({ name, count }) => (
@@ -179,13 +179,13 @@ export default function SignalList({
                   key={name}
                   onClick={() => setCategory(name)}
                   aria-pressed={category === name}
-                  className={`rounded-full px-2.5 py-1 text-xs transition-colors ${
+                  className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
                     category === name
-                      ? "bg-indigo-600 text-white dark:bg-indigo-500"
-                      : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                      ? "bg-brand-soft text-brand-ink"
+                      : "bg-surface-2 text-ink-2 hover:text-ink"
                   }`}
                 >
-                  {name} <span className="tabular-nums opacity-55">{count}</span>
+                  {name} <span className="tabular-nums opacity-60">{count}</span>
                 </button>
               ))}
             </div>
@@ -196,15 +196,15 @@ export default function SignalList({
       <div className="pb-8">
         {error && <DataError message={error} onRetry={onRetry} compact />}
         {filtered.length === 0 && loading && !error && (
-          <div className="px-4 py-8 text-center text-sm text-slate-400">加载中…</div>
+          <div className="px-4 py-8 text-center text-sm text-ink-3">加载中…</div>
         )}
         {filtered.length === 0 && !loading && !error && (
-          <div className="px-4 py-8 text-center text-sm text-slate-400">
+          <div className="px-4 py-8 text-center text-sm text-ink-3">
             <p>{emptyHint ?? "没有匹配的信号"}</p>
             {!paginated && (query || category !== "全部") && (
               <button
                 onClick={clearFilters}
-                className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                className="mt-3 rounded-md border border-line px-3 py-1 text-xs text-ink-2 transition-colors duration-150 hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
               >
                 清除筛选
               </button>
@@ -216,7 +216,8 @@ export default function SignalList({
           if (!list || list.length === 0) return null;
           return (
             <div key={b}>
-              <div className="sticky top-0 z-10 border-b border-slate-200/70 bg-slate-100/90 px-4 py-1.5 text-xs font-medium text-slate-500 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-400">
+              {/* 分组条吸顶：bg 与列表面板同色（surface）+ backdrop-blur，滚动时不透出下方行内容。 */}
+              <div className="sticky top-0 z-10 border-b border-line bg-surface/90 px-4 py-1.5 text-xs font-medium tracking-wide text-ink-3 backdrop-blur">
                 {b} · {list.length}
               </div>
               {list.map((s) => (
@@ -236,15 +237,15 @@ export default function SignalList({
             <button
               onClick={onPrevPage}
               disabled={page === 0 || loading}
-              className="rounded-md border border-slate-200 px-3 py-1 text-slate-500 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="rounded-md border border-line px-3 py-1.5 text-ink-2 transition-colors duration-150 hover:bg-surface-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
             >
               上一页
             </button>
-            <span className="tabular-nums text-slate-400">第 {page + 1} 页</span>
+            <span className="tabular-nums text-ink-3">第 {page + 1} 页</span>
             <button
               onClick={onNextPage}
               disabled={!hasMore || loading}
-              className="rounded-md border border-slate-200 px-3 py-1 text-slate-500 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="rounded-md border border-line px-3 py-1.5 text-ink-2 transition-colors duration-150 hover:bg-surface-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
             >
               下一页
             </button>

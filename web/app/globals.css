@@ -4,18 +4,81 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  /* 设计令牌 · 浅色主题：冷白纸感分层 */
+  --canvas: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef1f5;
+  --ink: #16213a;
+  --ink-2: #5b6b84;
+  --ink-3: #94a3b8;
+  --line: #e3e8ef;
+  --line-2: #d3dae4;
+  --brand: #4f46e5;
+  --brand-ink: #4338ca;
+  --brand-soft: #eef0fe;
+  --cat-research: #0369a1;
+  --cat-product: #6d28d9;
+  --cat-opinion: #b45309;
+  --cat-policy: #be123c;
+  --cat-industry: #0e7490;
+  --cat-neutral: #64748b;
+
+  /* 兼容旧变量名，防止遗漏引用 */
+  --background: var(--canvas);
+  --foreground: var(--ink);
 }
 
 :root.dark {
-  --background: #0b1120;
-  --foreground: #e2e8f0;
+  /* 设计令牌 · 深色主题：深蓝黑 elevation 分层，非纯黑 */
+  --canvas: #0a0e1a;
+  --surface: #111726;
+  --surface-2: #1a2336;
+  --ink: #e7ecf5;
+  --ink-2: #9fadc4;
+  --ink-3: #64748b;
+  --line: #202a40;
+  --line-2: #2c3852;
+  --brand: #818cf8;
+  --brand-ink: #a5b4fc;
+  --brand-soft: #1e2340;
+  --cat-research: #38bdf8;
+  --cat-product: #a78bfa;
+  --cat-opinion: #fbbf24;
+  --cat-policy: #fb7185;
+  --cat-industry: #22d3ee;
+  --cat-neutral: #94a3b8;
+
+  --background: var(--canvas);
+  --foreground: var(--ink);
+}
+
+/* 把运行时 CSS 变量映射为 Tailwind utility：bg-canvas / text-ink / border-line 等。 */
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-line: var(--line);
+  --color-line-2: var(--line-2);
+  --color-brand: var(--brand);
+  --color-brand-ink: var(--brand-ink);
+  --color-brand-soft: var(--brand-soft);
+  --color-cat-research: var(--cat-research);
+  --color-cat-product: var(--cat-product);
+  --color-cat-opinion: var(--cat-opinion);
+  --color-cat-policy: var(--cat-policy);
+  --color-cat-industry: var(--cat-industry);
+  --color-cat-neutral: var(--cat-neutral);
+
+  /* 浅色卡片阴影；深色主题不用阴影，靠 surface 分层 + 边框区分层级 */
+  --shadow-card: 0 1px 2px rgb(22 33 58 / 0.04), 0 4px 16px rgb(22 33 58 / 0.05);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--canvas);
+  color: var(--ink);
   /* 显式中文字体栈：避免 Linux/Windows 上回退到观感很差的默认字体 */
   font-family:
     ui-sans-serif,
@@ -32,10 +95,17 @@ body {
     sans-serif;
 }
 
-/* 细幽灵滚动条：默认低调，hover 时加深；替代浏览器默认的粗滚动条。 */
+/* 选中文本：品牌浅底 + 品牌文字色，两主题共用同一组令牌自动适配 */
+::selection {
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+/* 细幽灵滚动条：默认低调，hover 时加深；替代浏览器默认的粗滚动条。
+   颜色统一用 --ink-3 令牌 + color-mix 控制透明度，深浅主题各自调了一档不透明度以保证可见度。 */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgb(148 163 184 / 0.35) transparent;
+  scrollbar-color: color-mix(in srgb, var(--ink-3) 35%, transparent) transparent;
 }
 *::-webkit-scrollbar {
   width: 8px;
@@ -46,19 +116,19 @@ body {
 }
 *::-webkit-scrollbar-thumb {
   border-radius: 8px;
-  background: rgb(148 163 184 / 0.35);
+  background: color-mix(in srgb, var(--ink-3) 35%, transparent);
 }
 *::-webkit-scrollbar-thumb:hover {
-  background: rgb(148 163 184 / 0.6);
+  background: color-mix(in srgb, var(--ink-3) 60%, transparent);
 }
 :root.dark * {
-  scrollbar-color: rgb(71 85 105 / 0.5) transparent;
+  scrollbar-color: color-mix(in srgb, var(--ink-3) 45%, transparent) transparent;
 }
 :root.dark *::-webkit-scrollbar-thumb {
-  background: rgb(71 85 105 / 0.5);
+  background: color-mix(in srgb, var(--ink-3) 45%, transparent);
 }
 :root.dark *::-webkit-scrollbar-thumb:hover {
-  background: rgb(100 116 139 / 0.7);
+  background: color-mix(in srgb, var(--ink-3) 70%, transparent);
 }
 
 /* 中间栏（信号列表）滚动条：比全局幽灵滚动条更粗更深，突出「这里可以滚动」。
@@ -66,24 +136,24 @@ body {
    的像素宽度设置，所以这里必须显式把 scrollbar-width 从全局的 thin 改回 auto。 */
 .signal-list-scroll {
   scrollbar-width: auto;
-  scrollbar-color: rgb(100 116 139 / 0.55) transparent;
+  scrollbar-color: color-mix(in srgb, var(--ink-2) 55%, transparent) transparent;
 }
 .signal-list-scroll::-webkit-scrollbar {
   width: 11px;
 }
 .signal-list-scroll::-webkit-scrollbar-thumb {
   border-radius: 8px;
-  background: rgb(100 116 139 / 0.55);
+  background: color-mix(in srgb, var(--ink-2) 55%, transparent);
 }
 .signal-list-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgb(100 116 139 / 0.8);
+  background: color-mix(in srgb, var(--ink-2) 80%, transparent);
 }
 :root.dark .signal-list-scroll {
-  scrollbar-color: rgb(148 163 184 / 0.45) transparent;
+  scrollbar-color: color-mix(in srgb, var(--ink-2) 45%, transparent) transparent;
 }
 :root.dark .signal-list-scroll::-webkit-scrollbar-thumb {
-  background: rgb(148 163 184 / 0.45);
+  background: color-mix(in srgb, var(--ink-2) 45%, transparent);
 }
 :root.dark .signal-list-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgb(148 163 184 / 0.7);
+  background: color-mix(in srgb, var(--ink-2) 70%, transparent);
 }

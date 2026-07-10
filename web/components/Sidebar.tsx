@@ -18,24 +18,23 @@ export default function Sidebar({
   onDomainSelect: (id: string) => void;
 }) {
   const itemCls = (active: boolean) =>
-    `flex w-full items-center justify-between rounded-md px-3 py-2 text-left transition-colors ${
-      active
-        ? "bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300"
-        : "text-slate-500 hover:bg-slate-100/70 dark:text-slate-400 dark:hover:bg-slate-800/50"
+    `flex h-9 w-full items-center justify-between gap-2 rounded-md px-3 text-left transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+      active ? "bg-brand-soft font-medium text-brand-ink" : "text-ink-2 hover:bg-surface-2"
     }`;
   const mobileTabCls = (active: boolean) =>
-    `min-h-10 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
-      active
-        ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
-        : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+    `min-h-10 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+      active ? "bg-brand-soft text-brand-ink" : "text-ink-2 hover:bg-surface-2"
     }`;
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-950/95">
+      <header className="sticky top-0 z-30 border-b border-line bg-surface/95 px-3 py-2 backdrop-blur md:hidden">
         <div className="flex min-w-0 items-center justify-between gap-2">
-          <div className="shrink-0 font-semibold">
-            auto<span className="text-indigo-600 dark:text-indigo-400">News</span>
+          <div className="shrink-0 text-base font-semibold tracking-tight">
+            <span className="text-ink">auto</span>
+            <span className="bg-gradient-to-r from-[#6366f1] to-[#8b5cf6] bg-clip-text text-transparent">
+              News
+            </span>
           </div>
           <ThemeToggle />
         </div>
@@ -65,10 +64,8 @@ export default function Sidebar({
               onChange={(event) => {
                 if (event.target.value) onDomainSelect(event.target.value);
               }}
-              className={`h-10 w-full min-w-0 rounded-md border-0 px-2 text-sm font-medium outline-none ring-0 ${
-                view === "domain"
-                  ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
-                  : "bg-transparent text-slate-600 dark:text-slate-300"
+              className={`h-10 w-full min-w-0 rounded-md border-0 px-2 text-sm font-medium outline-none ring-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+                view === "domain" ? "bg-brand-soft text-brand-ink" : "bg-transparent text-ink-2"
               }`}
             >
               <option value="">领域</option>
@@ -82,12 +79,15 @@ export default function Sidebar({
         </nav>
       </header>
 
-      <aside className="hidden w-52 shrink-0 flex-col border-r border-slate-200 md:flex md:h-full dark:border-slate-800">
+      <aside className="hidden shrink-0 flex-col border-r border-line bg-surface md:flex md:h-full md:w-56 xl:w-60">
         <div className="px-4 py-4">
-          <div className="font-semibold">
-            auto<span className="text-indigo-600 dark:text-indigo-400">News</span>
+          <div className="text-base font-semibold tracking-tight">
+            <span className="text-ink">auto</span>
+            <span className="bg-gradient-to-r from-[#6366f1] to-[#8b5cf6] bg-clip-text text-transparent">
+              News
+            </span>
           </div>
-          <div className="text-xs text-slate-400">前沿动态 · 可追溯</div>
+          <div className="mt-0.5 text-xs text-ink-3">前沿动态 · 可追溯</div>
         </div>
 
         <nav className="space-y-0.5 px-2 text-sm">
@@ -96,13 +96,13 @@ export default function Sidebar({
           </button>
           <button className={itemCls(view === "starred")} onClick={() => onViewChange("starred")}>
             收藏
-            <span className="text-xs tabular-nums text-slate-400">{starredCount}</span>
+            <span className="rounded-full bg-surface-2 px-1.5 py-0.5 text-xs tabular-nums text-ink-2">
+              {starredCount}
+            </span>
           </button>
         </nav>
 
-        <div className="mt-6 px-4 text-xs font-medium uppercase tracking-wide text-slate-400">
-          关注领域
-        </div>
+        <div className="mt-6 px-4 text-xs tracking-wide text-ink-3">关注领域</div>
         <div className="mt-2 space-y-0.5 px-2 text-sm">
           {TOPICS.map((d) => (
             <button
@@ -115,13 +115,15 @@ export default function Sidebar({
           ))}
         </div>
 
-        <div className="mt-auto space-y-2 border-t border-slate-200 px-4 py-3 text-xs text-slate-400 dark:border-slate-800">
+        <div className="mt-auto border-t border-line px-4 py-4 text-xs text-ink-3">
           <div className="flex items-center justify-between">
-            <span>主题</span>
+            <span className="text-ink-2">主题</span>
             <ThemeToggle />
           </div>
-          <div>↑↓ 或 j/k 切换 · o 打开原文 · / 搜索</div>
-          <div>登录 / 评论即将上线</div>
+          <div className="mt-3 space-y-1.5 leading-relaxed">
+            <p>↑↓ 或 j/k 切换 · o 打开原文 · / 搜索</p>
+            <p>登录 / 评论即将上线</p>
+          </div>
         </div>
       </aside>
     </>
