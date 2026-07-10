@@ -100,14 +100,14 @@ def test_source_weight_metadata_overrides_type_weight():
     topic = TopicConfig(
         id="frontier_labs",
         name="Frontier Labs",
-        keywords=["model release", "AI compute"],
+        keywords=["model release", "official research"],
         source_weights={"html_news": 0.6},
         min_score=0.1,
     )
     record = SourceRecord(
         id="official-1",
-        title="AI compute model release lands on domestic accelerators",
-        summary="The model release is supported by a domestic AI compute stack.",
+        title="Official research lab announces a model release",
+        summary="The model release includes reproducible evaluation results.",
         url="https://example.org/news/official-1",
         source="Official",
         source_type="html_news",

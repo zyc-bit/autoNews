@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import Counter
 from collections.abc import Callable
@@ -9,8 +10,16 @@ from datetime import UTC, datetime
 
 import httpx
 
-from autonews.exceptions import PublicationGateError, SupabaseError
+from autonews.exceptions import (
+    AutoNewsError,
+    LarkBaseError,
+    LarkWikiError,
+    PublicationGateError,
+    SupabaseError,
+)
 from autonews.fetchers import FetchResult, fetch_all_sources
+from autonews.lark_sink import save_run_lark
+from autonews.lark_wiki_sink import save_run_lark_wiki
 from autonews.models import NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.openai_agents import OpenAINewsOrchestrator
 from autonews.render import render_report, rerender_run
@@ -52,12 +61,20 @@ def sample_records(now: datetime | None = None) -> list[SourceRecord]:
             ["C. Builder"],
         ),
         (
-            "Energy efficient AI accelerators for distributed training",
-            "A new accelerator design reduces energy for large-scale AI compute and distributed training.",
-            "https://example.org/ai-compute",
-            "rss",
-            None,
-            ["D. Engineer"],
+            "Coupled Earth system model improves regional climate projections",
+            "A new Earth system model couples atmosphere, ocean, land, and carbon-cycle processes for CMIP climate simulation.",
+            "https://example.org/earth-system-model",
+            "arxiv",
+            "2606.00003",
+            ["D. Modeler"],
+        ),
+        (
+            "AI-HPC workflows couple foundation models with exascale simulations",
+            "An AI-HPC convergence system combines machine learning for high-performance computing with in situ model steering.",
+            "https://example.org/ai-hpc-convergence",
+            "arxiv",
+            "2606.00004",
+            ["E. Systems Researcher"],
         ),
     ]
     records = []
@@ -244,7 +261,88 @@ async def run_news_workflow(
     await save_items(settings.database_path, items)
     run = write_run_files(run, settings.output_dir)
     await save_run(settings.database_path, run)
-    if not dry_run and settings.supabase_url and settings.supabase_service_role_key:
+
+    sync_attempted = False
+    sync_errors: list[AutoNewsError] = []
+    if not dry_run and settings.lark_wiki_enabled:
+        sync_attempted = True
+        _progress("发布 Markdown 到飞书知识库…")
+        try:
+            wiki_result = await asyncio.to_thread(
+                save_run_lark_wiki,
+                run,
+                cli_bin=settings.lark_cli_bin,
+                parent_url=settings.lark_wiki_parent_url,
+                identity=settings.lark_identity,
+                project_root=settings.project_root,
+                timeout=settings.lark_timeout,
+            )
+            run.metadata["lark_wiki"] = "synced"
+            run.metadata["lark_wiki_action"] = wiki_result.action
+            run.metadata["lark_wiki_navigation_action"] = (
+                wiki_result.navigation_action
+            )
+            run.metadata["lark_wiki_node_token"] = wiki_result.node_token
+            run.metadata["lark_wiki_document_token"] = wiki_result.document_token
+            run.metadata["lark_wiki_url"] = wiki_result.url
+            run.metadata.pop("lark_wiki_error", None)
+            _progress(
+                "飞书知识库发布完成"
+                + ("（新建子文档）" if wiki_result.action == "created" else "（更新子文档）")
+            )
+        except LarkWikiError as exc:
+            logger.warning("Lark Wiki publication failed (local copy saved): %s", exc)
+            run.metadata["lark_wiki"] = "failed"
+            run.metadata["lark_wiki_error"] = str(exc)
+            for key in (
+                "lark_wiki_action",
+                "lark_wiki_navigation_action",
+                "lark_wiki_node_token",
+                "lark_wiki_document_token",
+                "lark_wiki_url",
+            ):
+                run.metadata.pop(key, None)
+            _progress(f"飞书知识库发布失败（本地副本已保存）：{exc}")
+            sync_errors.append(
+                LarkWikiError(f"Lark Wiki publication failed after local save: {exc}")
+            )
+
+    if not dry_run and settings.lark_enabled:
+        sync_attempted = True
+        _progress("同步到飞书多维表格…")
+        try:
+            result = await asyncio.to_thread(
+                save_run_lark,
+                run,
+                cli_bin=settings.lark_cli_bin,
+                base_token=settings.lark_base_token,
+                table_id=settings.lark_table_id,
+                identity=settings.lark_identity,
+                project_root=settings.project_root,
+                timezone_name=settings.lark_timezone,
+                timeout=settings.lark_timeout,
+            )
+            run.metadata["lark_base"] = "synced"
+            run.metadata["lark_base_action"] = result.action
+            run.metadata["lark_base_record_id"] = result.record_id
+            run.metadata.pop("lark_base_error", None)
+            _progress(
+                "飞书多维表格同步完成"
+                + ("（新增）" if result.action == "created" else "（更新）")
+            )
+        except LarkBaseError as exc:
+            logger.warning("Lark Base sync failed (local copy saved): %s", exc)
+            run.metadata["lark_base"] = "failed"
+            run.metadata["lark_base_error"] = str(exc)
+            run.metadata.pop("lark_base_action", None)
+            run.metadata.pop("lark_base_record_id", None)
+            _progress(f"飞书多维表格同步失败（本地副本已保存）：{exc}")
+            sync_errors.append(
+                LarkBaseError(f"Lark Base sync failed after local save: {exc}")
+            )
+
+    if not dry_run and settings.supabase_enabled:
+        sync_attempted = True
         _progress("同步到 Supabase…")
         try:
             await save_run_supabase(
@@ -254,19 +352,28 @@ async def run_news_workflow(
                 extended=settings.supabase_extended_schema,
             )
             run.metadata["supabase"] = "synced"
+            run.metadata.pop("supabase_error", None)
             _progress("Supabase 同步完成")
         except (SupabaseError, httpx.HTTPError) as exc:
             logger.warning("Supabase sync failed (local copy saved): %s", exc)
             run.metadata["supabase_error"] = str(exc)
             run.metadata["supabase"] = "failed"
-            _progress(f"Supabase 同步失败(本地副本已保存):{exc}")
-            run = write_run_files(run, settings.output_dir)
-            await save_run(settings.database_path, run)
-            if isinstance(exc, SupabaseError):
-                raise
-            raise SupabaseError(f"Supabase sync failed after local save: {exc}") from exc
+            _progress(f"Supabase 同步失败（本地副本已保存）：{exc}")
+            sync_errors.append(
+                exc
+                if isinstance(exc, SupabaseError)
+                else SupabaseError(f"Supabase sync failed after local save: {exc}")
+            )
+
+    if sync_attempted:
         run = write_run_files(run, settings.output_dir)
         await save_run(settings.database_path, run)
+
+    if len(sync_errors) == 1:
+        raise sync_errors[0]
+    if sync_errors:
+        details = "; ".join(str(error) for error in sync_errors)
+        raise AutoNewsError(f"External syncs failed after local save: {details}")
     return run
 
 

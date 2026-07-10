@@ -43,6 +43,10 @@ def test_supabase_run_row_excludes_local_sync_diagnostics():
     run = _sample_run()
     run.metadata.update(
         {
+            "lark_base": "failed",
+            "lark_base_action": "updated",
+            "lark_base_error": "lark transport detail",
+            "lark_base_record_id": "rec_internal",
             "supabase": "failed",
             "supabase_error": "internal transport detail",
             "records_collected": 12,

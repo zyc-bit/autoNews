@@ -9,12 +9,10 @@ topics:
       - molecular discovery
       - protein design
       - materials discovery
-      - climate model
       - differentiable simulation
       - automated laboratory
       - neural operator
       - drug discovery
-      - weather forecasting
     keywords_zh:
       - 科学智能
       - AI for Science
@@ -24,7 +22,6 @@ topics:
       - 药物发现
       - 神经算子
       - 科学大模型
-      - 气象预报
       - 自动化实验室
     negative_keywords:
       - tutorial
@@ -115,43 +112,158 @@ topics:
       wechat: 0.95
       rss: 0.90
     min_score: 0.48
-  - id: superintelligent_compute
-    name: Superintelligent Fusion Computing
-    description: Large-scale AI compute, neuromorphic or hybrid systems, accelerated simulation, and AI-compute co-design.
+  - id: earth_system_model
+    name: Earth System Models (ESM)
+    description: Development, evaluation, intercomparison, and application of coupled physical and data-driven Earth system models spanning the atmosphere, ocean, land, cryosphere, biosphere, biogeochemistry, and carbon-cycle feedbacks.
     keywords:
-      - superintelligence
-      - AI compute
-      - fusion computing
-      - neuromorphic
-      - wafer-scale
-      - optical computing
-      - quantum machine learning
-      - accelerator
-      - energy efficient AI
-      - distributed training
-      - inference optimization
+      - Earth system model
+      - Earth system models
+      - Earth system modeling
+      - Earth system modelling
+      - CMIP7
+      - CMIP6
+      - CESM
+      - E3SM
+      - CMIP
+      - coupled climate model
+      - coupled climate models
+      - Earth system prediction
+      - Community Earth System Model
+      - Energy Exascale Earth System Model
+      - ESMValTool
+      - UKESM
+      - EC-Earth
+      - CAS-ESM
+      - BCC-ESM
+      - FGOALS
+      - climate simulation
+      - climate simulations
+      - climate projection
+      - climate projections
+      - atmosphere-ocean coupled model
+      - atmosphere-ocean coupled models
+      - general circulation model
+      - general circulation models
+      - land surface model
+      - land surface models
+      - carbon cycle model
+      - carbon cycle models
+      - Earth system digital twin
+      - climate reanalysis
+      - numerical weather prediction
+      - data-driven weather model
+      - data-driven weather models
     keywords_zh:
-      - 超级智能
-      - 算力
-      - 神经形态
-      - 光计算
-      - 量子机器学习
-      - 加速器
-      - 分布式训练
-      - 推理优化
-      - 芯片
+      - 地球系统模型
+      - 地球系统模式
+      - 地球系统建模
+      - 地球系统模拟
+      - 地球系统数值模拟
+      - 地球系统预测
+      - 耦合模式比较计划
+      - 气候模式比较计划
+      - 多圈层耦合模式
+      - 耦合气候模型
+      - 耦合气候模式
+      - 全球气候模型
+      - 全球气候模式
+      - 大气海洋耦合
+      - 陆面模型
+      - 陆面模式
+      - 碳循环模型
+      - 碳循环气候耦合
+      - 气候模拟
+      - 气候预估
+      - 地球系统数字孪生
+      - 气候再分析
+      - 数值天气预报
     negative_keywords:
-      - gaming benchmark
-      - stock price
-      - consumer GPU sale
+      - enterprise service management
+      - energy system model
+      - European Stability Mechanism
+      - experience sampling method
+      - electronic support measures
+      - environmental and social management
+      - event stream management
+      - tutorial
+      - course announcement
+      - job posting
     source_weights:
-      arxiv: 1.05
-      openalex: 1.00
-      semantic_scholar: 1.00
+      arxiv: 1.15
+      openalex: 1.10
+      semantic_scholar: 1.10
       hf_papers: 1.05
+      html_news: 1.00
       wechat: 0.95
+      rss: 1.00
+    min_score: 0.48
+  - id: ai_hpc_convergence
+    name: AI-HPC Convergence
+    description: Research and systems at the intersection of AI and high-performance computing, including AI-assisted HPC software and operations, HPC-scale scientific AI, and coupled simulation-AI-data workflows with measurable system, workflow, performance, energy, or resilience advances.
+    keywords:
+      - AI-HPC convergence
+      - AI and HPC convergence
+      - convergence of AI and HPC
+      - convergence of HPC and AI
+      - AI for high-performance computing
+      - machine learning for high-performance computing
+      - AI for HPC
+      - AI-HPC workflows
+      - AI HPC convergence
+      - HPC-AI convergence
+      - AI-HPC workflow
+      - AI-enabled HPC
+      - AI-driven HPC
+      - machine learning for HPC
+      - HPC for scientific AI
+      - AI-coupled HPC workflow
+      - AI at exascale
+      - MLPerf HPC
+      - intelligent HPC operations
+      - agentic AI for HPC operations
+    keywords_zh:
+      - AI 与 HPC 融合
+      - AI与HPC融合
+      - AI-HPC 融合
+      - AI-HPC融合
+      - HPC-AI 融合
+      - HPC-AI融合
+      - AI 与高性能计算融合
+      - AI与高性能计算融合
+      - 人工智能与高性能计算融合
+      - 高性能计算与人工智能融合
+      - AI 赋能高性能计算
+      - AI赋能高性能计算
+      - 面向 HPC 的机器学习
+      - 面向HPC的机器学习
+      - AI-HPC 工作流
+      - AI-HPC工作流
+    negative_keywords:
+      - consumer GPU
+      - gaming benchmark
+      - graphics card review
+      - cryptocurrency mining
+      - stock price
+      - AI PC
+      - smartphone chip
+      - edge AI device
+      - cloud GPU pricing
+      - model API pricing
+      - prompt engineering
+      - beginner guide
+      - giveaway
+      - sponsored content
+      - data center construction
+    source_weights:
+      arxiv: 1.10
+      openalex: 1.05
+      semantic_scholar: 1.05
+      hf_papers: 1.05
+      html_news: 0.95
+      wechat: 0.90
       rss: 0.95
-    min_score: 0.50
+      hackernews: 0.85
+    min_score: 0.48
   - id: frontier_labs
     name: Frontier Labs and Industry
     description: Frontier model releases, product launches, safety/policy moves, and industry dynamics from major AI labs.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
+from pathlib import Path
 
 from autonews.models import CandidateItem, ScoreBreakdown, SourceRecord, utc_now
 from autonews.render import render_report
@@ -13,6 +15,173 @@ from autonews.scoring import (
     select_source_diverse_items,
 )
 from autonews.topics import TopicConfig, build_topic_query, load_topics
+
+
+def test_production_topic_catalog_matches_web():
+    repository_root = Path(__file__).resolve().parents[1]
+    topics_path = repository_root / "config" / "topics.yaml"
+    topics = load_topics(topics_path)
+    topic_ids = [topic.id for topic in topics.topics]
+
+    assert topic_ids == [
+        "ai4s",
+        "agi",
+        "scientific_discovery",
+        "earth_system_model",
+        "ai_hpc_convergence",
+        "frontier_labs",
+        "quantum_computing",
+    ]
+
+    web_source = (repository_root / "web" / "lib" / "topics.ts").read_text(encoding="utf-8")
+    web_topic_ids = re.findall(r'\{ id: "([^"]+)"', web_source)
+    assert web_topic_ids == topic_ids
+    assert "地球系统模型（ESM）" in web_source
+    assert "AI 与 HPC 融合" in web_source
+
+
+def test_production_esm_query_and_scoring():
+    repository_root = Path(__file__).resolve().parents[1]
+    topics = load_topics(repository_root / "config" / "topics.yaml")
+    esm = topics.by_id()["earth_system_model"]
+    query = build_topic_query(esm)
+
+    assert '"Earth system model"' in query
+    assert '"Earth system models"' in query
+    assert "CMIP7" in query
+    assert "CMIP6" in query
+    assert "CESM" in query
+    assert "E3SM" in query
+    assert "地球系统" not in query
+
+    english = SourceRecord(
+        id="esm-en",
+        title="New Earth system model joins CMIP climate projections",
+        summary=(
+            "The coupled climate model links atmosphere-ocean processes with a carbon cycle model."
+        ),
+        url="https://example.org/esm-en",
+        source="Example",
+        source_type="arxiv",
+        published_at=utc_now(),
+    )
+    chinese = SourceRecord(
+        id="esm-zh",
+        title="新一代地球系统模式发布",
+        summary="该模型实现大气海洋耦合，用于气候模拟和气候预估。",
+        url="https://example.org/esm-zh",
+        source="Example",
+        source_type="rss",
+        published_at=utc_now(),
+    )
+
+    selected = score_and_dedupe(
+        [english, chinese],
+        topics.topics,
+        set(),
+        limit=10,
+    )
+
+    assert len(selected) == 2
+    assert all("earth_system_model" in item.topic_ids for item in selected)
+    assert all("ai4s" not in item.topic_ids for item in selected)
+
+
+def test_production_ai_hpc_query_and_scoring():
+    repository_root = Path(__file__).resolve().parents[1]
+    topics = load_topics(repository_root / "config" / "topics.yaml")
+    ai_hpc = topics.by_id()["ai_hpc_convergence"]
+
+    assert build_topic_query(ai_hpc) == (
+        '"AI-HPC convergence" OR "AI and HPC convergence" OR '
+        '"convergence of AI and HPC" OR "convergence of HPC and AI" OR '
+        '"AI for high-performance computing" OR '
+        '"machine learning for high-performance computing" OR '
+        '"AI for HPC" OR "AI-HPC workflows"'
+    )
+
+    records = [
+        SourceRecord(
+            id="ai-hpc-en",
+            title="AI-HPC workflows couple foundation models with exascale simulations",
+            summary=(
+                "The AI-HPC convergence system adds intelligent HPC operations and model steering."
+            ),
+            url="https://example.org/ai-hpc-en",
+            source="Example",
+            source_type="arxiv",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="ai-hpc-zh",
+            title="AI与HPC融合：面向超算工作流的智能调度",
+            summary="该 AI-HPC工作流将机器学习与高性能计算运维结合。",
+            url="https://example.org/ai-hpc-zh",
+            source="Example",
+            source_type="rss",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="generic-ai-hardware",
+            title="New wafer-scale AI accelerator doubles LLM inference throughput",
+            summary="Communication-efficient distributed training for language models.",
+            url="https://example.org/generic-ai-hardware",
+            source="Example",
+            source_type="rss",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="pure-hpc",
+            title="Exascale turbulence simulation scales to one million CPU cores",
+            summary="A traditional numerical solver reaches a new performance milestone.",
+            url="https://example.org/pure-hpc",
+            source="Example",
+            source_type="arxiv",
+            published_at=utc_now(),
+        ),
+    ]
+
+    selected = score_and_dedupe(records, topics.topics, set(), limit=10)
+    selected_by_url = {item.url: item for item in selected}
+
+    assert "ai_hpc_convergence" in selected_by_url["https://example.org/ai-hpc-en"].topic_ids
+    assert "ai_hpc_convergence" in selected_by_url["https://example.org/ai-hpc-zh"].topic_ids
+    assert "https://example.org/generic-ai-hardware" not in selected_by_url
+    assert "https://example.org/pure-hpc" not in selected_by_url
+
+
+def test_ai_hpc_and_esm_can_form_a_cross_topic_signal():
+    repository_root = Path(__file__).resolve().parents[1]
+    topics = load_topics(repository_root / "config" / "topics.yaml")
+    record = SourceRecord(
+        id="ai-hpc-esm",
+        title="AI-HPC workflow accelerates an Earth system model",
+        summary="The Earth system simulation uses AI-HPC convergence for CMIP6 experiments.",
+        url="https://example.org/ai-hpc-esm",
+        source="Example",
+        source_type="arxiv",
+        published_at=utc_now(),
+    )
+
+    item = score_and_dedupe([record], topics.topics, set(), limit=10)[0]
+
+    assert {"ai_hpc_convergence", "earth_system_model"}.issubset(item.topic_ids)
+
+
+def test_generic_compute_terms_do_not_match_ai_hpc_topic():
+    repository_root = Path(__file__).resolve().parents[1]
+    topics = load_topics(repository_root / "config" / "topics.yaml")
+    record = SourceRecord(
+        id="retired-topic",
+        title="Wafer-scale neuromorphic accelerators improve cluster throughput",
+        summary="The hardware speeds up distributed training and inference optimization.",
+        url="https://example.org/hardware",
+        source="Example",
+        source_type="rss",
+        published_at=utc_now(),
+    )
+
+    assert score_and_dedupe([record], topics.topics, set(), limit=10) == []
 
 
 def test_topic_query_generation(project_root):

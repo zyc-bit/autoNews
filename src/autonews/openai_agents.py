@@ -292,8 +292,8 @@ class OpenAINewsOrchestrator:
             prompt = (
                 "Triage these frontier-news candidates. For EACH candidate return an object with "
                 "`id`, `keep` (bool — false for off-topic/marketing/spam/pure listicles), "
-                "`importance` (0-1 float; higher = more consequential for AI4S/AGI/scientific "
-                "discovery/superintelligent compute/frontier labs), `category` (one of "
+                "`importance` (0-1 float; higher = more consequential for the configured topics "
+                "listed in the payload), `category` (one of "
                 f"{'/'.join(CATEGORIES)}), and a short Chinese `reason`.\n"
                 "Return ONLY JSON: {\"items\": [ ... ]}.\n\n" + _dumps(payload)
             )

@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import dotenv_values
 from pydantic import Field, field_validator
@@ -48,6 +49,13 @@ class AppSettings(BaseSettings):
     supabase_service_role_key: str | None = None
     # 已对 Supabase 应用 supabase/schema.sql 的新增列后置 True，才写 brief_zh/key_points 等新列。
     supabase_extended_schema: bool = False
+    lark_base_token: str | None = None
+    lark_table_id: str | None = None
+    lark_wiki_parent_url: str | None = None
+    lark_cli_bin: str = "lark-cli"
+    lark_identity: str = "user"
+    lark_timezone: str = "Asia/Singapore"
+    lark_timeout: float = Field(default=180.0, ge=1.0, le=300.0)
     # 多智能体管线调参（可用 .env 覆盖）
     agent_concurrency: int = Field(default=6, ge=1, le=32)
     triage_cap: int = Field(default=60, ge=1, le=500)
@@ -74,6 +82,14 @@ class AppSettings(BaseSettings):
     def supabase_enabled(self) -> bool:
         return bool(self.supabase_url and self.supabase_service_role_key)
 
+    @property
+    def lark_enabled(self) -> bool:
+        return bool(self.lark_base_token and self.lark_table_id)
+
+    @property
+    def lark_wiki_enabled(self) -> bool:
+        return bool(self.lark_wiki_parent_url)
+
     @field_validator("env_permission_policy")
     @classmethod
     def validate_env_permission_policy(cls, value: str) -> str:
@@ -81,6 +97,53 @@ class AppSettings(BaseSettings):
         if normalized not in ENV_PERMISSION_POLICIES:
             options = ", ".join(sorted(ENV_PERMISSION_POLICIES))
             raise ConfigError(f"AUTO_NEWS_ENV_PERMISSION_POLICY must be one of: {options}.")
+        return normalized
+
+    @field_validator("lark_identity")
+    @classmethod
+    def validate_lark_identity(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"user", "bot"}:
+            raise ConfigError("AUTO_NEWS_LARK_IDENTITY must be user or bot.")
+        return normalized
+
+    @field_validator("lark_cli_bin")
+    @classmethod
+    def validate_lark_cli_bin(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ConfigError("AUTO_NEWS_LARK_CLI_BIN must not be empty.")
+        return normalized
+
+    @field_validator("lark_timezone")
+    @classmethod
+    def validate_lark_timezone(cls, value: str) -> str:
+        normalized = value.strip()
+        try:
+            ZoneInfo(normalized)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ConfigError(
+                f"AUTO_NEWS_LARK_TIMEZONE is not a valid IANA timezone: {normalized}"
+            ) from exc
+        return normalized
+
+    @field_validator("lark_wiki_parent_url")
+    @classmethod
+    def validate_lark_wiki_parent_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        parsed = urlsplit(normalized)
+        parts = [part for part in parsed.path.split("/") if part]
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.netloc
+            or "wiki" not in parts
+            or parts.index("wiki") == len(parts) - 1
+        ):
+            raise ConfigError(
+                "AUTO_NEWS_LARK_WIKI_PARENT_URL must be an HTTPS /wiki/<node_token> URL."
+            )
         return normalized
 
 
@@ -212,6 +275,15 @@ def load_project_settings(
     supabase_service_role_key = raw_env.get("SUPABASE_SERVICE_ROLE_KEY") or None
     if supabase_url and supabase_service_role_key:
         supabase_url = _validate_supabase_url(supabase_url)
+    lark_base_token = (raw_env.get("AUTO_NEWS_LARK_BASE_TOKEN") or "").strip() or None
+    lark_table_id = (raw_env.get("AUTO_NEWS_LARK_TABLE_ID") or "").strip() or None
+    lark_wiki_parent_url = (
+        raw_env.get("AUTO_NEWS_LARK_WIKI_PARENT_URL") or ""
+    ).strip() or None
+    if bool(lark_base_token) != bool(lark_table_id):
+        raise ConfigError(
+            "AUTO_NEWS_LARK_BASE_TOKEN and AUTO_NEWS_LARK_TABLE_ID must be configured together."
+        )
 
     return AppSettings(
         project_root=root,
@@ -242,6 +314,13 @@ def load_project_settings(
         supabase_service_role_key=supabase_service_role_key,
         supabase_extended_schema=str(raw_env.get("AUTO_NEWS_SUPABASE_EXTENDED") or "").lower()
         in {"1", "true", "yes"},
+        lark_base_token=lark_base_token,
+        lark_table_id=lark_table_id,
+        lark_wiki_parent_url=lark_wiki_parent_url,
+        lark_cli_bin=raw_env.get("AUTO_NEWS_LARK_CLI_BIN") or "lark-cli",
+        lark_identity=raw_env.get("AUTO_NEWS_LARK_IDENTITY") or "user",
+        lark_timezone=raw_env.get("AUTO_NEWS_LARK_TIMEZONE") or "Asia/Singapore",
+        lark_timeout=float(raw_env.get("AUTO_NEWS_LARK_TIMEOUT") or 180),
         agent_concurrency=int(raw_env.get("AUTO_NEWS_AGENT_CONCURRENCY") or 6),
         triage_cap=int(raw_env.get("AUTO_NEWS_TRIAGE_CAP") or 60),
         max_arxiv_ratio=float(raw_env.get("AUTO_NEWS_MAX_ARXIV_RATIO") or 0.4),

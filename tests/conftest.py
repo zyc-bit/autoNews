@@ -26,6 +26,22 @@ topics:
     negative_keywords: ["marketing"]
     source_weights: {arxiv: 1.1, rss: 0.9}
     min_score: 0.4
+  - id: earth_system_model
+    name: Earth System Models (ESM)
+    description: Coupled models for Earth-system prediction and climate projection.
+    keywords: ["Earth system model", "Earth system models", "coupled climate model", "CMIP"]
+    keywords_zh: ["地球系统模型", "地球系统模式", "耦合气候模式"]
+    negative_keywords: ["enterprise service management"]
+    source_weights: {arxiv: 1.15, rss: 1.0}
+    min_score: 0.4
+  - id: ai_hpc_convergence
+    name: AI-HPC Convergence
+    description: AI and high-performance computing workflows.
+    keywords: ["AI-HPC convergence", "AI for HPC", "AI-HPC workflows"]
+    keywords_zh: ["AI 与 HPC 融合", "AI-HPC 工作流"]
+    negative_keywords: ["consumer GPU"]
+    source_weights: {arxiv: 1.1, rss: 0.95}
+    min_score: 0.4
 """,
         encoding="utf-8",
     )

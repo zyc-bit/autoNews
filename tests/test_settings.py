@@ -121,6 +121,76 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
     assert settings.max_arxiv_ratio == 0.35
 
 
+def test_lark_base_settings_enable_sync(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
+        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
+        "AUTO_NEWS_LARK_CLI_BIN=/opt/lark-cli\n"
+        "AUTO_NEWS_LARK_IDENTITY=user\n"
+        "AUTO_NEWS_LARK_TIMEZONE=Asia/Singapore\n"
+        "AUTO_NEWS_LARK_TIMEOUT=90\n",
+        encoding="utf-8",
+    )
+
+    settings = load_project_settings(project_root, require_openai_key=False)
+
+    assert settings.lark_enabled is True
+    assert settings.lark_base_token == "base-token"
+    assert settings.lark_table_id == "tbl_daily"
+    assert settings.lark_cli_bin == "/opt/lark-cli"
+    assert settings.lark_identity == "user"
+    assert settings.lark_timezone == "Asia/Singapore"
+    assert settings.lark_timeout == 90
+
+
+def test_lark_base_settings_require_token_and_table_together(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="must be configured together"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+def test_lark_wiki_settings_enable_independently(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
+        "https://tenant.feishu.cn/wiki/wik_parent?from=copy\n",
+        encoding="utf-8",
+    )
+
+    settings = load_project_settings(project_root, require_openai_key=False)
+
+    assert settings.lark_wiki_enabled is True
+    assert settings.lark_enabled is False
+    assert settings.lark_wiki_parent_url == (
+        "https://tenant.feishu.cn/wiki/wik_parent?from=copy"
+    )
+
+
+def test_lark_wiki_settings_reject_non_wiki_url(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_LARK_WIKI_PARENT_URL=http://tenant.feishu.cn/docx/not-wiki\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="HTTPS /wiki"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+def test_lark_base_settings_reject_invalid_identity(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
+        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
+        "AUTO_NEWS_LARK_IDENTITY=auto\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="must be user or bot"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
 def test_supabase_service_role_requires_https(project_root):
     (project_root / ".env").write_text(
         "SUPABASE_URL=http://database.example\n"

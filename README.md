@@ -1,6 +1,6 @@
 # autoNews
 
-`autoNews` builds an academic-first frontier brief for AI4S, AGI, scientific discovery, superintelligent computing, and frontier-lab/industry moves. It fetches public research/news sources (learned papers, official lab blogs, Chinese tech media / WeChat 公众号 via RSS bridges), soft-prescreens candidates, then runs a **multi-agent pipeline** that triages, de-duplicates across sources, reads the original full text, writes grounded Chinese deep-dives, fact-checks them, and composes a daily editor's note — before writing Markdown plus structured JSON history and (optionally) mirroring to Supabase.
+`autoNews` builds an academic-first frontier brief for AI4S, AGI, scientific discovery, Earth system models (ESM), AI-HPC convergence, quantum computing, and frontier-lab/industry moves. It fetches public research/news sources (learned papers, official lab blogs, Chinese tech media / WeChat 公众号 via RSS bridges), soft-prescreens candidates, then runs a **multi-agent pipeline** that triages, de-duplicates across sources, reads the original full text, writes grounded Chinese deep-dives, fact-checks them, and composes a daily editor's note — before writing Markdown plus structured JSON history and (optionally) mirroring to Supabase.
 
 ## 多智能体管线
 
@@ -51,6 +51,60 @@ The upgrade backfills the one date still present in each legacy `items` row. To 
 
 The latest `schema.sql` adds `runs.brief_zh` and `items.key_points` / `items.analysis_confidence`. These stay **unwritten** until you set `AUTO_NEWS_SUPABASE_EXTENDED=1` (after applying the migration), so an un-migrated database keeps syncing. Until then the daily 导读 still reaches the frontend via `runs.metadata->>'brief_zh'`.
 
+### 飞书多维表格（可选）
+
+配置 Base token 和目标数据表 ID 后，每次非 dry-run 的日报会在本地 Markdown、JSON 与 SQLite 保存成功后，通过 `lark-cli` 幂等同步到飞书。同步以 `autonews:YYYY-MM-DD` 为业务键：当天没有记录时创建，已有一条时按 `record_id` 更新，发现重复记录时停止并报错。
+
+```bash
+lark-cli auth login --scope "base:app:read base:record:read base:record:create base:record:update"
+```
+
+在 `.env` 中配置：
+
+```bash
+AUTO_NEWS_LARK_BASE_TOKEN=<base token>
+AUTO_NEWS_LARK_TABLE_ID=<tbl...>
+AUTO_NEWS_LARK_CLI_BIN=/absolute/path/to/lark-cli
+AUTO_NEWS_LARK_IDENTITY=user
+AUTO_NEWS_LARK_TIMEZONE=Asia/Singapore
+```
+
+目标表应包含：`文本`、`同步键`、`报告日期`、`生成时间`、`Run ID`、`条目数`、`今日导读`、`Markdown 正文`、`同步状态`。飞书子进程会单独移除 HTTP/HTTPS/ALL proxy 环境变量，不影响抓取流程继续使用 `AUTO_NEWS_HTTP_PROXY`。失败后可直接从本地 JSON 补同步，无需重新抓取或调用 AI：
+
+```bash
+uv run autonews sync-lark --date 2026-07-10
+```
+
+### 飞书知识库日报（可选）
+
+配置一个父 Wiki 文档后，每次非 dry-run 日报会把最终 `NewsRun.markdown`
+发布为它的直接子文档，标题固定为 `每日前沿速递 - YYYY-MM-DD`。同一天重跑时
+会精确查找并覆盖原子文档，不会重复创建。父文档会自动补充一次飞书原生的
+“子页面列表”块，之后每天新增的子文档标题会自动成为可点击导航。
+
+先为当前用户授权创建、读取 Wiki 子节点及读写文档：
+
+```bash
+lark-cli auth login --scope "wiki:node:create wiki:node:retrieve docx:document:readonly docx:document:write_only"
+```
+
+在 `.env` 中配置完整父文档 URL；该功能可以不依赖 Base 单独启用：
+
+```bash
+AUTO_NEWS_LARK_WIKI_PARENT_URL=https://tenant.feishu.cn/wiki/<parent-node-token>
+AUTO_NEWS_LARK_CLI_BIN=/absolute/path/to/lark-cli
+AUTO_NEWS_LARK_IDENTITY=user
+AUTO_NEWS_LARK_TIMEOUT=180
+```
+
+Wiki 发布发生在本地文件落盘之后、Base 和 Supabase 同步之前。任一外部 sink
+失败不会阻止其余 sink 尝试，但任务最终会返回非零状态并把错误写入本地 JSON。
+失败后可以从本地历史幂等补发布，无需重新抓取或调用 AI：
+
+```bash
+uv run autonews sync-lark-wiki --date 2026-07-10
+```
+
 ## 信息源
 
 源在 `config/sources.yaml`，字段 `source_type` / `language` / `weight` / `enabled`：学术论文（arXiv RSS+API、OpenAlex、Semantic Scholar、Hugging Face Daily Papers）、实验室官方博客、科学新闻、英文行业观察、中文科技媒体，以及**微信公众号（经 RSS 桥接）**。被墙的境外源默认 `enabled: false`，配置 `AUTO_NEWS_HTTP_PROXY` 后可让信源抓取与原文 enrichment 共用代理。公众号接入见 **[docs/wechat-sources.md](docs/wechat-sources.md)**。
@@ -62,6 +116,8 @@ uv run autonews sources validate --live   # 检查每个源的可达性
 uv run autonews run --since 24h --limit 30
 uv run autonews run --dry-run
 uv run autonews report --date 2026-06-25
+uv run autonews sync-lark --date 2026-07-10
+uv run autonews sync-lark-wiki --date 2026-07-10
 .venv/bin/python -m pytest               # 使用项目本地虚拟环境运行测试
 ```
 

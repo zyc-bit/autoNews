@@ -11,10 +11,22 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from autonews.exceptions import AutoNewsError, SupabaseError
+from autonews.exceptions import (
+    AutoNewsError,
+    LarkBaseError,
+    LarkWikiError,
+    SupabaseError,
+)
+from autonews.lark_sink import save_run_lark
+from autonews.lark_wiki_sink import save_run_lark_wiki
 from autonews.settings import load_project_settings
 from autonews.sources import load_sources, validate_sources_config, validate_sources_live
-from autonews.storage import load_run_json, save_run_supabase
+from autonews.storage import (
+    load_run_json,
+    save_run,
+    save_run_supabase,
+    write_run_files,
+)
 from autonews.topics import load_topics
 from autonews.workflow import rerender_report_for_date, run_news_workflow
 
@@ -81,6 +93,12 @@ def run(
         console.print(
             f"[yellow]Supabase sync failed:[/yellow] {run_result.metadata['supabase_error']}"
         )
+    if run_result.metadata.get("lark_base") == "synced":
+        action = run_result.metadata.get("lark_base_action", "synced")
+        console.print(f"[green]Lark Base: {action}.[/green]")
+    if run_result.metadata.get("lark_wiki") == "synced":
+        action = run_result.metadata.get("lark_wiki_action", "synced")
+        console.print(f"[green]Lark Wiki: {action}.[/green]")
 
 
 @app.command("report")
@@ -135,6 +153,98 @@ def sync(
 
     console.print(f"[green]Supabase synced from local {date}.[/green]")
     console.print(f"Items: {len(run.items)}")
+
+
+@app.command("sync-lark")
+def sync_lark(
+    date: str = typer.Option(..., help="Report date YYYY-MM-DD to re-sync to Lark Base."),
+    project_root: Path | None = typer.Option(None, help="Project root override."),
+) -> None:
+    """Re-sync one locally saved run to Lark Base without fetching or AI calls."""
+
+    try:
+        settings = load_project_settings(project_root, require_openai_key=False)
+        if not settings.lark_enabled:
+            console.print(
+                "[red]error:[/red] AUTO_NEWS_LARK_BASE_TOKEN / "
+                "AUTO_NEWS_LARK_TABLE_ID 未在 .env 配置。"
+            )
+            raise typer.Exit(1)
+        run = load_run_json(settings.output_dir, date)
+        result = save_run_lark(
+            run,
+            cli_bin=settings.lark_cli_bin,
+            base_token=settings.lark_base_token,
+            table_id=settings.lark_table_id,
+            identity=settings.lark_identity,
+            project_root=settings.project_root,
+            timezone_name=settings.lark_timezone,
+            timeout=settings.lark_timeout,
+        )
+        run.metadata["lark_base"] = "synced"
+        run.metadata["lark_base_action"] = result.action
+        run.metadata["lark_base_record_id"] = result.record_id
+        run.metadata.pop("lark_base_error", None)
+        run = write_run_files(run, settings.output_dir)
+        asyncio.run(save_run(settings.database_path, run))
+    except (LarkBaseError, FileNotFoundError) as exc:
+        console.print(f"[red]Lark Base sync failed:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except AutoNewsError as exc:
+        console.print(f"[red]error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    console.print(
+        f"[green]Lark Base {result.action} from local {date}.[/green]"
+    )
+    console.print(f"Record ID: {result.record_id}")
+
+
+@app.command("sync-lark-wiki")
+def sync_lark_wiki(
+    date: str = typer.Option(
+        ..., help="Report date YYYY-MM-DD to publish into the configured Lark Wiki."
+    ),
+    project_root: Path | None = typer.Option(None, help="Project root override."),
+) -> None:
+    """Publish one local Markdown report as an idempotent Lark Wiki child."""
+
+    try:
+        settings = load_project_settings(project_root, require_openai_key=False)
+        if not settings.lark_wiki_enabled:
+            console.print(
+                "[red]error:[/red] AUTO_NEWS_LARK_WIKI_PARENT_URL 未在 .env 配置。"
+            )
+            raise typer.Exit(1)
+        run = load_run_json(settings.output_dir, date)
+        result = save_run_lark_wiki(
+            run,
+            cli_bin=settings.lark_cli_bin,
+            parent_url=settings.lark_wiki_parent_url,
+            identity=settings.lark_identity,
+            project_root=settings.project_root,
+            timeout=settings.lark_timeout,
+        )
+        run.metadata["lark_wiki"] = "synced"
+        run.metadata["lark_wiki_action"] = result.action
+        run.metadata["lark_wiki_navigation_action"] = result.navigation_action
+        run.metadata["lark_wiki_node_token"] = result.node_token
+        run.metadata["lark_wiki_document_token"] = result.document_token
+        run.metadata["lark_wiki_url"] = result.url
+        run.metadata.pop("lark_wiki_error", None)
+        run = write_run_files(run, settings.output_dir)
+        asyncio.run(save_run(settings.database_path, run))
+    except (LarkWikiError, FileNotFoundError) as exc:
+        console.print(f"[red]Lark Wiki publication failed:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except AutoNewsError as exc:
+        console.print(f"[red]error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    console.print(
+        f"[green]Lark Wiki {result.action} from local {date}.[/green]"
+    )
+    console.print(f"Document: {result.url}")
 
 
 @sources_app.command("validate")

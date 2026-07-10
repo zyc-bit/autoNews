@@ -78,6 +78,7 @@ async def test_run_pipeline_applies_structured_output_and_validates_ids(
         seen["model_attr"] = agent.kwargs["model"]
         seen[f"{stage}_output_type"] = agent.kwargs["output_type"]
         if stage == "triage":
+            seen["triage_prompt"] = prompt
             ids = [item.id for item in items]
             return _out(
                 {"items": [{"id": x, "keep": True, "importance": 0.9 - 0.1 * n, "category": "研究"} for n, x in enumerate(ids)]}
@@ -106,6 +107,9 @@ async def test_run_pipeline_applies_structured_output_and_validates_ids(
     assert seen["model_attr"] == "gpt-5.5"
     assert seen["triage_output_type"] is openai_agents.TriageOutput
     assert seen["reviewer_output_type"] is openai_agents.ReviewOutput
+    assert "Earth System Models (ESM)" in str(seen["triage_prompt"])
+    assert "AI-HPC Convergence" in str(seen["triage_prompt"])
+    assert "configured topics" in str(seen["triage_prompt"])
 
     # 六阶段都被调用
     assert calls["triage"] == 1

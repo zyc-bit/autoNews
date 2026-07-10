@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ItemView } from "@/lib/types";
 import { formatDate } from "@/lib/format";
 import { getTitleDisplay } from "@/lib/title";
+import { getTopicLabel } from "@/lib/topics";
 import { safeHttpUrl } from "@/lib/url";
 import Markdown from "./Markdown";
 import DataError from "./DataError";
@@ -55,11 +56,17 @@ export default function SignalDetail({
   const detailTitle = isZh ? title.primary : item.title;
   const body = isZh ? item.body_zh : null;
   const summary = isZh ? item.summary_zh || item.summary : item.summary;
-  const topics = item.topic_ids ?? [];
+  const topics = (item.topic_ids ?? [])
+    .map(getTopicLabel)
+    .filter((topic): topic is string => topic !== undefined);
   const evidence = (item.evidence_urls ?? [])
     .map(safeHttpUrl)
     .filter((url): url is string => url !== null);
-  const reasons = item.reasons ?? [];
+  // 历史条目可能保留已下线主题的打分理由；与主题标签一样只展示当前目录中的主题。
+  const reasons = (item.reasons ?? []).filter((reason) => {
+    const topicId = /^([a-z0-9_]+):/i.exec(reason)?.[1];
+    return topicId === undefined || getTopicLabel(topicId) !== undefined;
+  });
   const authors = item.authors ?? [];
   const score = item.total_score ?? item.score?.total ?? null;
   const hasEn = Boolean(item.title || item.summary);

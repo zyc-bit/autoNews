@@ -11,7 +11,7 @@ set -uo pipefail
 umask 077
 
 # 1) 先把 PATH 设好（必须在调用任何外部命令之前；cron 下 PATH 可能近乎为空）
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
 
 # 2) 定位项目根（脚本所在目录的上一级）并切换过去
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

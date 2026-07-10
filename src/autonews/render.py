@@ -61,7 +61,10 @@ def render_report(
             ]
         )
     for index, item in enumerate(items, start=1):
-        topics = ", ".join(topic_names.get(topic_id, topic_id) for topic_id in item.topic_ids)
+        # 历史数据可能包含已下线的主题；只渲染当前配置中的主题。
+        topics = ", ".join(
+            topic_names[topic_id] for topic_id in item.topic_ids if topic_id in topic_names
+        )
         title = item.title_zh or item.title
         summary = item.summary_zh or item.summary
         lines.append(f"### {index}. [{title}]({item.url})")

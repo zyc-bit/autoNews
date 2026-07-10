@@ -40,7 +40,7 @@ def test_parse_html_news_records_requires_same_site_and_date():
     html = """
     <main>
       <article>
-        <a href="/news/day0-glm">Day0 适配智谱 GLM-5.2，国产算力生态继续扩展</a>
+        <a href="/news/esm-update">新一代地球系统模式完成海气耦合升级</a>
         <span>2026-07-08</span>
       </article>
       <article>
@@ -66,8 +66,8 @@ def test_parse_html_news_records_requires_same_site_and_date():
     )
 
     assert len(records) == 1
-    assert records[0].title == "Day0 适配智谱 GLM-5.2，国产算力生态继续扩展"
-    assert records[0].url == "https://example.com/news/day0-glm"
+    assert records[0].title == "新一代地球系统模式完成海气耦合升级"
+    assert records[0].url == "https://example.com/news/esm-update"
     assert records[0].source_type == "html_news"
     assert records[0].published_at == datetime(2026, 7, 8, tzinfo=UTC)
 
