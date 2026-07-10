@@ -1,10 +1,15 @@
 import type { BriefRun } from "@/lib/types";
 import { formatDate } from "@/lib/format";
-import { briefPicks } from "@/lib/brief";
+import { splitBriefOverview } from "@/lib/brief";
+
+/** 卡片内最多展示的分点数，避免「每日速递」卡片比一条信号行还高。 */
+const MAX_PREVIEW_POINTS = 4;
 
 /**
  * 窄栏顶部的「每日速递」入口卡；点击后在右侧阅读区展开全文。
  * 品牌化处理：品牌浅底渐变常驻（区别于普通信号行），选中态描边转实心品牌色。
+ * 正文复用阅读区同款的 splitBriefOverview 分点规则，把「引导句 + 其一/其二…」的整段导读
+ * 拆成一行导语 + 分点列表，比整段堆文字更易扫读；历史数据没有语篇标记时退回整段截断。
  */
 export default function BriefCard({
   run,
@@ -16,8 +21,11 @@ export default function BriefCard({
   onSelect: () => void;
 }) {
   if (!run?.summary_markdown) return null;
-  const picks = briefPicks(run.summary_markdown);
-  const preview = run.brief_zh?.trim();
+  const overview = splitBriefOverview(run.brief_zh);
+  const hasPoints = overview.points.length >= 2;
+  const visiblePoints = overview.points.slice(0, MAX_PREVIEW_POINTS);
+  const hiddenCount = overview.points.length - visiblePoints.length;
+
   return (
     <button
       onClick={onSelect}
@@ -34,13 +42,30 @@ export default function BriefCard({
           {formatDate(run.report_date)}
         </span>
       </span>
-      {picks.length > 0 && (
-        <span className="mt-1.5 line-clamp-3 block text-xs leading-5 text-ink-2">
-          {picks.length} 条精选：{picks.join(" · ")}
-        </span>
-      )}
-      {picks.length === 0 && preview && (
-        <span className="mt-1.5 line-clamp-3 block text-xs leading-5 text-ink-2">{preview}</span>
+      {hasPoints ? (
+        <>
+          {overview.lead && (
+            <span className="mt-1.5 block truncate text-xs text-ink-3">{overview.lead}</span>
+          )}
+          <ul className="mt-1 list-disc space-y-1 pl-4 marker:text-brand">
+            {visiblePoints.map((point, i) => (
+              <li key={i} className="line-clamp-1 text-xs leading-5 text-ink-2">
+                {point}
+              </li>
+            ))}
+          </ul>
+          {hiddenCount > 0 && (
+            <span className="mt-1 block text-xs text-ink-3">
+              还有 {hiddenCount} 条主线 · 点击查看完整速递
+            </span>
+          )}
+        </>
+      ) : (
+        (overview.points[0] ?? overview.lead) && (
+          <span className="mt-1.5 line-clamp-3 block text-xs leading-5 text-ink-2">
+            {overview.points[0] ?? overview.lead}
+          </span>
+        )
       )}
     </button>
   );
