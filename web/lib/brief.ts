@@ -23,6 +23,54 @@ export function briefPicks(md: string): string[] {
   );
 }
 
+/** 「作者未知」对阅读没有信息量，清洗时直接丢弃这行（兼容英文源 Unknown authors 与已中文化两种形态）。 */
+const UNKNOWN_AUTHORS_RE = /^-\s*(Authors:\s*Unknown authors|作者：\s*作者未知)\s*$/i;
+
+/**
+ * brief_zh（「今日导读」）是编辑智能体一次性生成的密集中文摘要，没有结构化分隔符，
+ * 一坨读下来很累。输出习惯是「引导句 + 其一/其二/其三…（或 此外/同时/另外/最后）」的语篇结构，
+ * 这里按「。」紧跟这些标记的位置切分：首句留作引导段，其余每片作为一条分点。
+ * 历史数据没有这套标记时切分不出 ≥2 片，原样返回，不强行拆自由文本。
+ * 两个使用场景共用同一条切分规则：
+ *   1) splitBriefOverview() 直接对 eager 到位的 run.brief_zh 纯文本分点，供阅读区秒开展示；
+ *   2) pointizeOverviewParagraph() 对旧数据整段 Markdown 导出里「## 今日导读」小节做同样的分点，
+ *      转成 "- " 列表交给 <Markdown> 渲染，兼容没有独立 brief_zh 列的历史记录。
+ */
+const OVERVIEW_MARK_SPLIT_RE = /(?<=。)(?=其一|其二|其三|其四|此外|同时|另外|最后)/;
+
+function splitOverviewMarks(text: string): { lead: string; points: string[] } | null {
+  const parts = text
+    .split(OVERVIEW_MARK_SPLIT_RE)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return null; // 没有语篇标记（或只切出一片）：调用方原样兜底
+  const [lead, ...points] = parts;
+  return { lead, points };
+}
+
+export type BriefOverview = {
+  lead: string | null;
+  points: string[];
+};
+
+/** 把 brief_zh 纯文本拆成 { 引导段, 分点数组 }；没有可靠切分点时把整段当唯一一条分点返回。 */
+export function splitBriefOverview(briefZh: string | null | undefined): BriefOverview {
+  const text = (briefZh ?? "").trim();
+  if (!text) return { lead: null, points: [] };
+  const split = splitOverviewMarks(text);
+  return split ? { lead: split.lead, points: split.points } : { lead: null, points: [text] };
+}
+
+const OVERVIEW_SECTION_RE = /^## 今日导读\n\n(.+)$/m;
+
+function pointizeOverviewParagraph(cleaned: string): string {
+  return cleaned.replace(OVERVIEW_SECTION_RE, (whole, paragraph: string) => {
+    const split = splitOverviewMarks(paragraph);
+    if (!split) return whole;
+    return `## 今日导读\n\n${split.lead}\n\n${split.points.map((p) => `- ${p}`).join("\n")}`;
+  });
+}
+
 function localize(line: string): string {
   return line
     .replace(/^##\s+Executive Picks\s*$/i, "## 今日精选")
@@ -71,6 +119,7 @@ export function cleanBriefMarkdown(md: string): string {
       mode = "block";
       continue;
     }
+    if (UNKNOWN_AUTHORS_RE.test(line)) continue;
     if (!seenSection) {
       if (/^##\s/.test(line)) {
         seenSection = true;
@@ -94,5 +143,6 @@ export function cleanBriefMarkdown(md: string): string {
     if (l.trim()) emittedAny = true;
     out.push(l);
   }
-  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  const joined = out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return pointizeOverviewParagraph(joined);
 }

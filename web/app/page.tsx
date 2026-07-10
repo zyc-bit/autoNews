@@ -261,7 +261,7 @@ export default function Home() {
             </button>
           </div>
           {selectedId === BRIEF_ID && brief ? (
-            <BriefDetail run={brief} />
+            <BriefDetail run={brief} onSelectSignal={handleSelect} />
           ) : (
             <SignalDetail
               item={selected}

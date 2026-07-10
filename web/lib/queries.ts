@@ -248,3 +248,33 @@ export async function getLatestBrief(): Promise<BriefRun | null> {
     throw normalizeQueryError(error, "加载每日速递");
   }
 }
+
+/**
+ * 某天 edition 的完整入选条目（「今日精选」全量列表，含 summary_zh 摘要）：只在速递详情页
+ * 展开时按需拉取，避免速递卡片/首屏就下载全部条目。复用列表页同款轻量列
+ * （ITEM_SUMMARY_COLUMNS），不含 body_zh 深度解读全文——点进具体条目后仍走 getSignal 按需加载。
+ */
+export async function getBriefPicks(reportDate: string): Promise<ItemSummary[]> {
+  try {
+    const supabase = requireSupabase();
+    const { data, error } = await supabase
+      .from("edition_items")
+      .select(`report_date,item:items!inner(${ITEM_SUMMARY_COLUMNS.join(",")})`)
+      .eq("report_date", reportDate)
+      .order("rank", { ascending: true });
+    if (error && !isMissingEditionTable(error)) throw error;
+    if (error) {
+      // 旧 schema 没有 edition_items 表：退化为按 report_date 直接查 items，按总分近似还原精选顺序。
+      const legacy = await supabase
+        .from("items")
+        .select(ITEM_SUMMARY_COLUMNS.join(","))
+        .eq("report_date", reportDate)
+        .order("total_score", { ascending: false, nullsFirst: false });
+      if (legacy.error) throw legacy.error;
+      return (legacy.data ?? []) as unknown as ItemSummary[];
+    }
+    return summariesFromEditions(data);
+  } catch (error) {
+    throw normalizeQueryError(error, "加载今日精选");
+  }
+}
