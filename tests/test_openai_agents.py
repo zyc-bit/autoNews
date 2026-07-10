@@ -44,6 +44,41 @@ def _mk(i: int, *, score: float = 0.6) -> CandidateItem:
 
 
 @pytest.mark.asyncio
+async def test_structured_runner_applies_timeout_multiplier(project_root, monkeypatch):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\nAUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER=3\n",
+        encoding="utf-8",
+    )
+    settings = load_project_settings(project_root)
+    topics = load_topics(settings.topics_path)
+    seen: dict[str, float] = {}
+
+    async def fake_run(_agent, _prompt):
+        return {"ok": True}
+
+    async def fake_wait_for(awaitable, *, timeout):
+        seen["timeout"] = timeout
+        return await awaitable
+
+    monkeypatch.setattr(openai_agents, "_build_agent", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(openai_agents.asyncio, "wait_for", fake_wait_for)
+
+    result = await OpenAINewsOrchestrator(
+        settings,
+        topics,
+        run_func=fake_run,
+    )._run_structured(
+        name="timeout-test",
+        instructions="test",
+        prompt="test",
+        timeout=10,
+    )
+
+    assert result == {"ok": True}
+    assert seen["timeout"] == 30
+
+
+@pytest.mark.asyncio
 async def test_run_pipeline_applies_structured_output_and_validates_ids(
     project_root, monkeypatch
 ):

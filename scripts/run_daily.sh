@@ -37,7 +37,7 @@ if ! flock -n 9; then
   exit 0
 fi
 
-# 6) 执行（带超时，默认 6 小时，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
+# 6) 执行（带超时，默认 12 小时，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
 AUTONEWS_BIN="$PROJECT_DIR/.venv/bin/autonews"
 if [ ! -x "$AUTONEWS_BIN" ]; then
   echo "[$(date -Is)] missing $AUTONEWS_BIN; run 'uv sync --frozen' first" >>"$LOG_FILE"
@@ -45,7 +45,8 @@ if [ ! -x "$AUTONEWS_BIN" ]; then
 fi
 {
   echo "[$(date -Is)] starting: $AUTONEWS_BIN ${ARGS[*]}  (cwd=$PROJECT_DIR)"
-  timeout "${AUTONEWS_TIMEOUT:-21600}" "$AUTONEWS_BIN" "${ARGS[@]}"
+  timeout --signal=TERM --kill-after=60s \
+    "${AUTONEWS_TIMEOUT:-43200}" "$AUTONEWS_BIN" "${ARGS[@]}"
   code=$?
   echo "[$(date -Is)] finished exit=$code"
   exit "$code"

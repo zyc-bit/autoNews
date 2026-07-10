@@ -258,6 +258,64 @@ def test_render_markdown_contains_evidence(project_root):
     assert "records_collected: 1" in markdown
 
 
+def test_render_normalizes_deep_dive_headings_without_touching_code_fences():
+    original_body = (
+        "## 核心发现\n\n正文。\n\n"
+        "### 方法细节\n\n更多正文。\n\n"
+        "```python\n# 代码注释不是标题\n```"
+    )
+    item = CandidateItem(
+        id="nested-headings",
+        title="Nested headings",
+        title_zh="嵌套标题",
+        summary="Summary",
+        url="https://example.org/nested-headings",
+        source="Example",
+        published_at=datetime(2026, 7, 10, tzinfo=UTC),
+        body_zh=original_body,
+    )
+
+    markdown = render_report(
+        generated_at=datetime(2026, 7, 10, tzinfo=UTC),
+        since="24h",
+        items=[item],
+        topic_names={},
+        dry_run=False,
+    )
+
+    assert (
+        "## **1. [嵌套标题](https://example.org/nested-headings)**" in markdown
+    )
+    assert "**深度解读**\n\n### 核心发现" in markdown
+    assert "\n#### 方法细节\n" in markdown
+    assert "```python\n# 代码注释不是标题\n```" in markdown
+    assert "\n## 核心发现\n" not in markdown
+    assert item.body_zh == original_body
+
+
+def test_render_keeps_a_single_h1_when_deep_dive_returns_h1():
+    item = CandidateItem(
+        id="unexpected-h1",
+        title="Unexpected H1",
+        url="https://example.org/unexpected-h1",
+        source="Example",
+        published_at=datetime(2026, 7, 10, tzinfo=UTC),
+        body_zh="# 不应成为日报顶层\n\n正文。",
+    )
+
+    markdown = render_report(
+        generated_at=datetime(2026, 7, 10, tzinfo=UTC),
+        since="24h",
+        items=[item],
+        topic_names={},
+        dry_run=False,
+    )
+
+    h1_lines = [line for line in markdown.splitlines() if re.match(r"^# [^#]", line)]
+    assert h1_lines == ["# 每日前沿速递 - 2026-07-10"]
+    assert "\n### 不应成为日报顶层\n" in markdown
+
+
 def test_unicode_titles_and_ascii_keyword_boundaries():
     assert normalize_title("量子计算：新进展！") == "量子计算 新进展"
     topic = TopicConfig(id="agi", name="AGI", keywords=["AGI"], min_score=0.1)

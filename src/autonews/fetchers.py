@@ -99,7 +99,7 @@ def http_proxy_from_env() -> str | None:
     )
 
 
-def make_client(*, timeout: float = 20.0, proxy: str | None = None) -> httpx.AsyncClient:
+def make_client(*, timeout: float = 45.0, proxy: str | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=timeout,
         follow_redirects=True,
@@ -747,6 +747,7 @@ async def fetch_all_sources(
     proxy: str | None = None,
     contact_email: str | None = None,
     semantic_scholar_api_key: str | None = None,
+    timeout: float = 45.0,
 ) -> FetchResult:
     """并行抓取所有学术 API 与配置源，返回记录与逐源健康统计。"""
 
@@ -757,7 +758,10 @@ async def fetch_all_sources(
     strict_lock = asyncio.Lock()
     result = FetchResult()
 
-    async with make_client(proxy=proxy) as client:
+    if timeout <= 0:
+        raise ValueError("source fetch timeout must be positive")
+
+    async with make_client(timeout=timeout, proxy=proxy) as client:
 
         async def run_labeled(name: str, source_type: str, factory, *, retries: int = 1):
             async with sem:

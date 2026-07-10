@@ -80,7 +80,7 @@ def validate_sources_config(config: SourcesConfig) -> SourceValidationReport:
 async def validate_sources_live(
     config: SourcesConfig,
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = 30.0,
     proxy: str | None = None,
     concurrency: int = 10,
 ) -> SourceValidationReport:

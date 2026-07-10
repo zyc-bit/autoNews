@@ -141,6 +141,7 @@ def sync(
                 run,
                 base_url=settings.supabase_url,
                 service_role_key=settings.supabase_service_role_key,
+                timeout=settings.supabase_timeout,
                 extended=settings.supabase_extended_schema,
             )
         )
@@ -171,11 +172,18 @@ def sync_lark(
             )
             raise typer.Exit(1)
         run = load_run_json(settings.output_dir, date)
+        document_url = run.metadata.get("lark_wiki_url")
+        if not isinstance(document_url, str) or not document_url.strip():
+            raise LarkBaseError(
+                "local report has no Lark Wiki document link; run "
+                f"sync-lark-wiki --date {date} first"
+            )
         result = save_run_lark(
             run,
             cli_bin=settings.lark_cli_bin,
             base_token=settings.lark_base_token,
             table_id=settings.lark_table_id,
+            document_url=document_url,
             identity=settings.lark_identity,
             project_root=settings.project_root,
             timezone_name=settings.lark_timezone,

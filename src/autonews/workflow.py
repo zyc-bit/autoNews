@@ -166,6 +166,7 @@ async def run_news_workflow(
             proxy=settings.http_proxy,
             contact_email=settings.contact_email,
             semantic_scholar_api_key=settings.semantic_scholar_api_key,
+            timeout=settings.fetch_timeout,
         )
         records = fetch_result.records
         metadata.update(_summarize_sources(fetch_result))
@@ -264,6 +265,10 @@ async def run_news_workflow(
 
     sync_attempted = False
     sync_errors: list[AutoNewsError] = []
+    stored_document_url = run.metadata.get("lark_wiki_url")
+    document_url = (
+        stored_document_url if isinstance(stored_document_url, str) else None
+    )
     if not dry_run and settings.lark_wiki_enabled:
         sync_attempted = True
         _progress("发布 Markdown 到飞书知识库…")
@@ -285,6 +290,7 @@ async def run_news_workflow(
             run.metadata["lark_wiki_node_token"] = wiki_result.node_token
             run.metadata["lark_wiki_document_token"] = wiki_result.document_token
             run.metadata["lark_wiki_url"] = wiki_result.url
+            document_url = wiki_result.url
             run.metadata.pop("lark_wiki_error", None)
             _progress(
                 "飞书知识库发布完成"
@@ -302,6 +308,7 @@ async def run_news_workflow(
                 "lark_wiki_url",
             ):
                 run.metadata.pop(key, None)
+            document_url = None
             _progress(f"飞书知识库发布失败（本地副本已保存）：{exc}")
             sync_errors.append(
                 LarkWikiError(f"Lark Wiki publication failed after local save: {exc}")
@@ -309,37 +316,48 @@ async def run_news_workflow(
 
     if not dry_run and settings.lark_enabled:
         sync_attempted = True
-        _progress("同步到飞书多维表格…")
-        try:
-            result = await asyncio.to_thread(
-                save_run_lark,
-                run,
-                cli_bin=settings.lark_cli_bin,
-                base_token=settings.lark_base_token,
-                table_id=settings.lark_table_id,
-                identity=settings.lark_identity,
-                project_root=settings.project_root,
-                timezone_name=settings.lark_timezone,
-                timeout=settings.lark_timeout,
-            )
-            run.metadata["lark_base"] = "synced"
-            run.metadata["lark_base_action"] = result.action
-            run.metadata["lark_base_record_id"] = result.record_id
-            run.metadata.pop("lark_base_error", None)
-            _progress(
-                "飞书多维表格同步完成"
-                + ("（新增）" if result.action == "created" else "（更新）")
-            )
-        except LarkBaseError as exc:
-            logger.warning("Lark Base sync failed (local copy saved): %s", exc)
-            run.metadata["lark_base"] = "failed"
-            run.metadata["lark_base_error"] = str(exc)
+        if not document_url:
+            dependency_error = "飞书知识库文档链接不可用，已跳过多维表格同步"
+            run.metadata["lark_base"] = "skipped"
+            run.metadata["lark_base_error"] = dependency_error
             run.metadata.pop("lark_base_action", None)
             run.metadata.pop("lark_base_record_id", None)
-            _progress(f"飞书多维表格同步失败（本地副本已保存）：{exc}")
-            sync_errors.append(
-                LarkBaseError(f"Lark Base sync failed after local save: {exc}")
-            )
+            _progress(dependency_error)
+            if not any(isinstance(error, LarkWikiError) for error in sync_errors):
+                sync_errors.append(LarkBaseError(dependency_error))
+        else:
+            _progress("同步到飞书多维表格…")
+            try:
+                result = await asyncio.to_thread(
+                    save_run_lark,
+                    run,
+                    cli_bin=settings.lark_cli_bin,
+                    base_token=settings.lark_base_token,
+                    table_id=settings.lark_table_id,
+                    document_url=document_url,
+                    identity=settings.lark_identity,
+                    project_root=settings.project_root,
+                    timezone_name=settings.lark_timezone,
+                    timeout=settings.lark_timeout,
+                )
+                run.metadata["lark_base"] = "synced"
+                run.metadata["lark_base_action"] = result.action
+                run.metadata["lark_base_record_id"] = result.record_id
+                run.metadata.pop("lark_base_error", None)
+                _progress(
+                    "飞书多维表格同步完成"
+                    + ("（新增）" if result.action == "created" else "（更新）")
+                )
+            except LarkBaseError as exc:
+                logger.warning("Lark Base sync failed (local copy saved): %s", exc)
+                run.metadata["lark_base"] = "failed"
+                run.metadata["lark_base_error"] = str(exc)
+                run.metadata.pop("lark_base_action", None)
+                run.metadata.pop("lark_base_record_id", None)
+                _progress(f"飞书多维表格同步失败（本地副本已保存）：{exc}")
+                sync_errors.append(
+                    LarkBaseError(f"Lark Base sync failed after local save: {exc}")
+                )
 
     if not dry_run and settings.supabase_enabled:
         sync_attempted = True
@@ -349,6 +367,7 @@ async def run_news_workflow(
                 run,
                 base_url=settings.supabase_url,
                 service_role_key=settings.supabase_service_role_key,
+                timeout=settings.supabase_timeout,
                 extended=settings.supabase_extended_schema,
             )
             run.metadata["supabase"] = "synced"

@@ -47,6 +47,7 @@ class AppSettings(BaseSettings):
     sources_path: Path = Field(default=Path("config/sources.yaml"))
     supabase_url: str | None = None
     supabase_service_role_key: str | None = None
+    supabase_timeout: float = Field(default=90.0, ge=1.0, le=600.0)
     # 已对 Supabase 应用 supabase/schema.sql 的新增列后置 True，才写 brief_zh/key_points 等新列。
     supabase_extended_schema: bool = False
     lark_base_token: str | None = None
@@ -55,8 +56,11 @@ class AppSettings(BaseSettings):
     lark_cli_bin: str = "lark-cli"
     lark_identity: str = "user"
     lark_timezone: str = "Asia/Singapore"
-    lark_timeout: float = Field(default=180.0, ge=1.0, le=300.0)
+    lark_timeout: float = Field(default=300.0, ge=1.0, le=900.0)
     # 多智能体管线调参（可用 .env 覆盖）
+    fetch_timeout: float = Field(default=45.0, ge=1.0, le=300.0)
+    enrich_timeout: float = Field(default=60.0, ge=1.0, le=600.0)
+    agent_timeout_multiplier: float = Field(default=2.0, ge=0.25, le=10.0)
     agent_concurrency: int = Field(default=6, ge=1, le=32)
     triage_cap: int = Field(default=60, ge=1, le=500)
     max_arxiv_ratio: float = Field(default=0.4, ge=0.0, le=1.0)
@@ -312,6 +316,7 @@ def load_project_settings(
         sources_path=Path(raw_env.get("AUTO_NEWS_SOURCES_PATH") or "config/sources.yaml"),
         supabase_url=supabase_url,
         supabase_service_role_key=supabase_service_role_key,
+        supabase_timeout=float(raw_env.get("AUTO_NEWS_SUPABASE_TIMEOUT") or 90),
         supabase_extended_schema=str(raw_env.get("AUTO_NEWS_SUPABASE_EXTENDED") or "").lower()
         in {"1", "true", "yes"},
         lark_base_token=lark_base_token,
@@ -320,7 +325,12 @@ def load_project_settings(
         lark_cli_bin=raw_env.get("AUTO_NEWS_LARK_CLI_BIN") or "lark-cli",
         lark_identity=raw_env.get("AUTO_NEWS_LARK_IDENTITY") or "user",
         lark_timezone=raw_env.get("AUTO_NEWS_LARK_TIMEZONE") or "Asia/Singapore",
-        lark_timeout=float(raw_env.get("AUTO_NEWS_LARK_TIMEOUT") or 180),
+        lark_timeout=float(raw_env.get("AUTO_NEWS_LARK_TIMEOUT") or 300),
+        fetch_timeout=float(raw_env.get("AUTO_NEWS_FETCH_TIMEOUT") or 45),
+        enrich_timeout=float(raw_env.get("AUTO_NEWS_ENRICH_TIMEOUT") or 60),
+        agent_timeout_multiplier=float(
+            raw_env.get("AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER") or 2.0
+        ),
         agent_concurrency=int(raw_env.get("AUTO_NEWS_AGENT_CONCURRENCY") or 6),
         triage_cap=int(raw_env.get("AUTO_NEWS_TRIAGE_CAP") or 60),
         max_arxiv_ratio=float(raw_env.get("AUTO_NEWS_MAX_ARXIV_RATIO") or 0.4),

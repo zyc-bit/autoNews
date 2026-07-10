@@ -53,7 +53,7 @@ The latest `schema.sql` adds `runs.brief_zh` and `items.key_points` / `items.ana
 
 ### 飞书多维表格（可选）
 
-配置 Base token 和目标数据表 ID 后，每次非 dry-run 的日报会在本地 Markdown、JSON 与 SQLite 保存成功后，通过 `lark-cli` 幂等同步到飞书。同步以 `autonews:YYYY-MM-DD` 为业务键：当天没有记录时创建，已有一条时按 `record_id` 更新，发现重复记录时停止并报错。
+配置 Base token 和目标数据表 ID 后，每次非 dry-run 的日报会在本地 Markdown、JSON 与 SQLite 保存成功，并且 Wiki 子文档发布成功后，通过 `lark-cli` 幂等同步到飞书。同步以 `autonews:YYYY-MM-DD` 为业务键：当天没有记录时创建，已有一条时按 `record_id` 更新，发现重复记录时停止并报错。Base 只保存子文档链接，不再保存体积庞大的 Markdown 正文；Wiki 发布失败时会跳过 Base，避免生成缺少链接却标记为已同步的记录。
 
 ```bash
 lark-cli auth login --scope "base:app:read base:record:read base:record:create base:record:update"
@@ -69,9 +69,10 @@ AUTO_NEWS_LARK_IDENTITY=user
 AUTO_NEWS_LARK_TIMEZONE=Asia/Singapore
 ```
 
-目标表应包含：`文本`、`同步键`、`报告日期`、`生成时间`、`Run ID`、`条目数`、`今日导读`、`Markdown 正文`、`同步状态`。飞书子进程会单独移除 HTTP/HTTPS/ALL proxy 环境变量，不影响抓取流程继续使用 `AUTO_NEWS_HTTP_PROXY`。失败后可直接从本地 JSON 补同步，无需重新抓取或调用 AI：
+目标表应包含：`文本`、`同步键`、`报告日期`、`生成时间`、`Run ID`、`条目数`、`今日导读`、URL 样式的 `文档链接`、`同步状态`。飞书子进程会单独移除 HTTP/HTTPS/ALL proxy 环境变量，不影响抓取流程继续使用 `AUTO_NEWS_HTTP_PROXY`。失败后可直接从本地 JSON 补同步，无需重新抓取或调用 AI；若本地报告尚无 Wiki URL，先补发布 Wiki，再补同步 Base：
 
 ```bash
+uv run autonews sync-lark-wiki --date 2026-07-10
 uv run autonews sync-lark --date 2026-07-10
 ```
 
@@ -94,7 +95,7 @@ lark-cli auth login --scope "wiki:node:create wiki:node:retrieve docx:document:r
 AUTO_NEWS_LARK_WIKI_PARENT_URL=https://tenant.feishu.cn/wiki/<parent-node-token>
 AUTO_NEWS_LARK_CLI_BIN=/absolute/path/to/lark-cli
 AUTO_NEWS_LARK_IDENTITY=user
-AUTO_NEWS_LARK_TIMEOUT=180
+AUTO_NEWS_LARK_TIMEOUT=300
 ```
 
 Wiki 发布发生在本地文件落盘之后、Base 和 Supabase 同步之前。任一外部 sink
@@ -122,5 +123,14 @@ uv run autonews sync-lark-wiki --date 2026-07-10
 ```
 
 `--dry-run` uses deterministic sample records and skips the pipeline plus external HTTP. `sources validate --live` performs live network checks for the **enabled** sources.
+
+Timeouts are deliberately generous for slow models, proxies, and large daily editions. The
+defaults are: source requests 45s, full-text extraction 60s, AI calls 180-300s (a 2x multiplier
+over each stage's baseline), Supabase 90s, each Lark command 300s, and the cron wrapper 12h.
+They can be adjusted independently with `AUTO_NEWS_FETCH_TIMEOUT`,
+`AUTO_NEWS_ENRICH_TIMEOUT`, `AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER`,
+`AUTO_NEWS_SUPABASE_TIMEOUT`, and `AUTO_NEWS_LARK_TIMEOUT` in `.env`.
+`AUTONEWS_TIMEOUT` belongs to the shell/cron environment rather than `.env`; the wrapper defaults
+to 43200 seconds and force-kills a process that ignores `TERM` for another 60 seconds.
 
 Production runs stop before writing or syncing when they collect fewer than `AUTO_NEWS_MIN_RECORDS` records or when the successful-source ratio falls below `AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO`. Supabase sync failures are persisted locally and return a non-zero exit status so cron/CI can alert instead of reporting a false success.

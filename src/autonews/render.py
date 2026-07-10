@@ -2,9 +2,84 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 from autonews.models import CandidateItem, NewsRun
+
+
+_ATX_HEADING_RE = re.compile(
+    r"^(?P<indent>[ \t]{0,3})(?P<marks>#{1,6})(?P<spacing>[ \t]+)(?P<title>.*)$"
+)
+_FENCE_RE = re.compile(r"^[ \t]{0,3}(?P<marks>`{3,}|~{3,})")
+
+
+def _normalize_nested_headings(markdown: str, *, parent_level: int) -> str:
+    """Keep AI-authored headings below their enclosing report section.
+
+    Writer output is embedded inside an H2 report item. Models may still emit
+    top-level ``##`` headings, which would escape the item in a document
+    outline. Shift the shallowest heading to one level below the parent while
+    preserving one additional level of nesting. Fenced code is left untouched.
+    """
+
+    lines = markdown.strip().splitlines()
+    heading_levels: list[int] = []
+    fence_character: str | None = None
+    fence_length = 0
+
+    for line in lines:
+        fence = _FENCE_RE.match(line)
+        if fence:
+            marks = fence.group("marks")
+            character = marks[0]
+            if fence_character is None:
+                fence_character = character
+                fence_length = len(marks)
+            elif character == fence_character and len(marks) >= fence_length:
+                fence_character = None
+                fence_length = 0
+            continue
+        if fence_character is not None:
+            continue
+        heading = _ATX_HEADING_RE.match(line)
+        if heading:
+            heading_levels.append(len(heading.group("marks")))
+
+    if not heading_levels:
+        return "\n".join(lines)
+
+    target_level = min(6, parent_level + 1)
+    shift = target_level - min(heading_levels)
+    normalized: list[str] = []
+    fence_character = None
+    fence_length = 0
+
+    for line in lines:
+        fence = _FENCE_RE.match(line)
+        if fence:
+            marks = fence.group("marks")
+            character = marks[0]
+            if fence_character is None:
+                fence_character = character
+                fence_length = len(marks)
+            elif character == fence_character and len(marks) >= fence_length:
+                fence_character = None
+                fence_length = 0
+            normalized.append(line)
+            continue
+        if fence_character is None:
+            heading = _ATX_HEADING_RE.match(line)
+            if heading:
+                level = len(heading.group("marks"))
+                normalized_level = min(6, max(target_level, level + shift))
+                line = (
+                    f"{heading.group('indent')}{'#' * normalized_level}"
+                    f"{heading.group('spacing')}{heading.group('title')}"
+                )
+        normalized.append(line)
+
+    return "\n".join(normalized)
 
 
 def _fmt_score(item: CandidateItem) -> str:
@@ -67,7 +142,7 @@ def render_report(
         )
         title = item.title_zh or item.title
         summary = item.summary_zh or item.summary
-        lines.append(f"### {index}. [{title}]({item.url})")
+        lines.append(f"## **{index}. [{title}]({item.url})**")
         lines.append("")
         category = _fmt_category(item)
         if category:
@@ -89,7 +164,8 @@ def render_report(
         if item.key_points:
             lines.extend(["要点：", *[f"- {point}" for point in item.key_points], ""])
         if item.body_zh:
-            lines.extend(["#### 深度解读", "", item.body_zh.strip(), ""])
+            body = _normalize_nested_headings(item.body_zh, parent_level=2)
+            lines.extend(["**深度解读**", "", body, ""])
         if item.reasons:
             lines.extend(["入选理由：", *[f"- {reason}" for reason in item.reasons], ""])
         if item.evidence_urls:

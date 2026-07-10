@@ -519,7 +519,7 @@ def save_run_lark_wiki(
     parent_url: str,
     identity: str,
     project_root: str | os.PathLike[str],
-    timeout: float = 180,
+    timeout: float = 300,
 ) -> LarkWikiSyncResult:
     """Create/update the dated child document and ensure native title navigation."""
 

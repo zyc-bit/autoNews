@@ -107,7 +107,11 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
         "SEMANTIC_SCHOLAR_API_KEY=scholar-key\n"
         "AUTO_NEWS_MIN_RECORDS=12\n"
         "AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO=0.65\n"
-        "AUTO_NEWS_MAX_ARXIV_RATIO=0.35\n",
+        "AUTO_NEWS_MAX_ARXIV_RATIO=0.35\n"
+        "AUTO_NEWS_FETCH_TIMEOUT=75\n"
+        "AUTO_NEWS_ENRICH_TIMEOUT=120\n"
+        "AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER=3\n"
+        "AUTO_NEWS_SUPABASE_TIMEOUT=150\n",
         encoding="utf-8",
     )
 
@@ -119,6 +123,20 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
     assert settings.min_records == 12
     assert settings.min_source_success_ratio == 0.65
     assert settings.max_arxiv_ratio == 0.35
+    assert settings.fetch_timeout == 75
+    assert settings.enrich_timeout == 120
+    assert settings.agent_timeout_multiplier == 3
+    assert settings.supabase_timeout == 150
+
+
+def test_timeout_defaults_are_relaxed(project_root):
+    settings = load_project_settings(project_root, require_openai_key=False)
+
+    assert settings.fetch_timeout == 45
+    assert settings.enrich_timeout == 60
+    assert settings.agent_timeout_multiplier == 2
+    assert settings.supabase_timeout == 90
+    assert settings.lark_timeout == 300
 
 
 def test_lark_base_settings_enable_sync(project_root):
@@ -128,7 +146,7 @@ def test_lark_base_settings_enable_sync(project_root):
         "AUTO_NEWS_LARK_CLI_BIN=/opt/lark-cli\n"
         "AUTO_NEWS_LARK_IDENTITY=user\n"
         "AUTO_NEWS_LARK_TIMEZONE=Asia/Singapore\n"
-        "AUTO_NEWS_LARK_TIMEOUT=90\n",
+        "AUTO_NEWS_LARK_TIMEOUT=600\n",
         encoding="utf-8",
     )
 
@@ -140,7 +158,7 @@ def test_lark_base_settings_enable_sync(project_root):
     assert settings.lark_cli_bin == "/opt/lark-cli"
     assert settings.lark_identity == "user"
     assert settings.lark_timezone == "Asia/Singapore"
-    assert settings.lark_timeout == 90
+    assert settings.lark_timeout == 600
 
 
 def test_lark_base_settings_require_token_and_table_together(project_root):

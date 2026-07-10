@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from autonews.exceptions import LarkBaseError
@@ -242,9 +243,35 @@ def _relative_at_path(path: Path, project_root: Path) -> str:
     return "@" + path.relative_to(project_root).as_posix()
 
 
-def _lark_fields(run: NewsRun, *, timezone_name: str) -> tuple[dict[str, object], str, str]:
+def _validate_document_url(value: str) -> str:
+    if not isinstance(value, str):
+        raise LarkBaseError(
+            "Lark Base synchronization requires an HTTPS Wiki document URL"
+        )
+    normalized = value.strip()
+    parsed = urlsplit(normalized)
+    parts = [part for part in parsed.path.split("/") if part]
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.netloc
+        or "wiki" not in parts
+        or parts.index("wiki") == len(parts) - 1
+    ):
+        raise LarkBaseError(
+            "Lark Base synchronization requires an HTTPS Wiki document URL"
+        )
+    return normalized
+
+
+def _lark_fields(
+    run: NewsRun,
+    *,
+    document_url: str,
+    timezone_name: str,
+) -> tuple[dict[str, object], str, str]:
     date = report_date(run)
     sync_key = f"autonews:{date}"
+    document_url = _validate_document_url(document_url)
     generated_at = run.generated_at
     if generated_at.tzinfo is None:
         generated_at = generated_at.replace(tzinfo=UTC)
@@ -257,7 +284,7 @@ def _lark_fields(run: NewsRun, *, timezone_name: str) -> tuple[dict[str, object]
         "Run ID": run.id,
         "条目数": len(run.items),
         "今日导读": run.brief_zh,
-        "Markdown 正文": run.markdown,
+        "文档链接": document_url,
         "同步状态": "已同步",
     }
     return fields, sync_key, date
@@ -269,10 +296,11 @@ def save_run_lark(
     cli_bin: str | os.PathLike[str],
     base_token: str,
     table_id: str,
+    document_url: str,
     identity: str,
     project_root: str | os.PathLike[str],
     timezone_name: str = "Asia/Singapore",
-    timeout: float = 60,
+    timeout: float = 300,
 ) -> LarkSyncResult:
     """Create or update the one Base row identified by this run's report date.
 
@@ -293,7 +321,11 @@ def save_run_lark(
         raise LarkBaseError(f"project root is not a directory: {root}")
 
     try:
-        fields, sync_key, date = _lark_fields(run, timezone_name=timezone_name)
+        fields, sync_key, date = _lark_fields(
+            run,
+            document_url=document_url,
+            timezone_name=timezone_name,
+        )
     except (ValueError, OSError, ZoneInfoNotFoundError) as exc:
         raise LarkBaseError(f"invalid Lark timezone {timezone_name!r}: {exc}") from exc
 

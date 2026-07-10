@@ -204,6 +204,9 @@ class OpenAINewsOrchestrator:
         self.run_func = run_func
         self.model = settings.openai_model
         self.concurrency = int(getattr(settings, "agent_concurrency", DEFAULT_CONCURRENCY) or DEFAULT_CONCURRENCY)
+        self.timeout_multiplier = float(
+            getattr(settings, "agent_timeout_multiplier", 2.0) or 2.0
+        )
 
     # ---- low-level agent runner -------------------------------------------------
 
@@ -239,10 +242,13 @@ class OpenAINewsOrchestrator:
             self.model,
             output_type=output_type,
         )
+        effective_timeout = timeout * self.timeout_multiplier
         try:
-            result = await asyncio.wait_for(self._run_agent(agent, prompt), timeout=timeout)
+            result = await asyncio.wait_for(
+                self._run_agent(agent, prompt), timeout=effective_timeout
+            )
         except (TimeoutError, asyncio.TimeoutError):
-            logger.warning("agent %s timed out", name)
+            logger.warning("agent %s timed out after %.0f seconds", name, effective_timeout)
             return None
         except Exception as exc:  # noqa: BLE001 - 单智能体失败不应中断整轮
             logger.warning("agent %s failed: %s", name, exc)
@@ -698,6 +704,7 @@ class OpenAINewsOrchestrator:
         fulltext = await enrich_items(
             primaries,
             proxy=getattr(self.settings, "http_proxy", None),
+            timeout=float(getattr(self.settings, "enrich_timeout", 60.0)),
         )
         stage_stats["enriched"] = len(fulltext)
         progress(f"成功获取全文 {len(fulltext)}/{len(primaries)} 条")

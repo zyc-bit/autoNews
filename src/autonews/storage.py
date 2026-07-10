@@ -313,7 +313,7 @@ async def save_run_supabase(
     base_url: str,
     service_role_key: str,
     client: httpx.AsyncClient | None = None,
-    timeout: float = 30.0,
+    timeout: float = 90.0,
     extended: bool = False,
 ) -> None:
     """Atomically replace one dated edition through the Supabase RPC.

@@ -161,7 +161,9 @@ async def test_supabase_failure_is_persisted_and_fails_the_run(project_root, mon
 async def test_lark_sync_success_is_persisted(project_root, monkeypatch):
     (project_root / ".env").write_text(
         "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
-        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n",
+        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
+        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
+        "https://tenant.feishu.cn/wiki/wik_parent\n",
         encoding="utf-8",
     )
     settings = load_project_settings(project_root, require_openai_key=False)
@@ -182,10 +184,25 @@ async def test_lark_sync_success_is_persisted(project_root, monkeypatch):
             stats=[SourceStat(name="example", source_type="rss", status="ok", count=1)],
         )
 
-    def successful_lark_sync(*_args, **_kwargs):
+    call_order: list[str] = []
+
+    def successful_wiki_sync(*_args, **_kwargs):
+        call_order.append("wiki")
+        return SimpleNamespace(
+            action="created",
+            navigation_action="created",
+            node_token="wik-daily",
+            document_token="doc-daily",
+            url="https://tenant.feishu.cn/wiki/wik-daily",
+        )
+
+    def successful_lark_sync(*_args, **kwargs):
+        call_order.append("base")
+        assert kwargs["document_url"] == "https://tenant.feishu.cn/wiki/wik-daily"
         return SimpleNamespace(action="created", record_id="rec-daily")
 
     monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
+    monkeypatch.setattr(workflow, "save_run_lark_wiki", successful_wiki_sync)
     monkeypatch.setattr(workflow, "save_run_lark", successful_lark_sync)
 
     run = await run_news_workflow(
@@ -201,6 +218,7 @@ async def test_lark_sync_success_is_persisted(project_root, monkeypatch):
     assert run.metadata["lark_base"] == "synced"
     assert run.metadata["lark_base_action"] == "created"
     assert run.metadata["lark_base_record_id"] == "rec-daily"
+    assert call_order == ["wiki", "base"]
     saved = load_run_json(settings.output_dir, run.generated_at.date().isoformat())
     assert saved.metadata["lark_base_record_id"] == "rec-daily"
 
@@ -262,12 +280,14 @@ async def test_lark_wiki_publication_success_is_persisted(project_root, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_lark_wiki_failure_does_not_block_base_sync(project_root, monkeypatch):
+async def test_lark_wiki_failure_skips_base_but_not_supabase(project_root, monkeypatch):
     (project_root / ".env").write_text(
         "AUTO_NEWS_LARK_WIKI_PARENT_URL="
         "https://tenant.feishu.cn/wiki/wik_parent\n"
         "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
-        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n",
+        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
+        "SUPABASE_URL=https://demo.supabase.co\n"
+        "SUPABASE_SERVICE_ROLE_KEY=service-key\n",
         encoding="utf-8",
     )
     settings = load_project_settings(project_root, require_openai_key=False)
@@ -282,6 +302,7 @@ async def test_lark_wiki_failure_does_not_block_base_sync(project_root, monkeypa
         published_at=datetime.now(UTC),
     )
     base_called = False
+    supabase_called = False
 
     async def successful_fetch(*_args, **_kwargs):
         return FetchResult(
@@ -297,9 +318,14 @@ async def test_lark_wiki_failure_does_not_block_base_sync(project_root, monkeypa
         base_called = True
         return SimpleNamespace(action="updated", record_id="rec-daily")
 
+    async def successful_supabase_sync(*_args, **_kwargs):
+        nonlocal supabase_called
+        supabase_called = True
+
     monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
     monkeypatch.setattr(workflow, "save_run_lark_wiki", failed_wiki_sync)
     monkeypatch.setattr(workflow, "save_run_lark", successful_base_sync)
+    monkeypatch.setattr(workflow, "save_run_supabase", successful_supabase_sync)
 
     with pytest.raises(LarkWikiError, match="after local save"):
         await run_news_workflow(
@@ -312,12 +338,14 @@ async def test_lark_wiki_failure_does_not_block_base_sync(project_root, monkeypa
             use_ai=False,
         )
 
-    assert base_called is True
+    assert base_called is False
+    assert supabase_called is True
     date = datetime.now(UTC).date().isoformat()
     saved = load_run_json(settings.output_dir, date)
     assert saved.metadata["lark_wiki"] == "failed"
     assert saved.metadata["lark_wiki_error"] == "offline"
-    assert saved.metadata["lark_base"] == "synced"
+    assert saved.metadata["lark_base"] == "skipped"
+    assert saved.metadata["supabase"] == "synced"
 
 
 @pytest.mark.asyncio
@@ -327,6 +355,8 @@ async def test_lark_failure_is_persisted_and_does_not_block_supabase(
     (project_root / ".env").write_text(
         "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
         "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
+        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
+        "https://tenant.feishu.cn/wiki/wik_parent\n"
         "SUPABASE_URL=https://demo.supabase.co\n"
         "SUPABASE_SERVICE_ROLE_KEY=service-key\n",
         encoding="utf-8",
@@ -353,11 +383,21 @@ async def test_lark_failure_is_persisted_and_does_not_block_supabase(
     def failed_lark_sync(*_args, **_kwargs):
         raise LarkBaseError("offline")
 
+    def successful_wiki_sync(*_args, **_kwargs):
+        return SimpleNamespace(
+            action="updated",
+            navigation_action="existing",
+            node_token="wik-daily",
+            document_token="doc-daily",
+            url="https://tenant.feishu.cn/wiki/wik-daily",
+        )
+
     async def successful_supabase_sync(*_args, **_kwargs):
         nonlocal supabase_called
         supabase_called = True
 
     monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
+    monkeypatch.setattr(workflow, "save_run_lark_wiki", successful_wiki_sync)
     monkeypatch.setattr(workflow, "save_run_lark", failed_lark_sync)
     monkeypatch.setattr(workflow, "save_run_supabase", successful_supabase_sync)
 

@@ -104,6 +104,7 @@ def test_save_run_lark_creates_with_relative_files_and_proxy_free_argv(
         cli_bin="/opt/lark-cli",
         base_token="base-secret-token",
         table_id="tbl-daily",
+        document_url="https://tenant.feishu.cn/wiki/wik-child",
         identity="user",
         project_root=tmp_path,
         timeout=17,
@@ -131,7 +132,7 @@ def test_save_run_lark_creates_with_relative_files_and_proxy_free_argv(
         "Run ID": "run-20260710",
         "条目数": 1,
         "今日导读": "今日导读内容",
-        "Markdown 正文": "# 每日前沿速递 - 2026-07-10\n\n正文",
+        "文档链接": "https://tenant.feishu.cn/wiki/wik-child",
         "同步状态": "已同步",
     }
     write_argv = invocations[1]["argv"]
@@ -173,6 +174,7 @@ def test_save_run_lark_parses_structured_projection_and_updates_record(
         cli_bin="lark-cli",
         base_token="base-token",
         table_id="tbl-daily",
+        document_url="https://tenant.feishu.cn/wiki/wik-child",
         identity="user",
         project_root=tmp_path,
     )
@@ -214,6 +216,7 @@ def test_save_run_lark_refuses_duplicate_sync_keys_and_cleans_temp_files(
             cli_bin="lark-cli",
             base_token="base-token",
             table_id="tbl-daily",
+            document_url="https://tenant.feishu.cn/wiki/wik-child",
             identity="user",
             project_root=tmp_path,
         )
@@ -249,6 +252,7 @@ def test_save_run_lark_resolves_created_record_when_write_omits_id(
         cli_bin="lark-cli",
         base_token="base-token",
         table_id="tbl-daily",
+        document_url="https://tenant.feishu.cn/wiki/wik-child",
         identity="user",
         project_root=tmp_path,
     )
@@ -290,6 +294,7 @@ def test_save_run_lark_retries_structured_1254291_then_succeeds(
         cli_bin="lark-cli",
         base_token="base-token",
         table_id="tbl-daily",
+        document_url="https://tenant.feishu.cn/wiki/wik-child",
         identity="user",
         project_root=tmp_path,
     )
@@ -325,8 +330,39 @@ def test_save_run_lark_stops_after_finite_1254291_retries(
             cli_bin="lark-cli",
             base_token="base-token",
             table_id="tbl-daily",
+            document_url="https://tenant.feishu.cn/wiki/wik-child",
             identity="user",
             project_root=tmp_path,
         )
 
     assert write_calls == 3
+
+
+@pytest.mark.parametrize(
+    "document_url",
+    [
+        "",
+        "http://tenant.feishu.cn/wiki/wik-child",
+        "https://tenant.feishu.cn/docx/doc-child",
+    ],
+)
+def test_save_run_lark_rejects_invalid_document_url_before_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    document_url: str,
+):
+    def unexpected_run(*_args: Any, **_kwargs: Any):
+        raise AssertionError("invalid document URL must fail before running lark-cli")
+
+    monkeypatch.setattr(lark_sink.subprocess, "run", unexpected_run)
+
+    with pytest.raises(LarkBaseError, match="HTTPS Wiki document URL"):
+        save_run_lark(
+            _sample_run(),
+            cli_bin="lark-cli",
+            base_token="base-token",
+            table_id="tbl-daily",
+            document_url=document_url,
+            identity="user",
+            project_root=tmp_path,
+        )

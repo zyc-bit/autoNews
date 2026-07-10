@@ -94,7 +94,7 @@ async def test_enrichment_streams_only_up_to_byte_cap():
 
 @pytest.mark.asyncio
 async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
-    seen: dict[str, str | None] = {}
+    seen: dict[str, str | float | None] = {}
 
     class FakeClientContext:
         async def __aenter__(self):
@@ -105,6 +105,7 @@ async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
 
     def fake_make_client(*, timeout: float, proxy: str | None):
         seen["proxy"] = proxy
+        seen["timeout"] = timeout
         return FakeClientContext()
 
     async def fake_fetch_fulltext(client, item, *, byte_cap):
@@ -124,6 +125,7 @@ async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
     await enrich_items([item])
 
     assert seen["proxy"] == "http://proxy:8080"
+    assert seen["timeout"] == 60.0
 
 
 @pytest.mark.asyncio

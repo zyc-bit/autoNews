@@ -211,6 +211,7 @@ async def enrich_items(
     proxy: str | None = None,
     char_cap: int = FULLTEXT_CHAR_CAP,
     byte_cap: int = FULLTEXT_BYTE_CAP,
+    timeout: float = 60.0,
 ) -> dict[str, str]:
     """并行为多条候选抓取正文，返回 {item_id: fulltext}（失败项不出现在结果里）。"""
 
@@ -218,11 +219,13 @@ async def enrich_items(
         return {}
     if concurrency < 1:
         raise ValueError("enrichment concurrency must be positive")
+    if timeout <= 0:
+        raise ValueError("enrichment timeout must be positive")
     proxy = proxy if proxy is not None else http_proxy_from_env()
     sem = asyncio.Semaphore(concurrency)
     results: dict[str, str] = {}
 
-    async with make_client(timeout=25.0, proxy=proxy) as client:
+    async with make_client(timeout=timeout, proxy=proxy) as client:
 
         async def one(item: CandidateItem) -> None:
             async with sem:
