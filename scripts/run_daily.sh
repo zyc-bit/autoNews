@@ -8,6 +8,7 @@
 # 正常每日： scripts/run_daily.sh            （等价于 run --since 24h --limit 30）
 
 set -uo pipefail
+umask 077
 
 # 1) 先把 PATH 设好（必须在调用任何外部命令之前；cron 下 PATH 可能近乎为空）
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
@@ -37,9 +38,14 @@ if ! flock -n 9; then
 fi
 
 # 6) 执行（带超时，默认 6 小时，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
+AUTONEWS_BIN="$PROJECT_DIR/.venv/bin/autonews"
+if [ ! -x "$AUTONEWS_BIN" ]; then
+  echo "[$(date -Is)] missing $AUTONEWS_BIN; run 'uv sync --frozen' first" >>"$LOG_FILE"
+  exit 1
+fi
 {
-  echo "[$(date -Is)] starting: uv run autonews ${ARGS[*]}  (cwd=$PROJECT_DIR)"
-  timeout "${AUTONEWS_TIMEOUT:-21600}" uv run autonews "${ARGS[@]}"
+  echo "[$(date -Is)] starting: $AUTONEWS_BIN ${ARGS[*]}  (cwd=$PROJECT_DIR)"
+  timeout "${AUTONEWS_TIMEOUT:-21600}" "$AUTONEWS_BIN" "${ARGS[@]}"
   code=$?
   echo "[$(date -Is)] finished exit=$code"
   exit "$code"

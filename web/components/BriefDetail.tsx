@@ -1,10 +1,10 @@
-import type { Run } from "@/lib/types";
+import type { BriefRun } from "@/lib/types";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { cleanBriefMarkdown } from "@/lib/brief";
 import Markdown from "./Markdown";
 
-/** 每日速递在右侧阅读区的完整视图（深度解读等重复内容已在 cleanBriefMarkdown 剥掉）。 */
-export default function BriefDetail({ run }: { run: Run }) {
+/** 每日速递阅读区；新数据展示结构化导读，旧数据仍会清洗 Markdown 导出内容。 */
+export default function BriefDetail({ run }: { run: BriefRun }) {
   const md = cleanBriefMarkdown(run.summary_markdown ?? "");
   return (
     <article className="w-full overflow-y-auto p-6 md:h-full md:flex-[2] md:p-10">

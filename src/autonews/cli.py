@@ -73,7 +73,7 @@ def run(
     console.print("[green]Report generated.[/green]")
     if run_result.paths:
         console.print(f"Markdown: {run_result.paths.markdown}")
-        console.print(f"JSON: {run_result.paths.json}")
+        console.print(f"JSON: {run_result.paths.json_path}")
     console.print(f"Items: {len(run_result.items)}")
     if run_result.metadata.get("supabase") == "synced":
         console.print("[green]Supabase: synced.[/green]")
@@ -126,11 +126,11 @@ def sync(
                 extended=settings.supabase_extended_schema,
             )
         )
-    except (AutoNewsError, FileNotFoundError) as exc:
-        console.print(f"[red]error:[/red] {exc}")
-        raise typer.Exit(1) from exc
     except (SupabaseError, httpx.HTTPError) as exc:
         console.print(f"[red]Supabase sync failed:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except (AutoNewsError, FileNotFoundError) as exc:
+        console.print(f"[red]error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
     console.print(f"[green]Supabase synced from local {date}.[/green]")
@@ -148,7 +148,7 @@ def validate_sources(
         settings = load_project_settings(project_root, require_openai_key=False)
         config = load_sources(settings.sources_path)
         validation = (
-            asyncio.run(validate_sources_live(config))
+            asyncio.run(validate_sources_live(config, proxy=settings.http_proxy))
             if live
             else validate_sources_config(config)
         )

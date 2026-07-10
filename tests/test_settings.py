@@ -3,16 +3,16 @@ from __future__ import annotations
 import os
 
 import pytest
+from pydantic import ValidationError
 
-from autonews.exceptions import MissingOpenAIConfig
+from autonews.exceptions import ConfigError, MissingOpenAIConfig
 from autonews.settings import (
     build_openai_env,
-    isolated_openai_environment,
     load_project_settings,
 )
 
 
-def test_project_env_overrides_shell(project_root, monkeypatch):
+def test_project_env_is_loaded_without_mutating_shell(project_root, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "shell-key")
     (project_root / ".env").write_text(
         "OPENAI_API_KEY=project-key\n"
@@ -24,7 +24,7 @@ def test_project_env_overrides_shell(project_root, monkeypatch):
     settings = load_project_settings(project_root)
 
     assert settings.openai_api_key == "project-key"
-    assert os.environ["OPENAI_API_KEY"] == "project-key"
+    assert os.environ["OPENAI_API_KEY"] == "shell-key"
     env = build_openai_env(settings)
     assert env["OPENAI_API_KEY"] == "project-key"
     assert env["OPENAI_BASE_URL"] == "https://gateway.example/v1"
@@ -52,21 +52,117 @@ def test_openai_base_url_appends_v1(project_root):
     assert env["OPENAI_BASE_URL"] == "https://gateway.example/v1"
 
 
-def test_isolated_openai_environment_removes_inherited_auth(project_root, monkeypatch):
+def test_openai_base_url_allows_plain_http_with_warning(project_root, caplog):
     (project_root / ".env").write_text(
         "OPENAI_API_KEY=project-key\n"
-        "OPENAI_BASE_URL=https://gateway.example/v1\n"
-        "OPENAI_MODEL=gpt-5.5\n",
+        "OPENAI_BASE_URL=http://gateway.example/v1\n",
         encoding="utf-8",
     )
+
+    env = build_openai_env(load_project_settings(project_root))
+
+    assert env["OPENAI_BASE_URL"] == "http://gateway.example/v1"
+    assert "plain HTTP" in caplog.text
+
+
+def test_non_ai_settings_can_load_and_build_plain_http_provider(project_root, caplog):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\n"
+        "OPENAI_BASE_URL=http://gateway.example/v1\n",
+        encoding="utf-8",
+    )
+
+    settings = load_project_settings(project_root, require_openai_key=False)
+
+    env = build_openai_env(settings)
+
+    assert env["OPENAI_BASE_URL"] == "http://gateway.example/v1"
+    assert "plain HTTP" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000",
+    ],
+)
+def test_openai_base_url_allows_explicit_loopback_http(project_root, base_url):
+    (project_root / ".env").write_text(
+        f"OPENAI_API_KEY=project-key\nOPENAI_BASE_URL={base_url}\n",
+        encoding="utf-8",
+    )
+
+    env = build_openai_env(load_project_settings(project_root))
+
+    assert env["OPENAI_BASE_URL"].endswith("/v1")
+
+
+def test_settings_load_proxy_and_publish_thresholds(project_root):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\n"
+        "AUTO_NEWS_HTTP_PROXY=http://proxy.example:8080\n"
+        "AUTO_NEWS_CONTACT_EMAIL=alerts@example.com\n"
+        "SEMANTIC_SCHOLAR_API_KEY=scholar-key\n"
+        "AUTO_NEWS_MIN_RECORDS=12\n"
+        "AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO=0.65\n"
+        "AUTO_NEWS_MAX_ARXIV_RATIO=0.35\n",
+        encoding="utf-8",
+    )
+
     settings = load_project_settings(project_root)
-    monkeypatch.setenv("OPENAI_API_KEY", "shell-key")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://shell.example/v1")
 
-    with isolated_openai_environment(settings) as env:
-        assert os.environ["OPENAI_API_KEY"] == "project-key"
-        assert os.environ["OPENAI_BASE_URL"] == "https://gateway.example/v1"
-        assert env["OPENAI_MODEL"] == "gpt-5.5"
+    assert settings.http_proxy == "http://proxy.example:8080"
+    assert settings.contact_email == "alerts@example.com"
+    assert settings.semantic_scholar_api_key == "scholar-key"
+    assert settings.min_records == 12
+    assert settings.min_source_success_ratio == 0.65
+    assert settings.max_arxiv_ratio == 0.35
 
-    assert os.environ["OPENAI_API_KEY"] == "shell-key"
-    assert os.environ["OPENAI_BASE_URL"] == "https://shell.example/v1"
+
+def test_supabase_service_role_requires_https(project_root):
+    (project_root / ".env").write_text(
+        "SUPABASE_URL=http://database.example\n"
+        "SUPABASE_SERVICE_ROLE_KEY=service-key\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="SUPABASE_URL must use HTTPS"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+def test_publish_thresholds_are_range_checked(project_root):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\n"
+        "AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO=1.1\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_project_settings(project_root)
+
+
+def test_arxiv_ratio_is_range_checked(project_root):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\n"
+        "AUTO_NEWS_MAX_ARXIV_RATIO=-0.1\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_project_settings(project_root)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_strict_env_permission_policy_rejects_exposed_secret(project_root):
+    env_path = project_root / ".env"
+    env_path.write_text(
+        "OPENAI_API_KEY=project-key\n"
+        "AUTO_NEWS_ENV_PERMISSION_POLICY=strict\n",
+        encoding="utf-8",
+    )
+    env_path.chmod(0o644)
+
+    with pytest.raises(ConfigError, match="chmod 600"):
+        load_project_settings(project_root)

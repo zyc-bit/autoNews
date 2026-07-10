@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import ipaddress
+import logging
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
+import stat
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from dotenv import dotenv_values, load_dotenv
+from dotenv import dotenv_values
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from autonews.exceptions import MissingOpenAIConfig
+from autonews.exceptions import ConfigError, MissingOpenAIConfig
 
-OPENAI_ENV_PREFIXES = ("OPENAI_",)
+ENV_PERMISSION_POLICIES = {"off", "warn", "strict"}
+SENSITIVE_ENV_KEYS = {
+    "OPENAI_API_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+}
+
+logger = logging.getLogger(__name__)
 
 
 class AppSettings(BaseSettings):
@@ -27,6 +35,10 @@ class AppSettings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str | None = None
     openai_model: str = "gpt-5.5"
+    http_proxy: str | None = None
+    contact_email: str | None = None
+    semantic_scholar_api_key: str | None = None
+    env_permission_policy: str = "warn"
     output_dir: Path = Field(default=Path("reports"))
     runtime_dir: Path = Field(default=Path(".runtime"))
     database_path: Path = Field(default=Path(".runtime/autonews.sqlite3"))
@@ -37,9 +49,11 @@ class AppSettings(BaseSettings):
     # 已对 Supabase 应用 supabase/schema.sql 的新增列后置 True，才写 brief_zh/key_points 等新列。
     supabase_extended_schema: bool = False
     # 多智能体管线调参（可用 .env 覆盖）
-    agent_concurrency: int = 6
-    triage_cap: int = 60
-    deep_dive_limit: int = 20
+    agent_concurrency: int = Field(default=6, ge=1, le=32)
+    triage_cap: int = Field(default=60, ge=1, le=500)
+    max_arxiv_ratio: float = Field(default=0.4, ge=0.0, le=1.0)
+    min_records: int = Field(default=1, ge=1)
+    min_source_success_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
 
     @field_validator(
         "output_dir",
@@ -60,6 +74,15 @@ class AppSettings(BaseSettings):
     def supabase_enabled(self) -> bool:
         return bool(self.supabase_url and self.supabase_service_role_key)
 
+    @field_validator("env_permission_policy")
+    @classmethod
+    def validate_env_permission_policy(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ENV_PERMISSION_POLICIES:
+            options = ", ".join(sorted(ENV_PERMISSION_POLICIES))
+            raise ConfigError(f"AUTO_NEWS_ENV_PERMISSION_POLICY must be one of: {options}.")
+        return normalized
+
 
 def find_project_root(start: Path | None = None) -> Path:
     """Find the nearest parent containing `.git`, falling back to cwd."""
@@ -76,6 +99,88 @@ def _read_env_file(env_path: Path) -> dict[str, str]:
     return {key: value for key, value in values.items() if value is not None}
 
 
+def _is_explicit_loopback_host(hostname: str) -> bool:
+    normalized = hostname.rstrip(".").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_openai_base_url(
+    value: str,
+    *,
+    warn_on_plain_http: bool = False,
+) -> str:
+    """Validate the provider URL and optionally warn about cleartext transport."""
+
+    candidate = value.strip()
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ConfigError("OPENAI_BASE_URL must be an absolute HTTP(S) URL.")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"OPENAI_BASE_URL has an invalid port: {exc}") from exc
+    if parsed.username or parsed.password:
+        raise ConfigError("OPENAI_BASE_URL must not contain embedded credentials.")
+    if (
+        warn_on_plain_http
+        and parsed.scheme == "http"
+        and not _is_explicit_loopback_host(parsed.hostname)
+    ):
+        logger.warning(
+            "OPENAI_BASE_URL uses plain HTTP. This is allowed for trusted internal "
+            "gateways, but credentials and request content are not transport-encrypted."
+        )
+    return candidate
+
+
+def _validate_supabase_url(value: str) -> str:
+    """Protect the service-role credential from cleartext transport."""
+
+    candidate = value.strip()
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ConfigError("SUPABASE_URL must be an absolute HTTP(S) URL.")
+    if parsed.username or parsed.password:
+        raise ConfigError("SUPABASE_URL must not contain embedded credentials.")
+    if parsed.scheme == "http" and not _is_explicit_loopback_host(parsed.hostname):
+        raise ConfigError(
+            "SUPABASE_URL must use HTTPS when SUPABASE_SERVICE_ROLE_KEY is configured; "
+            "plain HTTP is allowed only for an explicit loopback host."
+        )
+    return candidate
+
+
+def _check_env_file_permissions(
+    env_path: Path,
+    raw_env: dict[str, str],
+    *,
+    policy: str,
+) -> None:
+    """Warn or fail when a POSIX `.env` exposes configured secrets."""
+
+    if policy == "off" or os.name != "posix" or not env_path.is_file():
+        return
+    if not any(raw_env.get(key) for key in SENSITIVE_ENV_KEYS):
+        return
+
+    mode = stat.S_IMODE(env_path.stat().st_mode)
+    if mode & 0o077 == 0:
+        return
+    message = (
+        f"{env_path} contains secrets and is readable by group or other users "
+        f"(mode {mode:04o}). Run `chmod 600 {env_path}`. Set "
+        "AUTO_NEWS_ENV_PERMISSION_POLICY=off to disable this check."
+    )
+    if policy == "strict":
+        raise ConfigError(message)
+    logger.warning(message)
+
+
 def load_project_settings(
     project_root: Path | None = None,
     *,
@@ -87,21 +192,45 @@ def load_project_settings(
     env_path = root / ".env"
     raw_env = _read_env_file(env_path)
 
-    if env_path.exists():
-        load_dotenv(env_path, override=True)
+    permission_policy = (
+        raw_env.get("AUTO_NEWS_ENV_PERMISSION_POLICY") or "warn"
+    ).strip().lower()
+    if permission_policy not in ENV_PERMISSION_POLICIES:
+        options = ", ".join(sorted(ENV_PERMISSION_POLICIES))
+        raise ConfigError(f"AUTO_NEWS_ENV_PERMISSION_POLICY must be one of: {options}.")
+    _check_env_file_permissions(env_path, raw_env, policy=permission_policy)
 
     api_key = raw_env.get("OPENAI_API_KEY")
     if require_openai_key and not api_key:
         raise MissingOpenAIConfig(
             "OPENAI_API_KEY must be set in the project root .env for OpenAI agent runs."
         )
+    base_url = raw_env.get("OPENAI_BASE_URL") or None
+    if base_url:
+        base_url = _validate_openai_base_url(base_url, warn_on_plain_http=True)
+    supabase_url = raw_env.get("SUPABASE_URL") or None
+    supabase_service_role_key = raw_env.get("SUPABASE_SERVICE_ROLE_KEY") or None
+    if supabase_url and supabase_service_role_key:
+        supabase_url = _validate_supabase_url(supabase_url)
 
     return AppSettings(
         project_root=root,
         env_path=env_path,
         openai_api_key=api_key,
-        openai_base_url=raw_env.get("OPENAI_BASE_URL") or None,
+        openai_base_url=base_url,
         openai_model=raw_env.get("OPENAI_MODEL") or "gpt-5.5",
+        http_proxy=(
+            raw_env.get("AUTO_NEWS_HTTP_PROXY")
+            or raw_env.get("AUTONEWS_HTTP_PROXY")
+            or None
+        ),
+        contact_email=(
+            raw_env.get("AUTO_NEWS_CONTACT_EMAIL")
+            or raw_env.get("AUTONEWS_CONTACT_EMAIL")
+            or None
+        ),
+        semantic_scholar_api_key=raw_env.get("SEMANTIC_SCHOLAR_API_KEY") or None,
+        env_permission_policy=permission_policy,
         output_dir=Path(raw_env.get("AUTO_NEWS_OUTPUT_DIR") or "reports"),
         runtime_dir=Path(raw_env.get("AUTO_NEWS_RUNTIME_DIR") or ".runtime"),
         database_path=Path(
@@ -109,13 +238,17 @@ def load_project_settings(
         ),
         topics_path=Path(raw_env.get("AUTO_NEWS_TOPICS_PATH") or "config/topics.yaml"),
         sources_path=Path(raw_env.get("AUTO_NEWS_SOURCES_PATH") or "config/sources.yaml"),
-        supabase_url=raw_env.get("SUPABASE_URL") or None,
-        supabase_service_role_key=raw_env.get("SUPABASE_SERVICE_ROLE_KEY") or None,
+        supabase_url=supabase_url,
+        supabase_service_role_key=supabase_service_role_key,
         supabase_extended_schema=str(raw_env.get("AUTO_NEWS_SUPABASE_EXTENDED") or "").lower()
         in {"1", "true", "yes"},
         agent_concurrency=int(raw_env.get("AUTO_NEWS_AGENT_CONCURRENCY") or 6),
         triage_cap=int(raw_env.get("AUTO_NEWS_TRIAGE_CAP") or 60),
-        deep_dive_limit=int(raw_env.get("AUTO_NEWS_DEEP_DIVE_LIMIT") or 20),
+        max_arxiv_ratio=float(raw_env.get("AUTO_NEWS_MAX_ARXIV_RATIO") or 0.4),
+        min_records=int(raw_env.get("AUTO_NEWS_MIN_RECORDS") or 1),
+        min_source_success_ratio=float(
+            raw_env.get("AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO") or 0.5
+        ),
     )
 
 
@@ -137,29 +270,5 @@ def build_openai_env(settings: AppSettings) -> dict[str, str]:
 
 
 def _normalize_openai_base_url(value: str) -> str:
-    base_url = value.rstrip("/")
+    base_url = _validate_openai_base_url(value).rstrip("/")
     return base_url if base_url.endswith("/v1") else f"{base_url}/v1"
-
-
-@contextmanager
-def isolated_openai_environment(settings: AppSettings) -> Iterator[dict[str, str]]:
-    """Temporarily clear inherited OpenAI env and install project `.env` values."""
-
-    allowed = build_openai_env(settings)
-    touched = {
-        key: os.environ.get(key)
-        for key in list(os.environ)
-        if key.startswith(OPENAI_ENV_PREFIXES)
-    }
-    for key in touched:
-        os.environ.pop(key, None)
-    os.environ.update(allowed)
-    try:
-        yield allowed
-    finally:
-        for key in list(os.environ):
-            if key.startswith(OPENAI_ENV_PREFIXES):
-                os.environ.pop(key, None)
-        for key, value in touched.items():
-            if value is not None:
-                os.environ[key] = value

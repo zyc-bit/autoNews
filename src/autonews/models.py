@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 PRIVATE_METADATA_KEYS = {
     "ai_provider",
@@ -26,11 +26,11 @@ def stable_hash(value: str, *, length: int = 16) -> str:
 
 
 class ScoreBreakdown(BaseModel):
-    relevance: float = 0.0
-    novelty: float = 0.0
-    credibility: float = 0.0
-    impact: float = 0.0
-    total: float = 0.0
+    relevance: float = Field(default=0.0, ge=0.0, le=1.0)
+    novelty: float = Field(default=0.0, ge=0.0, le=1.0)
+    credibility: float = Field(default=0.0, ge=0.0, le=1.0)
+    impact: float = Field(default=0.0, ge=0.0, le=1.0)
+    total: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class SourceRecord(BaseModel):
@@ -85,8 +85,19 @@ class CandidateItem(BaseModel):
 
 
 class ReportPaths(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+
     markdown: str
-    json: str
+    json_path: str = Field(
+        validation_alias=AliasChoices("json_path", "json"),
+        serialization_alias="json",
+    )
+
+    @property
+    def json(self) -> str:
+        """Backward-compatible attribute for report files written before 0.2."""
+
+        return self.json_path
 
 
 class NewsRun(BaseModel):

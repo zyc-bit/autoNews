@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import httpx
+import pytest
+
+from autonews import fetchers
 from autonews.fetchers import parse_anthropic_news_records, parse_html_news_records
 
 
@@ -66,3 +70,26 @@ def test_parse_html_news_records_requires_same_site_and_date():
     assert records[0].url == "https://example.com/news/day0-glm"
     assert records[0].source_type == "html_news"
     assert records[0].published_at == datetime(2026, 7, 8, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_retry_respects_retry_after(monkeypatch):
+    attempts = 0
+    delays: list[float] = []
+
+    async def factory():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            request = httpx.Request("GET", "https://api.example.test/papers")
+            response = httpx.Response(429, request=request, headers={"Retry-After": "3"})
+            raise httpx.HTTPStatusError("rate limited", request=request, response=response)
+        return ["ok"]
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(fetchers.asyncio, "sleep", fake_sleep)
+
+    assert await fetchers._run_with_retry(factory, retries=1) == ["ok"]
+    assert delays == [3.0]

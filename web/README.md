@@ -1,10 +1,10 @@
 # autoNews Web
 
 Next.js (App Router) 前端，采用**静态导出 + 客户端取数**：`npm run build` 产出纯静态站
-(`out/`)，浏览器用 Supabase anon key 直接读 `runs` / `items` 展示。好处是数据实时
+(`out/`)，浏览器用 Supabase anon key 直接读 `runs` / `edition_items` / `items` 展示。好处是数据实时
 (每次访问拉最新)、且**数据更新无需重新部署**。
 
-本阶段为只读展示；登录 / 评论 / 收藏在后续阶段加入。
+服务端数据为只读展示；已读状态、主题偏好和收藏保存在当前浏览器的 localStorage 中。
 
 ## 本地运行
 
@@ -69,12 +69,12 @@ git add -A && git commit -m "描述本次改动" && git push origin master
 - **Build command**：`npm run build`
 - **Build output directory**：`out`
 - **Environment variables**（Production 与 Preview 都加）：`NEXT_PUBLIC_SUPABASE_URL`、
-  `NEXT_PUBLIC_SUPABASE_ANON_KEY`（可选 `NODE_VERSION` = `20`）
+  `NEXT_PUBLIC_SUPABASE_ANON_KEY`（可选 `NODE_VERSION` = `24`）
 
 接好后 push 到 `master` 即自动构建部署。
 
 ## 页面
 
-- `/` — 最新一天 brief + 条目
-- `/daily?date=2026-06-26` — 指定日期
-- `/archive` — 历史日期列表
+- `/` — 每日速递、历史信号分页、领域筛选、收藏与详情阅读
+
+当前静态导出只提供首页；项目尚未实现 `/daily` 或 `/archive` 路由。

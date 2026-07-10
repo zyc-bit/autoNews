@@ -4,7 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import type { ItemView } from "@/lib/types";
 import { formatDate } from "@/lib/format";
 import { getTitleDisplay } from "@/lib/title";
+import { safeHttpUrl } from "@/lib/url";
 import Markdown from "./Markdown";
+import DataError from "./DataError";
 
 /** item 可能只含列表轻量字段（详情请求还在路上，bodyLoading=true），全字段到位后自动补全。 */
 export default function SignalDetail({
@@ -12,11 +14,15 @@ export default function SignalDetail({
   bodyLoading = false,
   starred = false,
   onToggleStar,
+  bodyError,
+  onRetry,
 }: {
   item: ItemView | null;
   bodyLoading?: boolean;
   starred?: boolean;
   onToggleStar?: () => void;
+  bodyError?: string | null;
+  onRetry?: () => void;
 }) {
   const [lang, setLang] = useState<"zh" | "en">("zh");
   const scrollRef = useRef<HTMLElement>(null);
@@ -40,11 +46,14 @@ export default function SignalDetail({
   const body = isZh ? item.body_zh : null;
   const summary = isZh ? item.summary_zh || item.summary : item.summary;
   const topics = item.topic_ids ?? [];
-  const evidence = item.evidence_urls ?? [];
+  const evidence = (item.evidence_urls ?? [])
+    .map(safeHttpUrl)
+    .filter((url): url is string => url !== null);
   const reasons = item.reasons ?? [];
   const authors = item.authors ?? [];
   const score = item.total_score ?? item.score?.total ?? null;
   const hasEn = Boolean(item.title || item.summary);
+  const originalUrl = safeHttpUrl(item.url);
 
   return (
     <article ref={scrollRef} className="w-full overflow-y-auto p-6 md:h-full md:flex-[2] md:p-10">
@@ -126,6 +135,8 @@ export default function SignalDetail({
 
         <hr className="my-5 border-slate-100 dark:border-slate-800" />
 
+        {bodyError && <DataError message={bodyError} onRetry={onRetry} compact />}
+
         {isZh && body ? (
           <Markdown>{body}</Markdown>
         ) : summary ? (
@@ -140,7 +151,7 @@ export default function SignalDetail({
 
         {isZh && !body && summary && !bodyLoading && (
           <p className="mt-3 text-xs text-slate-400">
-            （这条暂未生成深度解读，先显示摘要；下次运行会补全 top 信号的正文）
+            （这条深度解读未通过生成或事实核查，暂时只显示摘要）
           </p>
         )}
 
@@ -163,15 +174,15 @@ export default function SignalDetail({
               溯源
             </h2>
             <ul className="space-y-1 text-sm">
-              {evidence.map((u, i) => (
-                <li key={u}>
+              {evidence.map((safeUrl, i) => (
+                <li key={safeUrl}>
                   <a
-                    href={u}
+                    href={safeUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="break-all text-indigo-600 hover:underline dark:text-indigo-400"
                   >
-                    [{i + 1}] {u}
+                    [{i + 1}] {safeUrl}
                   </a>
                 </li>
               ))}
@@ -179,16 +190,18 @@ export default function SignalDetail({
           </section>
         )}
 
-        <div className="mt-8">
-          <a
-            href={item.url}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white transition-colors hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-400"
-          >
-            阅读原文 →
-          </a>
-        </div>
+        {originalUrl && (
+          <div className="mt-8">
+            <a
+              href={originalUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white transition-colors hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+            >
+              阅读原文 →
+            </a>
+          </div>
+        )}
       </div>
     </article>
   );

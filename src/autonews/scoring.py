@@ -3,27 +3,69 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from difflib import SequenceMatcher
+from math import ceil
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from autonews.models import CandidateItem, ScoreBreakdown, SourceRecord, stable_hash
 from autonews.topics import TopicConfig
 
 
 def normalize_title(title: str) -> str:
-    lowered = title.lower()
-    lowered = re.sub(r"[^a-z0-9]+", " ", lowered)
-    return re.sub(r"\s+", " ", lowered).strip()
+    normalized = unicodedata.normalize("NFKC", title).casefold()
+    normalized = re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", normalized.replace("_", " ")).strip()
+
+
+def _normalize_doi(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).strip().casefold()
+    normalized = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", normalized)
+    return normalized.rstrip(" ./")
+
+
+def _normalize_arxiv_id(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).strip().casefold()
+    normalized = re.sub(r"^(?:https?://arxiv\.org/(?:abs|pdf)/|arxiv:\s*)", "", normalized)
+    normalized = normalized.removesuffix(".pdf")
+    return re.sub(r"v\d+$", "", normalized)
+
+
+def _normalize_url(value: str) -> str:
+    parsed = urlsplit(value.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return value.strip().rstrip("/")
+    host = parsed.hostname.casefold()
+    try:
+        port = parsed.port
+    except ValueError:
+        return value.strip().rstrip("/")
+    if port and not (
+        (parsed.scheme.casefold() == "http" and port == 80)
+        or (parsed.scheme.casefold() == "https" and port == 443)
+    ):
+        host = f"{host}:{port}"
+    query = urlencode(
+        sorted(
+            (key, item)
+            for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+            if not key.casefold().startswith("utm_")
+            and key.casefold() not in {"fbclid", "gclid"}
+        )
+    )
+    path = parsed.path.rstrip("/") or "/"
+    return urlunsplit((parsed.scheme.casefold(), host, path, query, ""))
 
 
 def item_keys_from_record(record: SourceRecord) -> list[str]:
     keys = []
     if record.doi:
-        keys.append(f"doi:{record.doi.lower()}")
+        keys.append(f"doi:{_normalize_doi(record.doi)}")
     if record.arxiv_id:
-        keys.append(f"arxiv:{record.arxiv_id.lower()}")
+        keys.append(f"arxiv:{_normalize_arxiv_id(record.arxiv_id)}")
     if record.url:
-        keys.append(f"url:{record.url.lower().rstrip('/')}")
+        keys.append(f"url:{_normalize_url(record.url)}")
     normalized = normalize_title(record.title)
     if normalized:
         keys.append(f"title:{normalized}")
@@ -47,8 +89,18 @@ def item_keys_from_candidate(candidate: CandidateItem) -> list[str]:
 
 
 def _keyword_hits(text: str, keywords: list[str]) -> int:
-    lowered = text.lower()
-    return sum(1 for keyword in keywords if keyword.lower() in lowered)
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+
+    def matches(keyword: str) -> bool:
+        needle = unicodedata.normalize("NFKC", keyword).strip().casefold()
+        if not needle:
+            return False
+        if re.fullmatch(r"[a-z0-9][a-z0-9\s.+/#-]*", needle):
+            escaped = re.escape(needle).replace(r"\ ", r"\s+")
+            return bool(re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", normalized))
+        return needle in normalized
+
+    return sum(1 for keyword in keywords if matches(keyword))
 
 
 def _topic_match(record: SourceRecord, topic: TopicConfig) -> tuple[float, list[str]]:
@@ -182,6 +234,57 @@ def dedupe_candidates(candidates: list[CandidateItem]) -> list[CandidateItem]:
     return sorted(by_key.values(), key=lambda item: item.score.total, reverse=True)
 
 
+def is_arxiv_source(item: CandidateItem) -> bool:
+    """Return whether the item came directly from an arXiv source."""
+
+    return item.source_type.casefold() == "arxiv"
+
+
+def arxiv_soft_cap_count(item_count: int, max_arxiv_ratio: float) -> int:
+    """Convert a ratio to an item target without excluding small editions entirely."""
+
+    ratio = max(0.0, min(1.0, max_arxiv_ratio))
+    return ceil(max(0, item_count) * ratio)
+
+
+def select_source_diverse_items(
+    ranked_items: list[CandidateItem],
+    *,
+    limit: int,
+    max_arxiv_ratio: float,
+) -> list[CandidateItem]:
+    """Apply a soft arXiv cap while preserving the input ranking.
+
+    The highest-ranked arXiv items are retained up to the target. Lower-ranked
+    arXiv items are deferred in favor of other sources, then restored in their
+    original order when there are not enough alternatives to fill the edition.
+    """
+
+    if limit <= 0 or not ranked_items:
+        return []
+    target_size = min(limit, len(ranked_items))
+    arxiv_target = arxiv_soft_cap_count(target_size, max_arxiv_ratio)
+    selected: list[tuple[int, CandidateItem]] = []
+    deferred: list[tuple[int, CandidateItem]] = []
+    arxiv_selected = 0
+
+    for rank, item in enumerate(ranked_items):
+        is_arxiv = is_arxiv_source(item)
+        if is_arxiv and arxiv_selected >= arxiv_target:
+            deferred.append((rank, item))
+            continue
+        selected.append((rank, item))
+        arxiv_selected += int(is_arxiv)
+        if len(selected) == target_size:
+            break
+
+    if len(selected) < target_size:
+        selected.extend(deferred[: target_size - len(selected)])
+
+    selected.sort(key=lambda entry: entry[0])
+    return [item for _, item in selected]
+
+
 def score_and_dedupe(
     records: list[SourceRecord],
     topics: list[TopicConfig],
@@ -189,13 +292,21 @@ def score_and_dedupe(
     *,
     limit: int,
     soft: bool = False,
+    max_arxiv_ratio: float | None = None,
 ) -> list[CandidateItem]:
     scored = [
         candidate
         for record in records
         if (candidate := score_record(record, topics, seen_keys, soft=soft)) is not None
     ]
-    return dedupe_candidates(scored)[:limit]
+    ranked = dedupe_candidates(scored)
+    if max_arxiv_ratio is not None:
+        return select_source_diverse_items(
+            ranked,
+            limit=limit,
+            max_arxiv_ratio=max_arxiv_ratio,
+        )
+    return ranked[:limit]
 
 
 def group_by_topic(items: list[CandidateItem]) -> dict[str, list[CandidateItem]]:

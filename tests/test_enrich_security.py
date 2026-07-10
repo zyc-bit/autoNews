@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import httpx
+import pytest
+
+from autonews import enrich
+from autonews.enrich import _fetch_text, _validate_public_http_url, enrich_items
+from autonews.fetchers import fetch_rss_source
+from autonews.models import CandidateItem
+from autonews.sources import RssSource
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "http://127.0.0.1/private",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::1]/private",
+    ],
+)
+async def test_enrichment_rejects_non_web_and_non_public_targets(url):
+    with pytest.raises(ValueError):
+        await _validate_public_http_url(url)
+
+
+@pytest.mark.asyncio
+async def test_enrichment_rejects_hostname_resolving_to_private_ip(monkeypatch):
+    async def resolve_private(hostname: str, port: int) -> set[str]:
+        assert hostname == "internal.example"
+        assert port == 443
+        return {"10.0.0.8"}
+
+    monkeypatch.setattr(enrich, "_resolve_host_addresses", resolve_private)
+
+    with pytest.raises(ValueError, match="non-public address"):
+        await _validate_public_http_url("https://internal.example/article")
+
+
+@pytest.mark.asyncio
+async def test_enrichment_validates_each_redirect_before_requesting_it():
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"location": "http://127.0.0.1/admin"},
+            request=request,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="non-public address"):
+            await _fetch_text(client, "https://93.184.216.34/article")
+
+    assert requested == ["https://93.184.216.34/article"]
+
+
+@pytest.mark.asyncio
+async def test_enrichment_requires_html_content_type():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=b'{"secret": true}',
+            request=request,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="not HTML"):
+            await _fetch_text(client, "https://93.184.216.34/article")
+
+
+@pytest.mark.asyncio
+async def test_enrichment_streams_only_up_to_byte_cap():
+    body = b"<html><body>abcdefghijklmnopqrstuvwxyz</body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=body,
+            request=request,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await _fetch_text(client, "https://93.184.216.34/article", byte_cap=18)
+
+    assert result.encode("utf-8") == body[:18]
+
+
+@pytest.mark.asyncio
+async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
+    seen: dict[str, str | None] = {}
+
+    class FakeClientContext:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+    def fake_make_client(*, timeout: float, proxy: str | None):
+        seen["proxy"] = proxy
+        return FakeClientContext()
+
+    async def fake_fetch_fulltext(client, item, *, byte_cap):
+        return ""
+
+    monkeypatch.setattr(enrich, "http_proxy_from_env", lambda: "http://proxy:8080")
+    monkeypatch.setattr(enrich, "make_client", fake_make_client)
+    monkeypatch.setattr(enrich, "fetch_fulltext", fake_fetch_fulltext)
+    item = CandidateItem(
+        id="item-1",
+        title="Example",
+        url="https://example.com/article",
+        source="Example",
+        published_at=datetime.now(UTC),
+    )
+
+    await enrich_items([item])
+
+    assert seen["proxy"] == "http://proxy:8080"
+
+
+@pytest.mark.asyncio
+async def test_configured_local_feed_remains_fetchable():
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Local</title><item>
+      <title>Local bridge item</title>
+      <link>https://example.com/article</link>
+      <pubDate>Fri, 10 Jul 2026 08:00:00 GMT</pubDate>
+      <description>Local RSS bridge content.</description>
+    </item></channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "127.0.0.1"
+        return httpx.Response(200, content=rss, request=request)
+
+    source = RssSource(name="Local bridge", url="http://127.0.0.1:1200/feed")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        records = await fetch_rss_source(
+            client,
+            source,
+            since=datetime(2026, 7, 9, tzinfo=UTC),
+        )
+
+    assert [record.title for record in records] == ["Local bridge item"]

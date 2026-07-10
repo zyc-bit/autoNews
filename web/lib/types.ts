@@ -63,7 +63,14 @@ export type Run = {
   item_limit: number | null;
   dry_run: boolean;
   topics: string[] | null;
+  brief_zh: string | null;
   summary_markdown: string | null;
   metadata: Record<string, unknown> | null;
   created_at: string; // 精确时刻（timestamptz）
 };
+
+/** 首页日报只需要的轻量字段；summary_markdown 仅为旧数据兼容时按需回填。 */
+export type BriefRun = Pick<
+  Run,
+  "report_date" | "run_id" | "generated_at" | "since" | "brief_zh" | "summary_markdown" | "metadata"
+>;

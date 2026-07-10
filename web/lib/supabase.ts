@@ -9,7 +9,7 @@ let client: SupabaseClient | null = null;
 
 /**
  * 匿名只读 client（模块级单例）。env 缺失时返回 null，
- * 让页面渲染空状态而不是让 build / 请求崩溃。
+ * 查询层会把它转换成可重试的配置错误，同时保持静态构建可执行。
  */
 export function getSupabase(): SupabaseClient | null {
   if (!url || !anonKey) return null;

@@ -573,6 +573,7 @@ async def search_openalex(
     *,
     since: datetime,
     limit: int = 25,
+    contact_email: str | None = None,
 ) -> list[SourceRecord]:
     query = build_topic_query(topic) if isinstance(topic, TopicConfig) else topic
     params = {
@@ -581,7 +582,8 @@ async def search_openalex(
         "sort": "publication_date:desc",
         "per-page": str(limit),
         # 提供联系邮箱可进入 OpenAlex "polite pool"，大幅降低 429 概率。
-        "mailto": os.environ.get("AUTO_NEWS_CONTACT_EMAIL")
+        "mailto": contact_email
+        or os.environ.get("AUTO_NEWS_CONTACT_EMAIL")
         or os.environ.get("AUTONEWS_CONTACT_EMAIL")
         or "autonews-bot@users.noreply.github.com",
     }
@@ -630,6 +632,7 @@ async def search_semantic_scholar(
     *,
     since: datetime,
     limit: int = 25,
+    api_key: str | None = None,
 ) -> list[SourceRecord]:
     query = build_topic_query(topic) if isinstance(topic, TopicConfig) else topic
     params = {
@@ -638,7 +641,7 @@ async def search_semantic_scholar(
         "fields": "title,abstract,url,authors,year,publicationDate,externalIds,citationCount",
     }
     # 无 key 时 Semantic Scholar 限流极严（共享池），有 key 则放宽。
-    api_key = os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+    api_key = api_key or os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
     headers = {"x-api-key": api_key} if api_key else None
     response = await client.get(SEMANTIC_SCHOLAR_API_URL, params=params, headers=headers)
     response.raise_for_status()
@@ -713,7 +716,15 @@ async def _run_with_retry(coro_factory, *, retries: int = 1):
             if attempt >= retries:
                 raise exc
             attempt += 1
-            await asyncio.sleep(0.8 * attempt)
+            delay = 0.8 * (2 ** (attempt - 1))
+            if isinstance(exc, httpx.HTTPStatusError):
+                retry_after = exc.response.headers.get("retry-after")
+                if retry_after:
+                    try:
+                        delay = max(delay, float(retry_after))
+                    except ValueError:
+                        pass
+            await asyncio.sleep(min(delay, 30.0))
 
 
 def _rss_fetcher_for(source: RssSource):
@@ -734,6 +745,8 @@ async def fetch_all_sources(
     per_topic_limit: int = 25,
     per_rss_limit: int = 60,
     proxy: str | None = None,
+    contact_email: str | None = None,
+    semantic_scholar_api_key: str | None = None,
 ) -> FetchResult:
     """并行抓取所有学术 API 与配置源，返回记录与逐源健康统计。"""
 
@@ -760,10 +773,16 @@ async def fetch_all_sources(
                 stat.status = "ok" if records else "empty"
                 return stat, records
 
-        async def strict_call(fetcher, topic):
+        async def strict_call(fetcher, topic, **kwargs):
             async with strict_lock:
                 await asyncio.sleep(1.1)  # 礼貌间隔，进入慢速安全区
-                return await fetcher(client, topic, since=since, limit=per_topic_limit)
+                return await fetcher(
+                    client,
+                    topic,
+                    since=since,
+                    limit=per_topic_limit,
+                    **kwargs,
+                )
 
         tasks = []
         # 学术 API：仅对 academic_search=True 的主题发查询。
@@ -777,12 +796,20 @@ async def fetch_all_sources(
                     lambda t=topic: search_arxiv(client, t, since=since, limit=per_topic_limit),
                 )
             )
-            for fetcher, label in ((search_openalex, "OpenAlex"), (search_semantic_scholar, "Semantic Scholar")):
+            strict_fetchers = (
+                (search_openalex, "OpenAlex", {"contact_email": contact_email}),
+                (
+                    search_semantic_scholar,
+                    "Semantic Scholar",
+                    {"api_key": semantic_scholar_api_key},
+                ),
+            )
+            for fetcher, label, fetcher_kwargs in strict_fetchers:
                 tasks.append(
                     run_labeled(
                         f"{label} · {topic.id}",
                         fetcher.__name__.replace("search_", ""),
-                        lambda f=fetcher, t=topic: strict_call(f, t),
+                        lambda f=fetcher, t=topic, kw=fetcher_kwargs: strict_call(f, t, **kw),
                         retries=2,
                     )
                 )

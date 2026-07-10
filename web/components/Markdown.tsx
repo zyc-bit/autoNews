@@ -1,5 +1,6 @@
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { safeHttpUrl } from "@/lib/url";
 
 /** 渲染速递/正文 markdown。外链一律新标签页打开。纯展示，可作为 Server Component。 */
 export default function Markdown({ children }: { children: string }) {
@@ -8,7 +9,16 @@ export default function Markdown({ children }: { children: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
+          a: ({ node: _node, href, children, ...props }) => {
+            const safeHref = safeHttpUrl(href);
+            return safeHref ? (
+              <a {...props} href={safeHref} target="_blank" rel="noreferrer">
+                {children}
+              </a>
+            ) : (
+              <span>{children}</span>
+            );
+          },
           p: ({ node: _node, children, ...props }) => {
             const text = String(children);
             const isOriginalTitle = text.startsWith("原题：");

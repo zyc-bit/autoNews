@@ -29,9 +29,11 @@ flowchart TD
     INIT --> BRANCH{"运行模式?"}
 
     BRANCH -->|"--dry-run"| SAMPLE["sample_records()<br/>样例数据,跳过 HTTP 与管线<br/>workflow.py:35"]
-    BRANCH -->|"正常抓取"| FETCH["fetch_all_sources<br/>并行抓取信源<br/>fetchers.py:534"]
+    BRANCH -->|"正常抓取"| FETCH["fetch_all_sources<br/>并行抓取信源"]
 
-    FETCH --> RECORDS[["list SourceRecord<br/>原始记录 + 逐源健康统计"]]
+    FETCH --> GATE{"记录数与信源成功率<br/>达到发布门槛?"}
+    GATE -->|"否"| STOP(["停止发布 / 非零退出<br/>保留上一正式版本"])
+    GATE -->|"是"| RECORDS[["list SourceRecord<br/>原始记录 + 逐源健康统计"]]
 
     RECORDS --> MODE{"use_ai ?"}
     MODE -->|"默认 (AI)"| SOFT["score_and_dedupe(soft=True)<br/>软预筛,保留边缘条目<br/>scoring.py:182"]
@@ -50,9 +52,10 @@ flowchart TD
     RENDER --> RUN[["NewsRun<br/>id / items / markdown / brief_zh / metadata"]]
     RUN --> SAVE["save_items + write_run_files + save_run<br/>SQLite + reports/ 文件<br/>workflow.py:197-200"]
     SAVE --> SUPA{"Supabase 已配置?"}
-    SUPA -->|"是"| SYNC["save_run_supabase<br/>best-effort upsert (失败仅告警)<br/>workflow.py:201-217"]
+    SUPA -->|"是"| SYNC["replace_daily_edition RPC<br/>事务内替换 run + edition_items"]
     SUPA -->|"否"| DONE(["完成"])
-    SYNC --> DONE
+    SYNC -->|"成功"| DONE
+    SYNC -->|"失败"| FAIL(["持久化失败状态 / 非零退出"])
 ```
 
 ---
@@ -70,7 +73,7 @@ flowchart TD
         T["分块并行语义初筛 (chunk=12)<br/>openai_agents.py:208"]
     end
     T --> TV[["dict id→TriageVerdict<br/>keep / importance / category"]]
-    TV --> RANK["按 importance + score 排序<br/>取 top limit,回写 category"]
+    TV --> RANK["按 importance + score 排序<br/>arXiv 软比例上限 + 不足回填"]
 
     RANK --> C
     subgraph S2["② cluster 跨源聚合"]
@@ -93,7 +96,7 @@ flowchart TD
 
     NOTES --> W
     FT --> W
-    subgraph S45["④ writer + ⑤ reviewer (top N,串成对)"]
+    subgraph S45["④ writer + ⑤ reviewer (全部最终入选条目,串成对)"]
         W["writer: 写中文深度解读<br/>openai_agents.py:323"] --> R["reviewer: 事实核查,臆造则修订<br/>openai_agents.py:358"]
     end
     R --> BODY[["dict id→body_zh<br/>→ 回写 item.body_zh"]]
@@ -147,7 +150,7 @@ flowchart LR
 | 变量 | 作用 |
 |------|------|
 | `AUTO_NEWS_TRIAGE_CAP` | 进入管线的候选上限(软预筛后) |
-| `AUTO_NEWS_DEEP_DIVE_LIMIT` | writer/reviewer 深度解读的条数(top N) |
+| `AUTO_NEWS_MAX_ARXIV_RATIO` | 直接 arXiv 来源最终入选软比例上限(默认 0.4,候选不足时回填) |
 | `AUTO_NEWS_AGENT_CONCURRENCY` | 各阶段智能体并发上限 |
 | `AUTO_NEWS_HTTP_PROXY` | 启用被墙的境外源 |
 | `AUTO_NEWS_SUPABASE_EXTENDED` | 是否同步扩展字段到 Supabase |

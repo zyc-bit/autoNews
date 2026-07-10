@@ -15,3 +15,7 @@ class ConfigError(AutoNewsError):
 
 class SupabaseError(AutoNewsError):
     """Raised when mirroring a run into Supabase fails."""
+
+
+class PublicationGateError(AutoNewsError):
+    """Raised when a run is too incomplete or unhealthy to publish."""

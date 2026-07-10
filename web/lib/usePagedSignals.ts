@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ItemSummary } from "./types";
-import { listSignalsPage } from "./queries";
+import { listSignalsPage, normalizeQueryError, type DataQueryError } from "./queries";
 
 /**
  * 翻页浏览条目（每页 15 条，最新在前，翻页替换当前页而不是累加）。
@@ -15,25 +15,34 @@ export function usePagedSignals(topicId: string | null) {
   const [signals, setSignals] = useState<ItemSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<DataQueryError | null>(null);
   const requestId = useRef(0);
 
-  const load = (p: number) => {
+  const load = useCallback((p: number) => {
     const id = ++requestId.current;
     setLoading(true);
-    listSignalsPage(p, topicId ?? undefined).then(({ items, hasMore: more }) => {
-      if (id !== requestId.current) return;
-      setSignals(items);
-      setHasMore(more);
-      setLoading(false);
-    });
-  };
+    setError(null);
+    listSignalsPage(p, topicId ?? undefined)
+      .then(({ items, hasMore: more }) => {
+        if (id !== requestId.current) return;
+        setSignals(items);
+        setHasMore(more);
+      })
+      .catch((cause) => {
+        if (id !== requestId.current) return;
+        setError(normalizeQueryError(cause, "加载信号列表"));
+      })
+      .finally(() => {
+        if (id === requestId.current) setLoading(false);
+      });
+  }, [topicId]);
 
   useEffect(() => {
     setPage(0);
+    setSignals([]);
+    setHasMore(false);
     load(0);
-    // topicId 变化即回到第 1 页并重新拉取；load 引用的是当前 topicId，只需在其变化时触发一次。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topicId]);
+  }, [load]);
 
   const nextPage = () => {
     if (!hasMore || loading) return;
@@ -49,5 +58,14 @@ export function usePagedSignals(topicId: string | null) {
     load(p);
   };
 
-  return { signals, page, hasMore, loading, nextPage, prevPage };
+  return {
+    signals,
+    page,
+    hasMore,
+    loading,
+    error,
+    retry: () => load(page),
+    nextPage,
+    prevPage,
+  };
 }

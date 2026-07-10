@@ -1,4 +1,4 @@
-import type { Run } from "@/lib/types";
+import type { BriefRun } from "@/lib/types";
 import { formatDate } from "@/lib/format";
 import { briefPicks } from "@/lib/brief";
 
@@ -8,12 +8,13 @@ export default function BriefCard({
   active,
   onSelect,
 }: {
-  run: Run | null;
+  run: BriefRun | null;
   active: boolean;
   onSelect: () => void;
 }) {
   if (!run?.summary_markdown) return null;
   const picks = briefPicks(run.summary_markdown);
+  const preview = run.brief_zh?.trim();
   return (
     <button
       onClick={onSelect}
@@ -33,6 +34,11 @@ export default function BriefCard({
       {picks.length > 0 && (
         <span className="mt-1 line-clamp-2 text-xs leading-5 text-slate-400 dark:text-slate-500">
           {picks.length} 条精选：{picks.join(" · ")}
+        </span>
+      )}
+      {picks.length === 0 && preview && (
+        <span className="mt-1 line-clamp-2 text-xs leading-5 text-slate-400 dark:text-slate-500">
+          {preview}
         </span>
       )}
     </button>

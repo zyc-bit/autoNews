@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import aiosqlite
 import httpx
@@ -12,6 +15,11 @@ import orjson
 from autonews.exceptions import SupabaseError
 from autonews.models import CandidateItem, NewsRun, ReportPaths
 from autonews.scoring import item_keys_from_candidate
+
+PRIVATE_SUPABASE_METADATA_KEYS = {
+    "supabase",
+    "supabase_error",
+}
 
 
 def _json_dumps(value: object) -> str:
@@ -123,16 +131,66 @@ def report_date(run: NewsRun) -> str:
     return run.generated_at.astimezone(UTC).date().isoformat()
 
 
+def _atomic_write(path: Path, content: str) -> None:
+    """Replace a file atomically after its complete contents reach disk."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def _artifact_name(run: NewsRun) -> str:
+    safe_run_id = "".join(
+        character
+        if character.isascii() and (character.isalnum() or character in "-_")
+        else "_"
+        for character in run.id
+    )[:80]
+    timestamp = run.generated_at.astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    return f"{timestamp}-{safe_run_id or 'run'}-{uuid4().hex[:8]}"
+
+
 def write_run_files(run: NewsRun, output_dir: Path) -> NewsRun:
     output_dir.mkdir(parents=True, exist_ok=True)
     data_dir = output_dir / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
     date = report_date(run)
     markdown_path = output_dir / f"{date}.md"
     json_path = data_dir / f"{date}.json"
-    run.paths = ReportPaths(markdown=str(markdown_path), json=str(json_path))
-    markdown_path.write_text(run.markdown, encoding="utf-8")
-    json_path.write_text(_json_dumps(run.model_dump(mode="json")), encoding="utf-8")
+    run.paths = ReportPaths(markdown=str(markdown_path), json_path=str(json_path))
+
+    # Every write gets an immutable artifact. The per-date pointer is committed
+    # last, so readers keep seeing the prior complete version if a write fails.
+    artifact_dir = output_dir / "artifacts" / date
+    artifact_stem = _artifact_name(run)
+    artifact_markdown = artifact_dir / f"{artifact_stem}.md"
+    artifact_json = artifact_dir / f"{artifact_stem}.json"
+    current_pointer = output_dir / "current" / f"{date}.json"
+    serialized_run = _json_dumps(run.model_dump(mode="json"))
+    pointer = {
+        "report_date": date,
+        "run_id": run.id,
+        "generated_at": run.generated_at.isoformat(),
+        "markdown": artifact_markdown.relative_to(output_dir).as_posix(),
+        "json": artifact_json.relative_to(output_dir).as_posix(),
+    }
+
+    _atomic_write(artifact_markdown, run.markdown)
+    _atomic_write(artifact_json, serialized_run)
+    # Keep the original paths for the website/export tooling during migration.
+    _atomic_write(markdown_path, run.markdown)
+    _atomic_write(json_path, serialized_run)
+    _atomic_write(current_pointer, _json_dumps(pointer))
     return run
 
 
@@ -157,19 +215,37 @@ async def save_run(db_path: Path, run: NewsRun) -> None:
                 report_date(run),
                 payload,
                 run.paths.markdown if run.paths else None,
-                run.paths.json if run.paths else None,
+                run.paths.json_path if run.paths else None,
             ),
         )
         await db.commit()
 
 
 def load_run_json(output_dir: Path, date: str) -> NewsRun:
+    current_pointer = output_dir / "current" / f"{date}.json"
     path = output_dir / "data" / f"{date}.json"
+    if current_pointer.exists():
+        pointer = orjson.loads(current_pointer.read_bytes())
+        relative_path = pointer.get("json") if isinstance(pointer, dict) else None
+        if not isinstance(relative_path, str):
+            raise ValueError(f"invalid report pointer: {current_pointer}")
+        candidate = (output_dir / relative_path).resolve()
+        output_root = output_dir.resolve()
+        if not candidate.is_relative_to(output_root):
+            raise ValueError(
+                f"report pointer escapes output directory: {current_pointer}"
+            )
+        path = candidate
     payload = orjson.loads(path.read_bytes())
     return NewsRun.model_validate(payload)
 
 
 def _supabase_run_row(run: NewsRun, *, extended: bool = False) -> dict[str, object]:
+    public_metadata = {
+        key: value
+        for key, value in run.metadata.items()
+        if key not in PRIVATE_SUPABASE_METADATA_KEYS
+    }
     row = {
         "report_date": report_date(run),
         "run_id": run.id,
@@ -179,7 +255,7 @@ def _supabase_run_row(run: NewsRun, *, extended: bool = False) -> dict[str, obje
         "dry_run": run.dry_run,
         "topics": run.topics,
         "summary_markdown": run.markdown,
-        "metadata": run.metadata,
+        "metadata": public_metadata,
     }
     if extended:
         # 仅在已应用 schema.sql 新增列时写入专用列（否则 brief 走 metadata jsonb）。
@@ -220,19 +296,6 @@ def _supabase_item_row(
     return row
 
 
-async def _post_rows(
-    client: httpx.AsyncClient,
-    url: str,
-    headers: dict[str, str],
-    rows: list[dict[str, object]],
-) -> None:
-    response = await client.post(url, headers=headers, json=rows)
-    if response.is_error:
-        raise SupabaseError(
-            f"upsert failed ({response.status_code}) at {url}: {response.text[:500]}"
-        )
-
-
 async def save_run_supabase(
     run: NewsRun,
     *,
@@ -242,24 +305,23 @@ async def save_run_supabase(
     timeout: float = 30.0,
     extended: bool = False,
 ) -> None:
-    """Mirror a run into Supabase via PostgREST upsert (runs first, then items).
+    """Atomically replace one dated edition through the Supabase RPC.
 
     Uses the service_role key, which bypasses RLS — call this server-side only,
-    never from the browser. Best-effort: the caller is expected to catch errors
-    so a Supabase outage never fails the local run.
+    never from the browser. HTTP/database failures are raised to the caller,
+    which owns the publication and local-status policy.
 
-    `extended=True` also writes the columns added by the latest schema.sql
-    (runs.brief_zh, items.key_points/analysis_confidence); keep it False until
-    that migration has been applied, or the upsert will 400 on unknown columns.
+    The RPC upserts canonical items, then replaces the edition_items membership
+    inside one database transaction. Apply the latest ``supabase/schema.sql``
+    before using this sink. ``extended=True`` additionally publishes the
+    dedicated brief/key-point columns.
     """
 
-    rest_url = base_url.rstrip("/") + "/rest/v1"
+    rpc_url = base_url.rstrip("/") + "/rest/v1/rpc/replace_daily_edition"
     headers = {
         "apikey": service_role_key,
         "Authorization": f"Bearer {service_role_key}",
         "Content-Type": "application/json",
-        # merge-duplicates = upsert on primary key; return=minimal skips the body.
-        "Prefer": "resolution=merge-duplicates,return=minimal",
     }
     date = report_date(run)
     run_row = _supabase_run_row(run, extended=extended)
@@ -271,10 +333,16 @@ async def save_run_supabase(
     owns_client = client is None
     client = client or httpx.AsyncClient(timeout=timeout, trust_env=False)
     try:
-        # runs must be upserted before items (items.report_date references runs).
-        await _post_rows(client, f"{rest_url}/runs", headers, [run_row])
-        if item_rows:
-            await _post_rows(client, f"{rest_url}/items", headers, item_rows)
+        response = await client.post(
+            rpc_url,
+            headers=headers,
+            json={"p_run": run_row, "p_items": item_rows},
+        )
+        if not response.is_success:
+            raise SupabaseError(
+                f"atomic edition replace failed ({response.status_code}) at {rpc_url}: "
+                f"{response.text[:500]}"
+            )
     finally:
         if owns_client:
             await client.aclose()

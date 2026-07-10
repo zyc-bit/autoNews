@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ItemSummary, Run } from "@/lib/types";
+import type { BriefRun, ItemSummary } from "@/lib/types";
 import { recencyBucket, BUCKETS } from "@/lib/format";
 import { BRIEF_ID } from "@/lib/brief";
 import { getTitleDisplay } from "@/lib/title";
+import { safeHttpUrl } from "@/lib/url";
 import BriefCard from "./BriefCard";
+import DataError from "./DataError";
 import SignalRow from "./SignalRow";
 
 /** 分类 chips 的固定展示顺序；渲染时只保留实际有数据的分类。 */
@@ -24,9 +26,13 @@ export default function SignalList({
   loading = false,
   onPrevPage,
   onNextPage,
+  error,
+  onRetry,
+  briefError,
+  onRetryBrief,
 }: {
   signals: ItemSummary[];
-  brief: Run | null;
+  brief: BriefRun | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
   readIds?: Set<string>;
@@ -38,6 +44,10 @@ export default function SignalList({
   loading?: boolean;
   onPrevPage?: () => void;
   onNextPage?: () => void;
+  error?: string | null;
+  onRetry?: () => void;
+  briefError?: string | null;
+  onRetryBrief?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("全部");
@@ -132,7 +142,8 @@ export default function SignalList({
         // 焦点在按钮上的 Enter 交给原生 click，避免双重动作
         if (e.key === "Enter" && target.closest("button")) return;
         const item = signals.find((s) => s.id === selectedId);
-        if (item?.url) window.open(item.url, "_blank", "noopener,noreferrer");
+        const url = safeHttpUrl(item?.url);
+        if (url) window.open(url, "_blank", "noopener,noreferrer");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -151,6 +162,7 @@ export default function SignalList({
     >
       <div className="space-y-3 p-4">
         <BriefCard run={brief} active={selectedId === BRIEF_ID} onSelect={() => onSelect(BRIEF_ID)} />
+        {briefError && <DataError message={briefError} onRetry={onRetryBrief} compact />}
         {!paginated && (
           <>
             <input
@@ -182,10 +194,11 @@ export default function SignalList({
       </div>
 
       <div className="pb-8">
-        {filtered.length === 0 && loading && (
+        {error && <DataError message={error} onRetry={onRetry} compact />}
+        {filtered.length === 0 && loading && !error && (
           <div className="px-4 py-8 text-center text-sm text-slate-400">加载中…</div>
         )}
-        {filtered.length === 0 && !loading && (
+        {filtered.length === 0 && !loading && !error && (
           <div className="px-4 py-8 text-center text-sm text-slate-400">
             <p>{emptyHint ?? "没有匹配的信号"}</p>
             {!paginated && (query || category !== "全部") && (
@@ -208,7 +221,7 @@ export default function SignalList({
               </div>
               {list.map((s) => (
                 <SignalRow
-                  key={s.id}
+                  key={`${s.report_date}:${s.id}`}
                   item={s}
                   active={s.id === selectedId}
                   read={readIds?.has(s.id) ?? false}

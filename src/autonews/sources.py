@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -80,31 +81,38 @@ async def validate_sources_live(
     config: SourcesConfig,
     *,
     timeout_seconds: float = 10.0,
+    proxy: str | None = None,
+    concurrency: int = 10,
 ) -> SourceValidationReport:
+    if concurrency < 1:
+        raise ValueError("source validation concurrency must be positive")
     report = validate_sources_config(config)
     issues = list(report.issues)
+    semaphore = asyncio.Semaphore(concurrency)
     async with httpx.AsyncClient(
         timeout=timeout_seconds,
         follow_redirects=True,
         trust_env=False,
+        proxy=proxy,
     ) as client:
-        for source in config.active:
+        async def check(source: RssSource) -> SourceValidationIssue | None:
             try:
-                response = await client.get(source.url)
+                async with semaphore:
+                    response = await client.get(source.url)
                 if response.status_code >= 400:
-                    issues.append(
-                        SourceValidationIssue(
-                            source=source.name,
-                            url=source.url,
-                            message=f"HTTP {response.status_code}",
-                        )
-                    )
-            except httpx.HTTPError as exc:
-                issues.append(
-                    SourceValidationIssue(
+                    return SourceValidationIssue(
                         source=source.name,
                         url=source.url,
-                        message=str(exc),
+                        message=f"HTTP {response.status_code}",
                     )
+            except httpx.HTTPError as exc:
+                return SourceValidationIssue(
+                    source=source.name,
+                    url=source.url,
+                    message=str(exc),
                 )
+            return None
+
+        live_issues = await asyncio.gather(*(check(source) for source in config.active))
+        issues.extend(issue for issue in live_issues if issue is not None)
     return SourceValidationReport(ok=not issues, checked=len(config.active), issues=issues)

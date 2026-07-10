@@ -9,12 +9,12 @@ from datetime import UTC, datetime
 
 import httpx
 
-from autonews.exceptions import SupabaseError
+from autonews.exceptions import PublicationGateError, SupabaseError
 from autonews.fetchers import FetchResult, fetch_all_sources
 from autonews.models import NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.openai_agents import OpenAINewsOrchestrator
 from autonews.render import render_report, rerender_run
-from autonews.scoring import score_and_dedupe
+from autonews.scoring import arxiv_soft_cap_count, is_arxiv_source, score_and_dedupe
 from autonews.settings import AppSettings
 from autonews.sources import SourcesConfig
 from autonews.storage import (
@@ -88,9 +88,29 @@ def _summarize_sources(fetch_result: FetchResult) -> dict[str, object]:
     return {
         "sources_total": len(fetch_result.stats),
         "sources_ok": fetch_result.ok_sources,
+        "sources_empty": sum(1 for stat in fetch_result.stats if stat.status == "empty"),
         "sources_failed": [stat.name for stat in fetch_result.failed_sources],
         "records_by_type": dict(by_type),
     }
+
+
+def _enforce_publication_gate(fetch_result: FetchResult, settings: AppSettings) -> None:
+    """Reject a degraded collection before it can replace the published edition."""
+
+    total_sources = len(fetch_result.stats)
+    successful_sources = sum(1 for stat in fetch_result.stats if stat.status != "error")
+    success_ratio = successful_sources / total_sources if total_sources else 0.0
+    min_records = int(getattr(settings, "min_records", 1))
+    min_ratio = float(getattr(settings, "min_source_success_ratio", 0.2))
+    failures: list[str] = []
+    if len(fetch_result.records) < min_records:
+        failures.append(f"仅采集到 {len(fetch_result.records)} 条记录，低于门槛 {min_records}")
+    if success_ratio < min_ratio:
+        failures.append(
+            f"信源请求成功率 {success_ratio:.0%}，低于门槛 {min_ratio:.0%}"
+        )
+    if failures:
+        raise PublicationGateError("发布质量门槛未通过：" + "；".join(failures))
 
 
 async def run_news_workflow(
@@ -126,6 +146,9 @@ async def run_news_workflow(
             sources.active,
             since_delta=since_delta,
             per_topic_limit=max(10, limit),
+            proxy=settings.http_proxy,
+            contact_email=settings.contact_email,
+            semantic_scholar_api_key=settings.semantic_scholar_api_key,
         )
         records = fetch_result.records
         metadata.update(_summarize_sources(fetch_result))
@@ -134,6 +157,11 @@ async def run_news_workflow(
             f"抓取完成:{len(records)} 条原始记录,来源 {fetch_result.ok_sources} 成功"
             + (f",{len(failed)} 失败({', '.join(s.name for s in failed[:4])}…)" if failed else "")
         )
+        try:
+            _enforce_publication_gate(fetch_result, settings)
+        except PublicationGateError as exc:
+            _progress(f"停止发布并保留上一正式版本:{exc}")
+            raise
 
     topic_names = {topic.id: topic.name for topic in topics.topics}
     generated_at = utc_now()
@@ -143,7 +171,12 @@ async def run_news_workflow(
     if run_ai:
         # 软预筛：保留关键词命中的边缘条目，交给 triage 智能体做语义判断。
         candidates = score_and_dedupe(
-            records, topics.topics, seen_keys, limit=settings.triage_cap, soft=True
+            records,
+            topics.topics,
+            seen_keys,
+            limit=settings.triage_cap,
+            soft=True,
+            max_arxiv_ratio=settings.max_arxiv_ratio,
         )
         _progress(f"软预筛得到 {len(candidates)} 条候选进入多智能体管线")
         orchestrator = OpenAINewsOrchestrator(settings, topics)
@@ -151,7 +184,6 @@ async def run_news_workflow(
             items=candidates,
             since=since,
             limit=limit,
-            deep_dive_limit=settings.deep_dive_limit,
             on_progress=_progress,
         )
         items = result.items
@@ -160,17 +192,31 @@ async def run_news_workflow(
         metadata["records_collected"] = len(records)
         metadata["stage_stats"] = result.stage_stats
         metadata["themes"] = result.themes
-        metadata["selected_item_ids"] = ",".join(result.selected_item_ids)
-        metadata["risk_flags"] = "; ".join(str(flag) for flag in result.risk_flags)
+        metadata["selected_item_ids"] = result.selected_item_ids
+        metadata["risk_flags"] = result.risk_flags
         # 通过 jsonb metadata 传导给前端，无需 Supabase 迁移即可读取导读。
         if brief_zh:
             metadata["brief_zh"] = brief_zh
     else:
         # 严格路径（--no-ai / dry-run）：按 min_score 硬阈值确定最终报告。
-        items = score_and_dedupe(records, topics.topics, seen_keys, limit=limit, soft=False)
+        items = score_and_dedupe(
+            records,
+            topics.topics,
+            seen_keys,
+            limit=limit,
+            soft=False,
+            max_arxiv_ratio=settings.max_arxiv_ratio,
+        )
         _progress(f"筛选出 {len(items)} 条入选信号")
         metadata["items_selected"] = len(items)
         metadata["records_collected"] = len(records)
+
+    arxiv_selected = sum(is_arxiv_source(item) for item in items)
+    arxiv_target = arxiv_soft_cap_count(len(items), settings.max_arxiv_ratio)
+    metadata["arxiv_items_selected"] = arxiv_selected
+    metadata["arxiv_items_backfilled"] = max(0, arxiv_selected - arxiv_target)
+    metadata["arxiv_ratio"] = round(arxiv_selected / len(items), 4) if items else 0.0
+    metadata["max_arxiv_ratio_target"] = settings.max_arxiv_ratio
 
     markdown = render_report(
         generated_at=generated_at,
@@ -210,10 +256,17 @@ async def run_news_workflow(
             run.metadata["supabase"] = "synced"
             _progress("Supabase 同步完成")
         except (SupabaseError, httpx.HTTPError) as exc:
-            # Best-effort mirror: local SQLite + report files already saved.
             logger.warning("Supabase sync failed (local copy saved): %s", exc)
             run.metadata["supabase_error"] = str(exc)
+            run.metadata["supabase"] = "failed"
             _progress(f"Supabase 同步失败(本地副本已保存):{exc}")
+            run = write_run_files(run, settings.output_dir)
+            await save_run(settings.database_path, run)
+            if isinstance(exc, SupabaseError):
+                raise
+            raise SupabaseError(f"Supabase sync failed after local save: {exc}") from exc
+        run = write_run_files(run, settings.output_dir)
+        await save_run(settings.database_path, run)
     return run
 
 

@@ -1,8 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { Item, ItemSummary, Run } from "@/lib/types";
-import { getSignal, getLatestBrief, listSignalsByIds, listSignalsPage } from "@/lib/queries";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BriefRun, Item, ItemSummary } from "@/lib/types";
+import {
+  DataQueryError,
+  getSignal,
+  getLatestBrief,
+  listSignalsByIds,
+  normalizeQueryError,
+  queryErrorMessage,
+} from "@/lib/queries";
 import { BRIEF_ID } from "@/lib/brief";
 import { useLocalIdSet } from "@/lib/useLocalIdSet";
 import { usePagedSignals } from "@/lib/usePagedSignals";
@@ -12,20 +19,25 @@ import SignalDetail from "@/components/SignalDetail";
 import BriefDetail from "@/components/BriefDetail";
 import Loading from "@/components/Loading";
 import EmptyState from "@/components/EmptyState";
+import DataError from "@/components/DataError";
 
 export default function Home() {
-  const [brief, setBrief] = useState<Run | null>(null);
+  const [brief, setBrief] = useState<BriefRun | null>(null);
   const [briefLoading, setBriefLoading] = useState(true);
+  const [briefError, setBriefError] = useState<DataQueryError | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Item | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<DataQueryError | null>(null);
+  const [detailRetry, setDetailRetry] = useState(0);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [view, setView] = useState<SidebarView>("all");
   const [domainId, setDomainId] = useState<string | null>(null);
   const paged = usePagedSignals(view === "domain" ? domainId : null);
   const [starredSignals, setStarredSignals] = useState<ItemSummary[]>([]);
   const [starredLoading, setStarredLoading] = useState(false);
-  // 独立于 paged 单查一次基线数据集（未筛选页 0），只用来判定「这个 app 有没有任何数据」，
-  // 决定要不要整页展示 EmptyState；只判定一次，不随后续翻页/切视图更新，避免每次翻页都闪一下。
-  const [hasAnyData, setHasAnyData] = useState<boolean | null>(null);
+  const [starredError, setStarredError] = useState<DataQueryError | null>(null);
+  const [starredRetry, setStarredRetry] = useState(0);
   // 已加载过的详情按 id 缓存，切回不重复请求。
   const detailCache = useRef(new Map<string, Item>());
   const { ids: readIds, add: markRead } = useLocalIdSet("autonews.read.v1");
@@ -34,6 +46,8 @@ export default function Home() {
   const handleViewChange = (next: SidebarView) => {
     setView(next);
     setDomainId(null);
+    setSelectedId(null);
+    setMobileDetailOpen(false);
   };
 
   const handleDomainSelect = (id: string) => {
@@ -44,25 +58,33 @@ export default function Home() {
       setView("domain");
       setDomainId(id);
     }
+    setSelectedId(null);
+    setMobileDetailOpen(false);
   };
 
-  useEffect(() => {
-    let active = true;
-    getLatestBrief().then((b) => {
-      if (!active) return;
-      setBrief(b);
-      setBriefLoading(false);
-    });
-    return () => {
-      active = false;
-    };
+  const loadBrief = useCallback(() => {
+    setBriefLoading(true);
+    setBriefError(null);
+    return getLatestBrief()
+      .then(setBrief)
+      .catch((cause) => setBriefError(normalizeQueryError(cause, "加载每日速递")))
+      .finally(() => setBriefLoading(false));
   }, []);
 
   useEffect(() => {
     let active = true;
-    listSignalsPage(0).then(({ items }) => {
-      if (active) setHasAnyData(items.length > 0);
-    });
+    setBriefLoading(true);
+    setBriefError(null);
+    getLatestBrief()
+      .then((b) => {
+        if (active) setBrief(b);
+      })
+      .catch((cause) => {
+        if (active) setBriefError(normalizeQueryError(cause, "加载每日速递"));
+      })
+      .finally(() => {
+        if (active) setBriefLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -80,29 +102,57 @@ export default function Home() {
     if (view !== "starred") return;
     let active = true;
     setStarredLoading(true);
-    listSignalsByIds([...starredIds]).then((items) => {
-      if (!active) return;
-      setStarredSignals(items);
-      setStarredLoading(false);
-    });
+    setStarredError(null);
+    listSignalsByIds([...starredIds])
+      .then((items) => {
+        if (active) setStarredSignals(items);
+      })
+      .catch((cause) => {
+        if (active) setStarredError(normalizeQueryError(cause, "加载收藏"));
+      })
+      .finally(() => {
+        if (active) setStarredLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [view, starredIds]);
+  }, [view, starredIds, starredRetry]);
 
   // 选中后按需拉全字段（body_zh 等）；active 防止过期响应覆盖新选择。
   useEffect(() => {
-    if (!selectedId || selectedId === BRIEF_ID || detailCache.current.has(selectedId)) return;
+    if (!selectedId || selectedId === BRIEF_ID) {
+      setDetailLoading(false);
+      setDetailError(null);
+      return;
+    }
+    if (detailCache.current.has(selectedId)) {
+      setDetailLoading(false);
+      setDetailError(null);
+      return;
+    }
     let active = true;
-    getSignal(selectedId).then((d) => {
-      if (!active || !d) return;
-      detailCache.current.set(d.id, d);
-      setDetail(d);
-    });
+    setDetailLoading(true);
+    setDetailError(null);
+    getSignal(selectedId)
+      .then((d) => {
+        if (!active) return;
+        if (!d) {
+          setDetailError(new DataQueryError("该信号不存在或已被删除", "database", "NOT_FOUND"));
+          return;
+        }
+        detailCache.current.set(d.id, d);
+        setDetail(d);
+      })
+      .catch((cause) => {
+        if (active) setDetailError(normalizeQueryError(cause, "加载信号详情"));
+      })
+      .finally(() => {
+        if (active) setDetailLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [selectedId]);
+  }, [selectedId, detailRetry]);
 
   // 打开即记已读（本地）。
   useEffect(() => {
@@ -122,49 +172,98 @@ export default function Home() {
   }, [paged.signals, starredSignals, selectedId, detail]);
 
   const visibleSignals = view === "starred" ? starredSignals : paged.signals;
+  const listLoading = view === "starred" ? starredLoading : paged.loading;
+  const listError = view === "starred" ? starredError : paged.error;
+  const retryList =
+    view === "starred" ? () => setStarredRetry((value) => value + 1) : paged.retry;
+
+  const handleSelect = (id: string) => {
+    setSelectedId(id);
+    setMobileDetailOpen(true);
+  };
+
+  const initialLoading =
+    view === "all" &&
+    paged.page === 0 &&
+    paged.signals.length === 0 &&
+    paged.loading &&
+    briefLoading;
+  const appIsEmpty =
+    view === "all" &&
+    paged.page === 0 &&
+    paged.signals.length === 0 &&
+    !paged.loading &&
+    !paged.error &&
+    !briefLoading &&
+    !briefError &&
+    !brief;
+  const fatalListError = listError && visibleSignals.length === 0 && !(view === "all" && brief);
 
   const content =
-    hasAnyData === null ? (
+    initialLoading ? (
       <Loading />
-    ) : hasAnyData === false ? (
+    ) : appIsEmpty ? (
       <EmptyState />
+    ) : fatalListError ? (
+      <div className="flex min-h-[60vh] items-center justify-center">
+        <DataError message={queryErrorMessage(fatalListError)} onRetry={retryList} />
+      </div>
     ) : (
       <div className="md:flex md:h-full">
-        <SignalList
-          signals={visibleSignals}
-          brief={view === "all" && paged.page === 0 ? brief : null}
-          selectedId={selectedId}
-          onSelect={setSelectedId}
-          readIds={readIds}
-          emptyHint={
-            view === "starred"
-              ? "还没有收藏。在详情页点「☆ 收藏」即可加入。"
-              : view === "domain"
-                ? "该领域暂无历史条目。"
-                : undefined
-          }
-          paginated={view !== "starred"}
-          page={view === "starred" ? undefined : paged.page}
-          hasMore={view === "starred" ? undefined : paged.hasMore}
-          loading={view === "starred" ? starredLoading : paged.loading}
-          onPrevPage={view === "starred" ? undefined : paged.prevPage}
-          onNextPage={view === "starred" ? undefined : paged.nextPage}
-        />
-        {selectedId === BRIEF_ID && brief ? (
-          <BriefDetail run={brief} />
-        ) : (
-          <SignalDetail
-            item={selected}
-            bodyLoading={selected != null && !("body_zh" in selected)}
-            starred={selected != null && starredIds.has(selected.id)}
-            onToggleStar={() => selected && toggleStar(selected.id)}
+        <div className={mobileDetailOpen ? "hidden md:contents" : "contents"}>
+          <SignalList
+            signals={visibleSignals}
+            brief={view === "all" && paged.page === 0 ? brief : null}
+            selectedId={selectedId}
+            onSelect={handleSelect}
+            readIds={readIds}
+            emptyHint={
+              view === "starred"
+                ? "还没有收藏。在详情页点「☆ 收藏」即可加入。"
+                : view === "domain"
+                  ? "该领域暂无历史条目。"
+                  : undefined
+            }
+            paginated={view !== "starred"}
+            page={view === "starred" ? undefined : paged.page}
+            hasMore={view === "starred" ? undefined : paged.hasMore}
+            loading={listLoading}
+            onPrevPage={view === "starred" ? undefined : paged.prevPage}
+            onNextPage={view === "starred" ? undefined : paged.nextPage}
+            error={listError ? queryErrorMessage(listError) : null}
+            onRetry={retryList}
+            briefError={view === "all" && briefError ? queryErrorMessage(briefError) : null}
+            onRetryBrief={loadBrief}
           />
-        )}
+        </div>
+        <div className={mobileDetailOpen ? "block md:contents" : "hidden md:contents"}>
+          <div className="border-b border-slate-200 bg-white px-3 py-2 md:hidden dark:border-slate-800 dark:bg-slate-950">
+            <button
+              type="button"
+              onClick={() => setMobileDetailOpen(false)}
+              className="rounded-md px-2 py-1.5 text-sm font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/50"
+            >
+              ← 返回列表
+            </button>
+          </div>
+          {selectedId === BRIEF_ID && brief ? (
+            <BriefDetail run={brief} />
+          ) : (
+            <SignalDetail
+              item={selected}
+              bodyLoading={selected != null && detailLoading}
+              bodyError={detailError ? queryErrorMessage(detailError) : null}
+              onRetry={() => setDetailRetry((value) => value + 1)}
+              starred={selected != null && starredIds.has(selected.id)}
+              onToggleStar={() => selected && toggleStar(selected.id)}
+            />
+          )}
+        </div>
       </div>
     );
 
   return (
-    <div className="md:flex md:h-screen md:overflow-hidden">
+    <div className="min-h-screen md:flex md:h-screen md:min-h-0 md:overflow-hidden">
       <Sidebar
         view={view}
         onViewChange={handleViewChange}
@@ -172,7 +271,7 @@ export default function Home() {
         activeDomain={domainId}
         onDomainSelect={handleDomainSelect}
       />
-      <main className="md:flex-1 md:overflow-hidden">{content}</main>
+      <main className="min-w-0 md:flex-1 md:overflow-hidden">{content}</main>
     </div>
   );
 }
