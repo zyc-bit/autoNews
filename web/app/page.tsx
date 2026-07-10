@@ -210,12 +210,13 @@ export default function Home() {
       </div>
     ) : (
       <div className="md:flex md:h-full md:min-h-0">
-        {/* 列表栏：固定约 400px，滚动区域交给 SignalList 自身；桌面态用 surface 与阅读区的 canvas 拉开层次。 */}
+        {/* 列表栏：宽屏下最宽 680px（占视口 45% 以内，防止挤垮阅读区），滚动区域交给 SignalList 自身；
+            桌面态用 surface 与阅读区的 canvas 拉开层次。 */}
         <div
           className={
             mobileDetailOpen
-              ? "hidden md:block md:h-full md:min-h-0 md:w-[360px] xl:w-[400px] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
-              : "md:h-full md:min-h-0 md:w-[360px] xl:w-[400px] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
+              ? "hidden md:block md:h-full md:min-h-0 md:w-[360px] lg:w-[min(45vw,612px)] xl:w-[min(45vw,680px)] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
+              : "md:h-full md:min-h-0 md:w-[360px] lg:w-[min(45vw,612px)] xl:w-[min(45vw,680px)] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
           }
         >
           <SignalList
