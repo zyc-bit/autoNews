@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -11,16 +12,18 @@ from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from autonews.exceptions import LarkBaseError
-from autonews.models import NewsRun
+from autonews.models import CandidateItem, NewsRun
 from autonews.storage import report_date
 
 _PROXY_VARIABLES = {"http_proxy", "https_proxy", "all_proxy"}
 _WRITE_RETRY_DELAYS = (0.5, 1.0)
 _CONFLICT_CODE = 1254291
+_FEATURED_ARTICLE_LIMIT = 5
+_FEATURED_SUMMARY_LIMIT = 160
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +266,64 @@ def _validate_document_url(value: str) -> str:
     return normalized
 
 
+def _compact_text(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _short_summary(item: CandidateItem) -> str:
+    preferred = (item.summary_zh or "").strip() or item.summary
+    summary = _compact_text(preferred)
+    if not summary:
+        return "暂无摘要。"
+    if len(summary) <= _FEATURED_SUMMARY_LIMIT:
+        return summary
+    return summary[: _FEATURED_SUMMARY_LIMIT - 1].rstrip() + "…"
+
+
+def _markdown_title(value: str) -> str:
+    """Escape the characters that can terminate a Markdown link label."""
+
+    return (
+        _compact_text(value)
+        .replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+
+
+def _markdown_url(value: str) -> str:
+    """Encode characters that can break a Markdown link destination."""
+
+    return quote(value.strip(), safe=":/?#[]@!$&'*+,;=%")
+
+
+def _lark_brief_markdown(run: NewsRun) -> str:
+    """Render the Base opening note with the editor-ranked top articles."""
+
+    lines = [
+        "**今日导读**",
+        "",
+        run.brief_zh.strip() or "暂无导读。",
+        "",
+        "**精选文章**",
+        "",
+    ]
+    featured_items = run.items[:_FEATURED_ARTICLE_LIMIT]
+    if not featured_items:
+        lines.append("暂无精选文章。")
+    for index, item in enumerate(featured_items, start=1):
+        preferred_title = (item.title_zh or "").strip() or item.title
+        title = _markdown_title(preferred_title) or "未命名文章"
+        lines.extend(
+            [
+                f"**{index}. [{title}]({_markdown_url(item.url)})**",
+                f"摘要：{_short_summary(item)}",
+                "",
+            ]
+        )
+    return "\n".join(lines).rstrip()
+
+
 def _lark_fields(
     run: NewsRun,
     *,
@@ -283,7 +344,7 @@ def _lark_fields(
         "生成时间": generated_local.strftime("%Y-%m-%d %H:%M:%S"),
         "Run ID": run.id,
         "条目数": len(run.items),
-        "今日导读": run.brief_zh,
+        "今日导读": _lark_brief_markdown(run),
         "文档链接": document_url,
         "同步状态": "已同步",
     }

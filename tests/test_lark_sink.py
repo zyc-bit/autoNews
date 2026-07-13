@@ -18,6 +18,7 @@ def _sample_run() -> NewsRun:
     item = CandidateItem(
         id="item-1",
         title="Frontier result",
+        summary="A concise frontier result summary.",
         url="https://example.org/result",
         source="Example",
         published_at=datetime(2026, 7, 10, 8, tzinfo=UTC),
@@ -131,7 +132,13 @@ def test_save_run_lark_creates_with_relative_files_and_proxy_free_argv(
         "生成时间": "2026-07-11 07:30:45",
         "Run ID": "run-20260710",
         "条目数": 1,
-        "今日导读": "今日导读内容",
+        "今日导读": (
+            "**今日导读**\n\n"
+            "今日导读内容\n\n"
+            "**精选文章**\n\n"
+            "**1. [Frontier result](https://example.org/result)**\n"
+            "摘要：A concise frontier result summary."
+        ),
         "文档链接": "https://tenant.feishu.cn/wiki/wik-child",
         "同步状态": "已同步",
     }
@@ -139,6 +146,70 @@ def test_save_run_lark_creates_with_relative_files_and_proxy_free_argv(
     assert write_argv[:3] == ["/opt/lark-cli", "base", "+record-upsert"]
     assert "--record-id" not in write_argv
     assert all(not directory.exists() for directory in temporary_directories)
+
+
+def test_lark_brief_markdown_uses_ranked_top_five_and_localized_content():
+    items = [
+        CandidateItem(
+            id=f"item-{index}",
+            title=f"Article {index}",
+            title_zh=f"精选文章 {index}" if index != 2 else None,
+            summary=f"English summary {index}",
+            summary_zh=(
+                f"中文摘要 {index}\n包含多余空白" if index != 3 else None
+            ),
+            url=f"https://example.org/articles/{index}",
+            source="Example",
+            published_at=datetime(2026, 7, 10, index, tzinfo=UTC),
+        )
+        for index in range(1, 7)
+    ]
+    items[3].summary_zh = "长" * 200
+    run = _sample_run().model_copy(update={"items": items})
+
+    markdown = lark_sink._lark_brief_markdown(run)
+
+    assert markdown.startswith(
+        "**今日导读**\n\n今日导读内容\n\n**精选文章**\n\n"
+    )
+    assert "**1. [精选文章 1](https://example.org/articles/1)**" in markdown
+    assert "**2. [Article 2](https://example.org/articles/2)**" in markdown
+    assert "摘要：中文摘要 1 包含多余空白" in markdown
+    assert "摘要：English summary 3" in markdown
+    assert f"摘要：{'长' * 159}…" in markdown
+    assert "长" * 160 not in markdown
+    assert "**5. [精选文章 5](https://example.org/articles/5)**" in markdown
+    assert "Article 6" not in markdown
+
+
+def test_lark_brief_markdown_handles_blank_localization_and_unsafe_url():
+    item = CandidateItem(
+        id="item-edge",
+        title="English [fallback]",
+        title_zh="  ",
+        summary="English fallback",
+        summary_zh="\n ",
+        url="https://example.org/a path/(draft)",
+        source="Example",
+        published_at=datetime(2026, 7, 10, 8, tzinfo=UTC),
+    )
+    run = _sample_run().model_copy(update={"items": [item]})
+
+    markdown = lark_sink._lark_brief_markdown(run)
+
+    assert (
+        "[English \\[fallback\\]](https://example.org/a%20path/%28draft%29)"
+        in markdown
+    )
+    assert "摘要：English fallback" in markdown
+
+
+def test_lark_brief_markdown_handles_empty_run():
+    run = _sample_run().model_copy(update={"items": [], "brief_zh": ""})
+
+    assert lark_sink._lark_brief_markdown(run) == (
+        "**今日导读**\n\n暂无导读。\n\n**精选文章**\n\n暂无精选文章。"
+    )
 
 
 def test_save_run_lark_parses_structured_projection_and_updates_record(
