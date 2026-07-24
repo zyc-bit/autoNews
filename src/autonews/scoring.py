@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Mapping
 from difflib import SequenceMatcher
 from math import ceil
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -130,6 +131,7 @@ def score_record(
     seen_keys: set[str],
     *,
     soft: bool = False,
+    source_adjustments: Mapping[str, float] | None = None,
 ) -> CandidateItem | None:
     matched_topics: list[str] = []
     reasons: list[str] = []
@@ -154,7 +156,10 @@ def score_record(
     seen = bool(keys.intersection(seen_keys))
     relevance = max(relevances)
     novelty = 0.25 if seen else 1.0
-    credibility = min(1.0, max(source_weights) / 1.2)
+    # 信源 credibility 调整：由调用方传入（保留给开发者程序化使用的扩展点），
+    # 无数据时恒为 0，行为与此前完全一致。
+    adjustment = (source_adjustments or {}).get(f"source:{record.source}", 0.0)
+    credibility = min(1.0, max(0.0, max(source_weights) / 1.2 + adjustment))
     citation_bonus = min(0.15, float(record.metadata.get("citation_count") or record.metadata.get("cited_by_count") or 0) / 1000)
     impact = min(1.0, 0.35 + relevance * 0.45 + citation_bonus)
     total = round(relevance * 0.38 + novelty * 0.22 + credibility * 0.20 + impact * 0.20, 4)
@@ -293,11 +298,15 @@ def score_and_dedupe(
     limit: int,
     soft: bool = False,
     max_arxiv_ratio: float | None = None,
+    source_adjustments: Mapping[str, float] | None = None,
 ) -> list[CandidateItem]:
     scored = [
         candidate
         for record in records
-        if (candidate := score_record(record, topics, seen_keys, soft=soft)) is not None
+        if (candidate := score_record(
+            record, topics, seen_keys, soft=soft, source_adjustments=source_adjustments
+        ))
+        is not None
     ]
     ranked = dedupe_candidates(scored)
     if max_arxiv_ratio is not None:

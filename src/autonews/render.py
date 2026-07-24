@@ -103,6 +103,9 @@ def _fmt_category(item: CandidateItem) -> str:
         tags.append(item.category)
     if item.analysis_confidence:
         tags.append(f"证据置信度：{item.analysis_confidence}")
+    if item.explore:
+        # 探索位：低于常规入选线、为防反馈收敛而随机追加的条目。
+        tags.append("探索")
     return " · ".join(tags)
 
 
@@ -186,8 +189,8 @@ def render_report(
     if metadata:
         lines.extend(["## 运行元数据", ""])
         for key, value in sorted(metadata.items()):
-            if key == "brief_zh":
-                continue  # 已作为「今日导读」展示，footer 不再重复
+            if key in {"brief_zh", "topic_names"}:
+                continue  # 已用于正文展示，footer 不再重复
             lines.append(f"- {key}: {value}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

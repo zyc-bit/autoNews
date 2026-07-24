@@ -212,6 +212,94 @@ def test_lark_brief_markdown_handles_empty_run():
     )
 
 
+def test_lark_brief_markdown_groups_ranked_items_by_focus_area():
+    items = [
+        CandidateItem(
+            id="item-1",
+            title="Agent platform",
+            title_zh="智能体平台进展",
+            url="https://example.org/agent",
+            source="Example",
+            topic_ids=["agi", "frontier_labs"],
+            published_at=datetime(2026, 7, 10, 8, tzinfo=UTC),
+        ),
+        CandidateItem(
+            id="item-2",
+            title="Quantum result",
+            title_zh="量子计算新结果",
+            url="https://example.org/quantum",
+            source="Example",
+            topic_ids=["quantum_computing"],
+            published_at=datetime(2026, 7, 10, 9, tzinfo=UTC),
+        ),
+        CandidateItem(
+            id="item-3",
+            title="Reasoning benchmark",
+            title_zh="推理模型评测进展",
+            url="https://example.org/reasoning",
+            source="Example",
+            topic_ids=["agi"],
+            published_at=datetime(2026, 7, 10, 10, tzinfo=UTC),
+        ),
+        CandidateItem(
+            id="item-4",
+            title="Another agent result",
+            title_zh="另一项智能体进展",
+            url="https://example.org/agent-2",
+            source="Example",
+            topic_ids=["agi"],
+            published_at=datetime(2026, 7, 10, 11, tzinfo=UTC),
+        ),
+    ]
+    run = _sample_run().model_copy(update={"items": items})
+    topic_names = {
+        "agi": "AGI 与智能体",
+        "earth_system_model": "地球系统模型（ESM）",
+        "frontier_labs": "前沿实验室与产业",
+        "quantum_computing": "量子计算",
+    }
+
+    markdown = lark_sink._lark_brief_markdown(run, topic_names)
+
+    assert markdown.index("**今日导读**") < markdown.index("**关注领域速览**")
+    assert markdown.index("**关注领域速览**") < markdown.index("**精选文章**")
+    assert markdown.index("**AGI 与智能体｜3 条**") < markdown.index(
+        "**地球系统模型（ESM）｜0 条**"
+    )
+    assert "• [#1 智能体平台进展](https://example.org/agent)" in markdown
+    assert "• [#3 推理模型评测进展](https://example.org/reasoning)" in markdown
+    assert "另有 1 条，详见完整报告。" in markdown
+    assert "#4 另一项智能体进展" not in markdown.split(
+        "**地球系统模型（ESM）｜0 条**", maxsplit=1
+    )[0]
+    assert "**地球系统模型（ESM）｜0 条**\n今日暂无入选信息。" in markdown
+    assert "**前沿实验室与产业｜1 条**" in markdown
+    assert "• [#1 智能体平台进展](https://example.org/agent)" in markdown
+    assert "**量子计算｜1 条**" in markdown
+    assert "• [#2 量子计算新结果](https://example.org/quantum)" in markdown
+
+
+def test_lark_brief_markdown_uses_stored_topic_names_for_empty_areas():
+    run = _sample_run().model_copy(
+        update={
+            "items": [],
+            "topics": ["ai4s", "ai_hpc_convergence"],
+            "metadata": {
+                "topic_names": {
+                    "ai4s": "AI for Science",
+                    "ai_hpc_convergence": "AI 与 HPC 融合",
+                }
+            },
+        }
+    )
+
+    markdown = lark_sink._lark_brief_markdown(run)
+
+    assert "**AI for Science｜0 条**\n今日暂无入选信息。" in markdown
+    assert "**AI 与 HPC 融合｜0 条**\n今日暂无入选信息。" in markdown
+    assert markdown.endswith("**精选文章**\n\n暂无精选文章。")
+
+
 def test_save_run_lark_parses_structured_projection_and_updates_record(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

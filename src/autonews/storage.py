@@ -9,14 +9,12 @@ from pathlib import Path
 from uuid import uuid4
 
 import aiosqlite
-import httpx
 import orjson
 
-from autonews.exceptions import SupabaseError
 from autonews.models import CandidateItem, NewsRun, ReportPaths
 from autonews.scoring import item_keys_from_candidate
 
-PRIVATE_SUPABASE_METADATA_KEYS = {
+PRIVATE_METADATA_KEYS = {
     "lark_base",
     "lark_base_action",
     "lark_base_error",
@@ -28,8 +26,6 @@ PRIVATE_SUPABASE_METADATA_KEYS = {
     "lark_wiki_navigation_action",
     "lark_wiki_node_token",
     "lark_wiki_url",
-    "supabase",
-    "supabase_error",
 }
 
 
@@ -250,110 +246,3 @@ def load_run_json(output_dir: Path, date: str) -> NewsRun:
     payload = orjson.loads(path.read_bytes())
     return NewsRun.model_validate(payload)
 
-
-def _supabase_run_row(run: NewsRun, *, extended: bool = False) -> dict[str, object]:
-    public_metadata = {
-        key: value
-        for key, value in run.metadata.items()
-        if key not in PRIVATE_SUPABASE_METADATA_KEYS
-    }
-    row = {
-        "report_date": report_date(run),
-        "run_id": run.id,
-        "generated_at": run.generated_at.isoformat(),
-        "since": run.since,
-        "item_limit": run.limit,
-        "dry_run": run.dry_run,
-        "topics": run.topics,
-        "summary_markdown": run.markdown,
-        "metadata": public_metadata,
-    }
-    if extended:
-        # 仅在已应用 schema.sql 新增列时写入专用列（否则 brief 走 metadata jsonb）。
-        row["brief_zh"] = run.brief_zh
-    return row
-
-
-def _supabase_item_row(
-    item: CandidateItem, date: str, rank: int, *, extended: bool = False
-) -> dict[str, object]:
-    row = {
-        "id": item.id,
-        "report_date": date,
-        "rank": rank,
-        "title": item.title,
-        "summary": item.summary,
-        "url": item.url,
-        "source": item.source,
-        "source_type": item.source_type,
-        "published_at": item.published_at.isoformat(),
-        "authors": item.authors,
-        "doi": item.doi,
-        "arxiv_id": item.arxiv_id,
-        "topic_ids": item.topic_ids,
-        "evidence_urls": item.evidence_urls,
-        "reasons": item.reasons,
-        "risk_flags": item.risk_flags,
-        "title_zh": item.title_zh,
-        "summary_zh": item.summary_zh,
-        "category": item.category,
-        "body_zh": item.body_zh,
-        "score": item.score.model_dump(),
-        "total_score": item.score.total,
-    }
-    if extended:
-        row["key_points"] = item.key_points
-        row["analysis_confidence"] = item.analysis_confidence
-    return row
-
-
-async def save_run_supabase(
-    run: NewsRun,
-    *,
-    base_url: str,
-    service_role_key: str,
-    client: httpx.AsyncClient | None = None,
-    timeout: float = 90.0,
-    extended: bool = False,
-) -> None:
-    """Atomically replace one dated edition through the Supabase RPC.
-
-    Uses the service_role key, which bypasses RLS — call this server-side only,
-    never from the browser. HTTP/database failures are raised to the caller,
-    which owns the publication and local-status policy.
-
-    The RPC upserts canonical items, then replaces the edition_items membership
-    inside one database transaction. Apply the latest ``supabase/schema.sql``
-    before using this sink. ``extended=True`` additionally publishes the
-    dedicated brief/key-point columns.
-    """
-
-    rpc_url = base_url.rstrip("/") + "/rest/v1/rpc/replace_daily_edition"
-    headers = {
-        "apikey": service_role_key,
-        "Authorization": f"Bearer {service_role_key}",
-        "Content-Type": "application/json",
-    }
-    date = report_date(run)
-    run_row = _supabase_run_row(run, extended=extended)
-    item_rows = [
-        _supabase_item_row(item, date, rank, extended=extended)
-        for rank, item in enumerate(run.items)
-    ]
-
-    owns_client = client is None
-    client = client or httpx.AsyncClient(timeout=timeout, trust_env=False)
-    try:
-        response = await client.post(
-            rpc_url,
-            headers=headers,
-            json={"p_run": run_row, "p_items": item_rows},
-        )
-        if not response.is_success:
-            raise SupabaseError(
-                f"atomic edition replace failed ({response.status_code}) at {rpc_url}: "
-                f"{response.text[:500]}"
-            )
-    finally:
-        if owns_client:
-            await client.aclose()

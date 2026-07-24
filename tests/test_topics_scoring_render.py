@@ -36,8 +36,12 @@ def test_production_topic_catalog_matches_web():
     web_source = (repository_root / "web" / "lib" / "topics.ts").read_text(encoding="utf-8")
     web_topic_ids = re.findall(r'\{ id: "([^"]+)"', web_source)
     assert web_topic_ids == topic_ids
-    assert "地球系统模型（ESM）" in web_source
-    assert "AI 与 HPC 融合" in web_source
+    web_topic_labels = dict(
+        re.findall(r'\{ id: "([^"]+)", label: "([^"]+)" \}', web_source)
+    )
+    assert web_topic_labels == {
+        topic.id: topic.display_name for topic in topics.topics
+    }
 
 
 def test_production_esm_query_and_scoring():

@@ -42,20 +42,20 @@ flowchart TD
     SOFT --> CAND[["list CandidateItem<br/>候选 (≤ triage_cap)"]]
     CAND --> PIPE["run_pipeline<br/>六阶段多智能体管线<br/>openai_agents.py:433"]
     PIPE --> RESULT[["PipelineResult<br/>items / brief_zh / themes / stage_stats"]]
+    RESULT --> EXPLORE["pick_explore_items<br/>从软预筛未入选池随机取探索位<br/>标 explore=true（仅 AI 路径）"]
 
     HARD --> ITEMS2[["list CandidateItem<br/>入选信号"]]
 
     SAMPLE --> RENDER
     ITEMS2 --> RENDER
-    RESULT --> RENDER["render_report → Markdown<br/>render.py"]
+    EXPLORE --> RENDER["render_report → Markdown<br/>render.py"]
 
     RENDER --> RUN[["NewsRun<br/>id / items / markdown / brief_zh / metadata"]]
-    RUN --> SAVE["save_items + write_run_files + save_run<br/>SQLite + reports/ 文件<br/>workflow.py:197-200"]
-    SAVE --> SUPA{"Supabase 已配置?"}
-    SUPA -->|"是"| SYNC["replace_daily_edition RPC<br/>事务内替换 run + edition_items"]
-    SUPA -->|"否"| DONE(["完成"])
-    SYNC -->|"成功"| DONE
-    SYNC -->|"失败"| FAIL(["持久化失败状态 / 非零退出"])
+    RUN --> SAVE["save_items + write_run_files + save_run<br/>SQLite + reports/ 文件"]
+    SAVE --> LDB["save_run_localdb<br/>写本地业务库（唯一数据底座）<br/>upsert runs/items + 替换当日 edition_items"]
+    LDB --> MAINT["反馈闭环维护<br/>maybe_update_profiles<br/>（失败仅记日志）"]
+    MAINT --> DONE(["完成"])
+    LDB -->|"失败"| FAIL(["持久化失败状态 / 非零退出"])
 ```
 
 ---
@@ -145,6 +145,35 @@ flowchart LR
 
 ---
 
+## ④ 反馈闭环（个人画像 + 信源健康摘要）
+
+网页端反馈（👍/👎/点击/收藏）经 FastAPI 写入本地业务库，驱动两层进化：
+**个人画像**（EMA topic 权重，即时生效）与**信源健康摘要**（每日 run 聚合全员反馈生成，随当日报告 metadata 持久化，仅供开发者参考，不自动回流打分）。
+
+```mermaid
+%%{init: {'theme':'default'}}%%
+flowchart TD
+    USER["用户反馈<br/>👍 / 👎 / 点击 / 收藏 / 评论"] --> API["FastAPI /api/*<br/>webapi.py"]
+    API --> FB[("feedback / favorites / comments")]
+    API --> EMA["personalize.apply_feedback<br/>按条目 topic_ids 归因<br/>EMA: w ← 0.8·w + 0.2·signal<br/>like=+1.0 · click=+0.3 · dislike=−1.0"]
+    EMA --> W[("user_topic_weights")]
+    W --> PERSONAL["GET /api/signals?sort=personal<br/>0.6·全局分 + 0.4·画像分<br/>冷启动收缩 (10·全局+n·混合)/(10+n)"]
+
+    RUN["每日 run"] --> GA["build_source_health_digest<br/>按 source 聚合全员 like/dislike<br/>Wilson 下界 + 降权/好评提示<br/>≥3 个用户且 ≥10 条才给提示"]
+    FB --> GA
+    GA --> ADJ["run.metadata.source_health<br/>随当日报告持久化"]
+    ADJ --> SCORE["开发者人工参考<br/>调整 sources.yaml 的 weight<br/>不再自动回流打分"]
+
+    RUN --> PROF["maybe_update_profiles<br/>≥20 条新反馈 → LLM 生成<br/>100–200 字中文画像文本"]
+    FB --> PROF
+    PROF --> PT[("users.profile_text")]
+    PT --> SHOW["GET /api/profile/me<br/>画像可解释展示"]
+
+    EXPLORE2["探索位：每日随机追加低分条目<br/>防反馈收敛死"] -.-> USER
+```
+
+---
+
 ## 关键可调参数(`.env`)
 
 | 变量 | 作用 |
@@ -153,4 +182,6 @@ flowchart LR
 | `AUTO_NEWS_MAX_ARXIV_RATIO` | 直接 arXiv 来源最终入选软比例上限(默认 0.4,候选不足时回填) |
 | `AUTO_NEWS_AGENT_CONCURRENCY` | 各阶段智能体并发上限 |
 | `AUTO_NEWS_HTTP_PROXY` | 启用被墙的境外源 |
-| `AUTO_NEWS_SUPABASE_EXTENDED` | 是否同步扩展字段到 Supabase |
+| `AUTO_NEWS_LOCAL_WEB_DB` | 本地业务库路径(默认 `.runtime/autonews_web.sqlite3`) |
+| `AUTO_NEWS_WEB_EXPLORE_SLOTS` | 每日探索位条数(默认 2,0 关闭;仅 AI 管线路径生效) |
+| `AUTO_NEWS_WEB_STATIC_DIR` | FastAPI 托管的前端静态产物目录(默认 `web/out`) |

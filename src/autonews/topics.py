@@ -13,6 +13,7 @@ from autonews.exceptions import ConfigError
 class TopicConfig(BaseModel):
     id: str
     name: str
+    name_zh: str | None = None
     description: str = ""
     keywords: list[str] = Field(default_factory=list)
     # 中文关键词：仅用于匹配中文标题/正文，不进入英文学术 API 查询。
@@ -29,6 +30,12 @@ class TopicConfig(BaseModel):
         """用于关键词匹配的全部词（英文 + 中文）。"""
 
         return [*self.keywords, *self.keywords_zh]
+
+    @property
+    def display_name(self) -> str:
+        """User-facing topic label, localized when configured."""
+
+        return (self.name_zh or "").strip() or self.name
 
 
 class TopicsConfig(BaseModel):
@@ -68,4 +75,6 @@ def build_topic_query(topic: TopicConfig, *, max_terms: int = 8) -> str:
 
 
 def topic_text_blob(topic: TopicConfig) -> str:
-    return " ".join([topic.name, topic.description, *topic.match_keywords]).lower()
+    return " ".join(
+        [topic.name, topic.display_name, topic.description, *topic.match_keywords]
+    ).lower()

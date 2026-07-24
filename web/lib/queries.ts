@@ -1,12 +1,33 @@
-import { getSupabase } from "./supabase";
+// 数据查询层：对外函数签名稳定，组件无需关心数据来源；
+// 内部全部走内网后端 /api（lib/api.ts），并在边界处把契约的 camelCase
+// 字段映射回前端视图模型（snake_case，见 lib/types.ts）。
+
 import {
-  ITEM_SUMMARY_COLUMNS,
-  type BriefRun,
-  type Item,
-  type ItemSummary,
+  ApiError,
+  getLatestBrief as apiGetLatestBrief,
+  getSignal as apiGetSignal,
+  listFavorites as apiListFavorites,
+  listNotifications as apiListNotifications,
+  listSignals as apiListSignals,
+  markNotificationsRead as apiMarkNotificationsRead,
+  type ApiComment,
+  type ApiNotification,
+  type ApiSignalDetail,
+  type ApiSignalSummary,
+} from "./api";
+import type {
+  BriefRun,
+  FeedbackSignal,
+  Item,
+  ItemComment,
+  ItemSummary,
+  Notification,
 } from "./types";
 
 export const PAGE_SIZE = 15;
+
+/** 信号列表排序：global = 全体热度；personal = 按个人画像重排（需登录）。 */
+export type SignalSort = "global" | "personal";
 
 export type DataQueryErrorKind = "configuration" | "database" | "network";
 
@@ -31,6 +52,11 @@ function errorLike(value: unknown): ErrorLike {
 
 export function normalizeQueryError(error: unknown, operation = "读取数据"): DataQueryError {
   if (error instanceof DataQueryError) return error;
+  if (error instanceof ApiError) {
+    const kind: DataQueryErrorKind = error.status === 0 ? "network" : "database";
+    const code = error.status > 0 ? String(error.status) : undefined;
+    return new DataQueryError(`${operation}失败：${error.message}`, kind, code, { cause: error });
+  }
   const fields = errorLike(error);
   const message = typeof fields.message === "string" ? fields.message : String(error);
   const code = typeof fields.code === "string" ? fields.code : undefined;
@@ -41,141 +67,10 @@ export function normalizeQueryError(error: unknown, operation = "读取数据"):
 export function queryErrorMessage(error: unknown): string {
   const normalized = normalizeQueryError(error);
   if (normalized.kind === "configuration") {
-    return "Supabase 尚未配置，请检查 web/.env.local 后重启服务。";
+    return "后端接口地址未配置，请检查 NEXT_PUBLIC_API_BASE 设置。";
   }
   const suffix = normalized.code ? `（${normalized.code}）` : "";
   return `${normalized.message}${suffix}`;
-}
-
-function requireSupabase() {
-  const supabase = getSupabase();
-  if (!supabase) {
-    throw new DataQueryError(
-      "缺少 NEXT_PUBLIC_SUPABASE_URL 或 NEXT_PUBLIC_SUPABASE_ANON_KEY",
-      "configuration",
-    );
-  }
-  return supabase;
-}
-
-function isMissingEditionTable(error: unknown): boolean {
-  const fields = errorLike(error);
-  const code = typeof fields.code === "string" ? fields.code : "";
-  const message = typeof fields.message === "string" ? fields.message : "";
-  return (
-    (code === "42P01" || code === "PGRST200" || code === "PGRST205") &&
-    message.includes("edition_items")
-  );
-}
-
-type EditionItemRow = {
-  report_date: string;
-  item: ItemSummary | ItemSummary[] | null;
-};
-
-function summariesFromEditions(data: unknown): ItemSummary[] {
-  const rows = (data ?? []) as EditionItemRow[];
-  const summaries: ItemSummary[] = [];
-  for (const row of rows) {
-    const nested = Array.isArray(row.item) ? row.item[0] : row.item;
-    if (nested) summaries.push({ ...nested, report_date: row.report_date });
-  }
-  return summaries;
-}
-
-async function listLegacySignalsPage(page: number, topicId?: string) {
-  const supabase = requireSupabase();
-  const from = page * PAGE_SIZE;
-  const to = from + PAGE_SIZE - 1;
-  let query = supabase.from("items").select(ITEM_SUMMARY_COLUMNS.join(","));
-  if (topicId) query = query.contains("topic_ids", [topicId]);
-  const { data, error } = await query
-    .order("report_date", { ascending: false })
-    .order("published_at", { ascending: false, nullsFirst: false })
-    .order("id", { ascending: false })
-    .range(from, to);
-  if (error) throw error;
-  return (data ?? []) as unknown as ItemSummary[];
-}
-
-/**
- * 翻页拉取条目（可选按主题筛选），最新在前，不做天数/条数上限——分页本身已经限住了单次查询量。
- * page 从 0 开始；hasMore 按「本页是否取满」判断，卡在整页边界时多一次空查询，换取不用单独 count。
- */
-export async function listSignalsPage(
-  page: number,
-  topicId?: string,
-): Promise<{ items: ItemSummary[]; hasMore: boolean }> {
-  try {
-    const supabase = requireSupabase();
-    const from = page * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
-    let query = supabase
-      .from("edition_items")
-      .select(`report_date,item:items!inner(${ITEM_SUMMARY_COLUMNS.join(",")})`);
-    if (topicId) query = query.contains("items.topic_ids", [topicId]);
-    const { data, error } = await query
-      .order("report_date", { ascending: false })
-      .order("rank", { ascending: true })
-      .order("item_id", { ascending: true })
-      .range(from, to);
-    if (error && !isMissingEditionTable(error)) throw error;
-    const items = error
-      ? await listLegacySignalsPage(page, topicId)
-      : summariesFromEditions(data);
-    return { items, hasMore: items.length === PAGE_SIZE };
-  } catch (error) {
-    throw normalizeQueryError(error, "加载信号列表");
-  }
-}
-
-/** 按 id 批量取条目（收藏用）：不受翻页窗口限制，收藏过的条目永远能找到。 */
-export async function listSignalsByIds(ids: string[]): Promise<ItemSummary[]> {
-  if (ids.length === 0) return [];
-  try {
-    const supabase = requireSupabase();
-    const editions = await supabase
-      .from("edition_items")
-      .select(`report_date,item:items!inner(${ITEM_SUMMARY_COLUMNS.join(",")})`)
-      .in("item_id", ids)
-      .order("report_date", { ascending: false })
-      .order("rank", { ascending: true });
-    if (editions.error && !isMissingEditionTable(editions.error)) throw editions.error;
-    if (editions.error) {
-      const legacy = await supabase
-        .from("items")
-        .select(ITEM_SUMMARY_COLUMNS.join(","))
-        .in("id", ids)
-        .order("report_date", { ascending: false })
-        .order("published_at", { ascending: false, nullsFirst: false });
-      if (legacy.error) throw legacy.error;
-      return (legacy.data ?? []) as unknown as ItemSummary[];
-    }
-
-    const unique = new Map<string, ItemSummary>();
-    for (const item of summariesFromEditions(editions.data)) {
-      if (!unique.has(item.id)) unique.set(item.id, item);
-    }
-    return [...unique.values()];
-  } catch (error) {
-    throw normalizeQueryError(error, "加载收藏");
-  }
-}
-
-/** 单条信号的全部字段（含 body_zh 深度解读），选中时按需加载。 */
-export async function getSignal(id: string): Promise<Item | null> {
-  try {
-    const supabase = requireSupabase();
-    const { data, error } = await supabase
-      .from("items")
-      .select("*")
-      .eq("id", id)
-      .maybeSingle();
-    if (error) throw error;
-    return data ? (data as Item) : null;
-  } catch (error) {
-    throw normalizeQueryError(error, "加载信号详情");
-  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -186,94 +81,197 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-function isMissingBriefColumn(error: unknown): boolean {
-  const fields = errorLike(error);
-  const message = typeof fields.message === "string" ? fields.message : "";
-  return message.includes("brief_zh");
+function isFeedbackSignal(value: unknown): value is FeedbackSignal {
+  return value === "like" || value === "dislike";
 }
 
+// ---------- 契约 DTO → 前端视图模型 ----------
+
+function mapSummary(d: ApiSignalSummary): ItemSummary {
+  return {
+    id: d.id,
+    report_date: d.reportDate,
+    rank: d.rank ?? null,
+    title: d.title,
+    title_zh: d.titleZh ?? null,
+    summary_zh: d.summaryZh ?? null,
+    category: d.category ?? null,
+    url: d.url,
+    source: d.source ?? null,
+    source_type: d.sourceType ?? null,
+    published_at: d.publishedAt ?? null,
+    topic_ids: d.topicIds ?? null,
+    total_score: d.totalScore ?? null,
+    key_points: d.keyPoints ?? null,
+    explore: Boolean(d.explore),
+    like_count: d.likeCount ?? 0,
+    dislike_count: d.dislikeCount ?? 0,
+    favorite_count: d.favoriteCount ?? 0,
+    comment_count: d.commentCount ?? 0,
+    my_feedback: (d.myFeedback ?? []).filter(isFeedbackSignal),
+    is_favorite: Boolean(d.isFavorite),
+    personal: Boolean(d.personal),
+  };
+}
+
+function mapComment(d: ApiComment): ItemComment {
+  return {
+    id: d.id,
+    nickname: d.nickname,
+    body: d.body,
+    created_at: d.createdAt,
+    parent_id: d.parentId ?? null,
+    reply_to_nickname: d.replyToNickname ?? null,
+  };
+}
+
+function mapNotification(d: ApiNotification): Notification {
+  return {
+    id: d.id,
+    type: d.type,
+    item_id: d.itemId,
+    item_title: d.itemTitle ?? null,
+    from_nickname: d.fromNickname,
+    excerpt: d.excerpt,
+    comment_id: d.commentId,
+    created_at: d.createdAt,
+    read_at: d.readAt ?? null,
+  };
+}
+
+function mapDetail(d: ApiSignalDetail): Item {
+  return {
+    ...mapSummary(d),
+    summary: null, // 契约不提供英文摘要
+    body_zh: d.bodyZh ?? null,
+    authors: d.authors ?? null,
+    doi: d.doi ?? null,
+    arxiv_id: d.arxivId ?? null,
+    evidence_urls: d.evidenceUrls ?? null,
+    reasons: d.reasons ?? null,
+    risk_flags: d.riskFlags ?? null,
+    score: d.score ?? null,
+    analysis_confidence: d.analysisConfidence ?? null,
+    comments: (d.comments ?? []).map(mapComment),
+  };
+}
+
+// ---------- 查询函数 ----------
+
 /**
- * 最新日报优先读取 brief_zh / metadata.brief_zh，不随首屏下载大体积导出 Markdown。
- * 旧 schema 没有 brief_zh 列时自动降级；旧记录也没有结构化导读时才按日期补取 Markdown。
+ * 按游标翻页拉取条目（最新在前）。cursor 为 null 表示第一页；
+ * hasMore 由 nextCursor 是否为空直接得出，替代旧版「本页取满」的近似判断。
  */
+export async function listSignalsPage(
+  cursor: string | null,
+  opts?: { sort?: SignalSort },
+): Promise<{ items: ItemSummary[]; nextCursor: string | null; hasMore: boolean }> {
+  try {
+    const params = new URLSearchParams({ sort: opts?.sort ?? "global", limit: String(PAGE_SIZE) });
+    if (cursor) params.set("cursor", cursor);
+    const data = await apiListSignals(params);
+    const items = data.items.map(mapSummary);
+    return { items, nextCursor: data.nextCursor ?? null, hasMore: data.nextCursor != null };
+  } catch (error) {
+    throw normalizeQueryError(error, "加载信号列表");
+  }
+}
+
+/** 我的收藏条目（登录态下由后端给出完整列表，不再受翻页窗口限制）。 */
+export async function listFavoriteSignals(): Promise<ItemSummary[]> {
+  try {
+    const data = await apiListFavorites();
+    return data.items.map(mapSummary);
+  } catch (error) {
+    throw normalizeQueryError(error, "加载收藏");
+  }
+}
+
+/** 我的站内通知（最新在前）与未读数。 */
+export async function listNotifications(): Promise<{
+  notifications: Notification[];
+  unreadCount: number;
+}> {
+  try {
+    const data = await apiListNotifications();
+    return {
+      notifications: data.notifications.map(mapNotification),
+      unreadCount: data.unreadCount,
+    };
+  } catch (error) {
+    throw normalizeQueryError(error, "加载通知");
+  }
+}
+
+/** 通知标已读；不传 ids 表示全部标已读。 */
+export async function markNotificationsRead(ids?: number[]): Promise<void> {
+  try {
+    await apiMarkNotificationsRead(ids);
+  } catch (error) {
+    throw normalizeQueryError(error, "标记通知已读");
+  }
+}
+
+/** 单条信号的全部字段（含 body_zh 深度解读与评论），选中时按需加载。 */
+export async function getSignal(id: string): Promise<Item | null> {
+  try {
+    return mapDetail(await apiGetSignal(id));
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw normalizeQueryError(error, "加载信号详情");
+  }
+}
+
+/** 最新日报；后端 404 表示还没有任何一次成功运行。 */
 export async function getLatestBrief(): Promise<BriefRun | null> {
   try {
-    const supabase = requireSupabase();
-    let row: Record<string, unknown> | null = null;
-    const latest = await supabase
-      .from("runs")
-      .select("report_date,run_id,generated_at,since,brief_zh,metadata")
-      .order("report_date", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (latest.error && !isMissingBriefColumn(latest.error)) throw latest.error;
-    if (latest.error) {
-      const legacy = await supabase
-        .from("runs")
-        .select("report_date,run_id,generated_at,since,metadata")
-        .order("report_date", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (legacy.error) throw legacy.error;
-      row = legacy.data as Record<string, unknown> | null;
-    } else {
-      row = latest.data as Record<string, unknown> | null;
-    }
-    if (!row) return null;
-
+    const row = await apiGetLatestBrief();
     const metadata = isRecord(row.metadata) ? row.metadata : null;
-    const structuredBrief = nonEmptyString(row.brief_zh) ?? nonEmptyString(metadata?.brief_zh);
-    let summaryMarkdown = structuredBrief;
-    if (!summaryMarkdown) {
-      const legacyMarkdown = await supabase
-        .from("runs")
-        .select("summary_markdown")
-        .eq("report_date", String(row.report_date))
-        .maybeSingle();
-      if (legacyMarkdown.error) throw legacyMarkdown.error;
-      summaryMarkdown = nonEmptyString(legacyMarkdown.data?.summary_markdown);
-    }
-
+    const briefZh = nonEmptyString(row.briefZh);
     return {
-      report_date: String(row.report_date),
-      run_id: String(row.run_id),
-      generated_at: String(row.generated_at),
-      since: nonEmptyString(row.since),
-      brief_zh: structuredBrief,
-      summary_markdown: summaryMarkdown,
+      report_date: String(row.reportDate),
+      run_id: String(row.runId),
+      generated_at: String(row.generatedAt),
+      // 契约没有独立 since 字段，旧数据里它在 metadata 里，尽力回填。
+      since: nonEmptyString(metadata?.since),
+      brief_zh: briefZh,
+      summary_markdown: briefZh ?? nonEmptyString(row.summaryMarkdown),
       metadata,
     };
   } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
     throw normalizeQueryError(error, "加载每日速递");
   }
 }
 
 /**
- * 某天 edition 的完整入选条目（「今日精选」全量列表，含 summary_zh 摘要）：只在速递详情页
- * 展开时按需拉取，避免速递卡片/首屏就下载全部条目。复用列表页同款轻量列
- * （ITEM_SUMMARY_COLUMNS），不含 body_zh 深度解读全文——点进具体条目后仍走 getSignal 按需加载。
+ * 某天 edition 的完整入选条目（「今日精选」全量列表）：契约没有按日期取条目的专用
+ * 端点，这里沿全局列表（report_date 新→旧、rank 升序）向下翻页，收集目标日期的条目，
+ * 遇到更早日期即停。只有最新一天的速递会走到这里，通常一两个翻页就收齐；
+ * 页数上限兜底防止异常游标导致死循环。
  */
 export async function getBriefPicks(reportDate: string): Promise<ItemSummary[]> {
   try {
-    const supabase = requireSupabase();
-    const { data, error } = await supabase
-      .from("edition_items")
-      .select(`report_date,item:items!inner(${ITEM_SUMMARY_COLUMNS.join(",")})`)
-      .eq("report_date", reportDate)
-      .order("rank", { ascending: true });
-    if (error && !isMissingEditionTable(error)) throw error;
-    if (error) {
-      // 旧 schema 没有 edition_items 表：退化为按 report_date 直接查 items，按总分近似还原精选顺序。
-      const legacy = await supabase
-        .from("items")
-        .select(ITEM_SUMMARY_COLUMNS.join(","))
-        .eq("report_date", reportDate)
-        .order("total_score", { ascending: false, nullsFirst: false });
-      if (legacy.error) throw legacy.error;
-      return (legacy.data ?? []) as unknown as ItemSummary[];
+    const picks: ItemSummary[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const params = new URLSearchParams({ sort: "global", limit: String(PAGE_SIZE) });
+      if (cursor) params.set("cursor", cursor);
+      const data = await apiListSignals(params);
+      let reachedOlder = false;
+      for (const item of data.items.map(mapSummary)) {
+        if (item.report_date === reportDate) {
+          picks.push(item);
+        } else if (item.report_date < reportDate) {
+          reachedOlder = true;
+          break;
+        }
+      }
+      if (reachedOlder || data.nextCursor == null) break;
+      cursor = data.nextCursor;
     }
-    return summariesFromEditions(data);
+    picks.sort((a, b) => (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER));
+    return picks;
   } catch (error) {
     throw normalizeQueryError(error, "加载今日精选");
   }

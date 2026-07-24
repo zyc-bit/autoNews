@@ -24,6 +24,8 @@ _WRITE_RETRY_DELAYS = (0.5, 1.0)
 _CONFLICT_CODE = 1254291
 _FEATURED_ARTICLE_LIMIT = 5
 _FEATURED_SUMMARY_LIMIT = 160
+_TOPIC_ARTICLE_LIMIT = 2
+_TOPIC_TITLE_LIMIT = 72
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,23 +299,94 @@ def _markdown_url(value: str) -> str:
     return quote(value.strip(), safe=":/?#[]@!$&'*+,;=%")
 
 
-def _lark_brief_markdown(run: NewsRun) -> str:
-    """Render the Base opening note with the editor-ranked top articles."""
+def _preferred_title(item: CandidateItem) -> str:
+    return _compact_text((item.title_zh or "").strip() or item.title) or "未命名文章"
+
+
+def _short_title(item: CandidateItem) -> str:
+    title = _preferred_title(item)
+    if len(title) <= _TOPIC_TITLE_LIMIT:
+        return title
+    return title[: _TOPIC_TITLE_LIMIT - 1].rstrip() + "…"
+
+
+def _topic_catalog(
+    run: NewsRun, topic_names: Mapping[str, str] | None
+) -> list[tuple[str, str]]:
+    if topic_names:
+        return [
+            (str(topic_id), _compact_text(str(name)) or str(topic_id))
+            for topic_id, name in topic_names.items()
+        ]
+
+    names: dict[str, str] = {}
+    stored_names = run.metadata.get("topic_names")
+    if isinstance(stored_names, Mapping):
+        names.update(
+            (str(topic_id), _compact_text(str(name)) or str(topic_id))
+            for topic_id, name in stored_names.items()
+        )
+
+    ordered_ids: list[str] = []
+    configured_ids = [topic_id for topic_id in run.topics if topic_id in names]
+    for topic_id in [*configured_ids, *names]:
+        if topic_id and topic_id not in ordered_ids:
+            ordered_ids.append(topic_id)
+    if run.topics and not names:
+        ordered_ids.extend(dict.fromkeys(topic_id for topic_id in run.topics if topic_id))
+    if not ordered_ids:
+        for item in run.items:
+            for topic_id in item.topic_ids:
+                if topic_id and topic_id not in ordered_ids:
+                    ordered_ids.append(topic_id)
+    return [(topic_id, names.get(topic_id, topic_id)) for topic_id in ordered_ids]
+
+
+def _topic_overview_lines(
+    run: NewsRun, topic_names: Mapping[str, str] | None
+) -> list[str]:
+    catalog = _topic_catalog(run, topic_names)
+    if not catalog:
+        return []
+
+    ranked_items = list(enumerate(run.items, start=1))
+    lines = ["**关注领域速览**", ""]
+    for topic_id, topic_name in catalog:
+        matching = [
+            (rank, item) for rank, item in ranked_items if topic_id in item.topic_ids
+        ]
+        lines.append(f"**{topic_name}｜{len(matching)} 条**")
+        if not matching:
+            lines.extend(["今日暂无入选信息。", ""])
+            continue
+        for rank, item in matching[:_TOPIC_ARTICLE_LIMIT]:
+            title = _markdown_title(_short_title(item))
+            lines.append(f"• [#{rank} {title}]({_markdown_url(item.url)})")
+        remaining = len(matching) - _TOPIC_ARTICLE_LIMIT
+        if remaining > 0:
+            lines.append(f"另有 {remaining} 条，详见完整报告。")
+        lines.append("")
+    return lines
+
+
+def _lark_brief_markdown(
+    run: NewsRun, topic_names: Mapping[str, str] | None = None
+) -> str:
+    """Render the overview, focus-area pulse, and editor-ranked top articles."""
 
     lines = [
         "**今日导读**",
         "",
         run.brief_zh.strip() or "暂无导读。",
         "",
-        "**精选文章**",
-        "",
     ]
+    lines.extend(_topic_overview_lines(run, topic_names))
+    lines.extend(["**精选文章**", ""])
     featured_items = run.items[:_FEATURED_ARTICLE_LIMIT]
     if not featured_items:
         lines.append("暂无精选文章。")
     for index, item in enumerate(featured_items, start=1):
-        preferred_title = (item.title_zh or "").strip() or item.title
-        title = _markdown_title(preferred_title) or "未命名文章"
+        title = _markdown_title(_preferred_title(item))
         lines.extend(
             [
                 f"**{index}. [{title}]({_markdown_url(item.url)})**",
@@ -328,6 +401,7 @@ def _lark_fields(
     run: NewsRun,
     *,
     document_url: str,
+    topic_names: Mapping[str, str] | None = None,
     timezone_name: str,
 ) -> tuple[dict[str, object], str, str]:
     date = report_date(run)
@@ -344,7 +418,7 @@ def _lark_fields(
         "生成时间": generated_local.strftime("%Y-%m-%d %H:%M:%S"),
         "Run ID": run.id,
         "条目数": len(run.items),
-        "今日导读": _lark_brief_markdown(run),
+        "今日导读": _lark_brief_markdown(run, topic_names),
         "文档链接": document_url,
         "同步状态": "已同步",
     }
@@ -360,6 +434,7 @@ def save_run_lark(
     document_url: str,
     identity: str,
     project_root: str | os.PathLike[str],
+    topic_names: Mapping[str, str] | None = None,
     timezone_name: str = "Asia/Singapore",
     timeout: float = 300,
 ) -> LarkSyncResult:
@@ -385,6 +460,7 @@ def save_run_lark(
         fields, sync_key, date = _lark_fields(
             run,
             document_url=document_url,
+            topic_names=topic_names,
             timezone_name=timezone_name,
         )
     except (ValueError, OSError, ZoneInfoNotFoundError) as exc:

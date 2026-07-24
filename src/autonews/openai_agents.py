@@ -43,6 +43,8 @@ CATEGORIES = ("研究", "产品", "观点", "政策", "行业", "其他")
 # 各阶段默认并发与超时（可被 settings 覆盖）。
 DEFAULT_CONCURRENCY = 6
 STAGE_TIMEOUT_SECONDS = 150.0
+DEFAULT_AGENT_MAX_TOKENS = 16_000
+REQUEST_TIMEOUT_GRACE_SECONDS = 30.0
 TRIAGE_CHUNK = 12
 MIN_DEEP_DIVE_SOURCE_CHARS = 300
 
@@ -168,22 +170,44 @@ def _load_agents_sdk() -> tuple[Any, Any, Any]:
     return Agent, Runner, function_tool
 
 
+def _resolve_reasoning_effort(
+    model: str,
+    configured_effort: Literal["low", "high", "max"] | None,
+) -> Literal["low", "high", "max"] | None:
+    normalized_model = model.strip().lower().rsplit("/", 1)[-1]
+    return configured_effort or ("max" if normalized_model == "kimi-k3" else None)
+
+
 def _build_agent(
     name: str,
     instructions: str,
     model: str,
     *,
     output_type: type[BaseModel] | None = None,
+    max_tokens: int = DEFAULT_AGENT_MAX_TOKENS,
+    reasoning_effort: Literal["low", "high", "max"] | None = None,
+    request_timeout: float | None = None,
 ) -> Any:
     Agent, _, _ = _load_agents_sdk()
     from agents import ModelSettings
+    from openai.types.shared import Reasoning
 
+    resolved_effort = _resolve_reasoning_effort(model, reasoning_effort)
     return Agent(
         name=name,
         instructions=instructions,
         model=model,
         output_type=output_type,
-        model_settings=ModelSettings(max_tokens=6000, include_usage=True),
+        model_settings=ModelSettings(
+            max_tokens=max_tokens,
+            include_usage=True,
+            reasoning=(
+                Reasoning(effort=resolved_effort) if resolved_effort is not None else None
+            ),
+            # Keep the OpenAI client's per-request deadline just beyond our own
+            # asyncio deadline so _run_structured remains the single timeout owner.
+            extra_args={"timeout": request_timeout} if request_timeout is not None else None,
+        ),
     )
 
 
@@ -205,7 +229,15 @@ class OpenAINewsOrchestrator:
         self.model = settings.openai_model
         self.concurrency = int(getattr(settings, "agent_concurrency", DEFAULT_CONCURRENCY) or DEFAULT_CONCURRENCY)
         self.timeout_multiplier = float(
-            getattr(settings, "agent_timeout_multiplier", 2.0) or 2.0
+            getattr(settings, "agent_timeout_multiplier", 4.0) or 4.0
+        )
+        self.max_tokens = int(
+            getattr(settings, "agent_max_tokens", DEFAULT_AGENT_MAX_TOKENS)
+            or DEFAULT_AGENT_MAX_TOKENS
+        )
+        configured_effort = getattr(settings, "agent_reasoning_effort", None)
+        self.reasoning_effort: Literal["low", "high", "max"] | None = (
+            _resolve_reasoning_effort(self.model, configured_effort)
         )
 
     # ---- low-level agent runner -------------------------------------------------
@@ -236,13 +268,16 @@ class OpenAINewsOrchestrator:
         timeout: float = STAGE_TIMEOUT_SECONDS,
         output_type: type[BaseModel] | None = None,
     ) -> dict[str, Any] | None:
+        effective_timeout = timeout * self.timeout_multiplier
         agent = _build_agent(
             name,
             instructions,
             self.model,
             output_type=output_type,
+            max_tokens=self.max_tokens,
+            reasoning_effort=self.reasoning_effort,
+            request_timeout=effective_timeout + REQUEST_TIMEOUT_GRACE_SECONDS,
         )
-        effective_timeout = timeout * self.timeout_multiplier
         try:
             result = await asyncio.wait_for(
                 self._run_agent(agent, prompt), timeout=effective_timeout
@@ -463,6 +498,75 @@ class OpenAINewsOrchestrator:
             return {}
         return {item.id: item.title_zh.strip() for item in parsed.items if item.title_zh.strip()}
 
+    def _apply_analyst_notes(
+        self,
+        items: list[CandidateItem],
+        notes_list: list[Any],
+    ) -> dict[str, AnalystOutput]:
+        """把逐条精读结果合并回条目字段，返回 id → AnalystOutput 映射。"""
+
+        notes: dict[str, AnalystOutput] = {}
+        for item, note in zip(items, notes_list, strict=False):
+            if isinstance(note, AnalystOutput) and note.id == item.id:
+                notes[item.id] = note
+                item.title_zh = note.title_zh or item.title_zh
+                item.summary_zh = note.summary_zh or item.summary_zh
+                item.category = note.category or item.category
+                item.key_points = note.key_points
+                item.analysis_confidence = note.confidence
+                if note.caveats:
+                    item.risk_flags = sorted(set(item.risk_flags) | set(note.caveats))
+            elif isinstance(note, AnalystOutput):
+                logger.warning("analyst returned %s for expected item %s", note.id, item.id)
+            if not item.title_zh and _has_chinese_text(item.title):
+                item.title_zh = item.title
+        return notes
+
+    async def _backfill_missing_titles(self, items: list[CandidateItem]) -> int:
+        """为仍缺中文标题的条目批量补译，返回成功补全的条数。"""
+
+        missing_title_items = [item for item in items if not item.title_zh]
+        if not missing_title_items:
+            return 0
+        translations = await self._translate_missing_titles(missing_title_items)
+        for item in missing_title_items:
+            item.title_zh = translations.get(item.id) or item.title_zh
+            if not item.title_zh and _has_chinese_text(item.title):
+                item.title_zh = item.title
+        return sum(1 for item in missing_title_items if item.title_zh)
+
+    async def analyze_items(
+        self,
+        items: list[CandidateItem],
+        *,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> list[CandidateItem]:
+        """只跑 analyst 阶段：抓全文 → 逐条精读 → 补全中文标题，就地填充后返回。
+
+        供个人订阅源等旁路通道复用 run_pipeline 第 ③④ 步的逻辑；单条失败时
+        该条目保留原始字段，其余条目不受影响。
+        """
+
+        def progress(message: str) -> None:
+            if on_progress is not None:
+                on_progress(message)
+
+        topic_names = {topic.id: topic.display_name for topic in self.topics.topics}
+        fulltext = await enrich_items(
+            items,
+            proxy=getattr(self.settings, "http_proxy", None),
+            timeout=float(getattr(self.settings, "enrich_timeout", 60.0)),
+        )
+        progress(f"成功获取全文 {len(fulltext)}/{len(items)} 条")
+        notes_list = await self._gather_limited(
+            [self._analyze_one(item, fulltext.get(item.id, ""), topic_names) for item in items]
+        )
+        notes = self._apply_analyst_notes(items, notes_list)
+        progress(f"精读分析完成 {len(notes)}/{len(items)} 条")
+        if any(not item.title_zh for item in items):
+            await self._backfill_missing_titles(items)
+        return items
+
     # ---- stage 4: writer --------------------------------------------------------
 
     async def _write_one(
@@ -588,8 +692,10 @@ class OpenAINewsOrchestrator:
         }
         prompt = (
             "Write the daily editor's note. Return ONLY JSON with `brief_zh` (a 180-360 Chinese "
-            "character overview highlighting the 3-5 most important developments and the day's "
-            "themes; keep technical terms in English), `themes` (2-4 short Chinese theme strings), "
+            "character overview organized around the configured focus areas, highlighting the 3-5 "
+            "most important developments and explicitly connecting each one to its relevant focus "
+            "area; do not imply updates for areas with no matching items; keep technical terms in "
+            "English), `themes` (2-4 short Chinese theme strings), "
             "`selected_item_ids` (ALL item ids in your recommended reading order, most important "
             "first), and `risk_flags` (Chinese strings on weak evidence or caveats).\n\n"
             + _dumps(payload)
@@ -632,7 +738,7 @@ class OpenAINewsOrchestrator:
             if on_progress is not None:
                 on_progress(message)
 
-        topic_names = {topic.id: topic.name for topic in self.topics.topics}
+        topic_names = {topic.id: topic.display_name for topic in self.topics.topics}
         stage_stats: dict[str, Any] = {}
 
         # Credentials are injected into each provider explicitly in _run_agent; the
@@ -713,33 +819,12 @@ class OpenAINewsOrchestrator:
         notes_list = await self._gather_limited(
             [self._analyze_one(item, fulltext.get(item.id, ""), topic_names) for item in primaries]
         )
-        notes: dict[str, AnalystOutput] = {}
-        for item, note in zip(primaries, notes_list, strict=False):
-            if isinstance(note, AnalystOutput) and note.id == item.id:
-                notes[item.id] = note
-                item.title_zh = note.title_zh or item.title_zh
-                item.summary_zh = note.summary_zh or item.summary_zh
-                item.category = note.category or item.category
-                item.key_points = note.key_points
-                item.analysis_confidence = note.confidence
-                if note.caveats:
-                    item.risk_flags = sorted(set(item.risk_flags) | set(note.caveats))
-            elif isinstance(note, AnalystOutput):
-                logger.warning("analyst returned %s for expected item %s", note.id, item.id)
-            if not item.title_zh and _has_chinese_text(item.title):
-                item.title_zh = item.title
+        notes = self._apply_analyst_notes(primaries, notes_list)
         stage_stats["analyzed"] = len(notes)
         missing_title_items = [item for item in primaries if not item.title_zh]
         if missing_title_items:
             progress(f"补全 {len(missing_title_items)} 条中文标题…")
-            translations = await self._translate_missing_titles(missing_title_items)
-            for item in missing_title_items:
-                item.title_zh = translations.get(item.id) or item.title_zh
-                if not item.title_zh and _has_chinese_text(item.title):
-                    item.title_zh = item.title
-            stage_stats["titles_backfilled"] = sum(
-                1 for item in missing_title_items if item.title_zh
-            )
+            stage_stats["titles_backfilled"] = await self._backfill_missing_titles(primaries)
 
         deep_items = primaries
         stage_stats["deep_dive_target"] = len(deep_items)

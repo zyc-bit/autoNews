@@ -4,35 +4,37 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-import httpx
-
+from autonews import localdb
 from autonews.exceptions import (
     AutoNewsError,
     LarkBaseError,
     LarkWikiError,
+    LocalDbError,
     PublicationGateError,
-    SupabaseError,
 )
 from autonews.fetchers import FetchResult, fetch_all_sources
 from autonews.lark_sink import save_run_lark
 from autonews.lark_wiki_sink import save_run_lark_wiki
-from autonews.models import NewsRun, SourceRecord, stable_hash, utc_now
+from autonews.localdb import save_run_localdb
+from autonews.models import CandidateItem, NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.openai_agents import OpenAINewsOrchestrator
+from autonews.personalize import build_source_health_digest, maybe_update_profiles
 from autonews.render import render_report, rerender_run
 from autonews.scoring import arxiv_soft_cap_count, is_arxiv_source, score_and_dedupe
 from autonews.settings import AppSettings
-from autonews.sources import SourcesConfig
+from autonews.sources import RssSource, SourcesConfig
 from autonews.storage import (
     init_db,
     load_run_json,
     load_seen_keys,
+    report_date,
     save_items,
     save_run,
-    save_run_supabase,
     write_run_files,
 )
 from autonews.timeutils import parse_duration
@@ -130,6 +132,131 @@ def _enforce_publication_gate(fetch_result: FetchResult, settings: AppSettings) 
         raise PublicationGateError("发布质量门槛未通过：" + "；".join(failures))
 
 
+def pick_explore_items(
+    pool: list[CandidateItem],
+    selected: list[CandidateItem],
+    *,
+    slots: int,
+) -> list[CandidateItem]:
+    """从未入选候选中随机挑探索位条目并标注 explore=True。
+
+    探索位用于防止反馈闭环收敛死：每日把少量低于常规入选线的条目追加到
+    报告末尾，既给用户提供新信号，也为画像积累评估数据。无候选时优雅降级。
+    """
+
+    if slots <= 0:
+        return []
+    selected_ids = {item.id for item in selected}
+    leftovers = [item for item in pool if item.id not in selected_ids]
+    if not leftovers:
+        return []
+    picks = random.sample(leftovers, k=min(slots, len(leftovers)))
+    for item in picks:
+        item.explore = True
+    return picks
+
+
+async def _run_personal_sources(
+    settings: AppSettings,
+    topics: TopicsConfig,
+    *,
+    seen_keys: set[str],
+    global_item_ids: set[str],
+    since_delta: timedelta,
+    report_date_str: str,
+    on_progress: Callable[[str], None] | None = None,
+) -> None:
+    """为每位有 active 个人源的用户抓取并生成「为我推荐」个人条目。
+
+    个人条目只写入 user_edition_items（该用户个人视图），绝不进入全局日报；
+    任何环节失败仅记日志继续，整个通道绝不向外抛异常。
+    """
+
+    def _progress(message: str) -> None:
+        if on_progress is not None:
+            on_progress(message)
+
+    try:
+        db = settings.local_web_db_path
+        now_iso = utc_now().isoformat()
+        await localdb.mark_user_sources_expired(db, now_iso=now_iso)
+        rows = await localdb.list_active_user_sources(db, now_iso=now_iso)
+        if not rows:
+            return
+        by_user: dict[int, list[dict[str, object]]] = {}
+        for row in rows:
+            by_user.setdefault(row["user_id"], []).append(row)
+
+        processed_users = 0
+        total_items = 0
+        for user_id, user_rows in by_user.items():
+            try:
+                rss_sources = [
+                    RssSource(
+                        name=row["name"],
+                        url=row["url"],
+                        source_type=row["source_type"] or "rss",
+                        language=row["language"] or "en",
+                        weight=row["weight"],
+                    )
+                    for row in user_rows[: settings.personal_sources_per_user]
+                ]
+                fetch_result = await fetch_all_sources(
+                    topics.topics,
+                    rss_sources,
+                    since_delta=since_delta,
+                    per_topic_limit=max(10, settings.personal_items_per_user * 2),
+                    proxy=settings.http_proxy,
+                    contact_email=settings.contact_email,
+                    semantic_scholar_api_key=settings.semantic_scholar_api_key,
+                    timeout=settings.fetch_timeout,
+                )
+                # 用户明确订阅的源宁低勿缺：soft=True 不按 min_score 硬过滤，
+                # 只按分数取 top-N；同日全局已选条目不再重复进个人版。
+                candidates = score_and_dedupe(
+                    fetch_result.records,
+                    topics.topics,
+                    seen_keys,
+                    limit=settings.personal_items_per_user,
+                    soft=True,
+                    max_arxiv_ratio=1.0,
+                )
+                candidates = [
+                    item for item in candidates if item.id not in global_item_ids
+                ]
+                if not candidates:
+                    continue
+                try:
+                    candidates = await OpenAINewsOrchestrator(
+                        settings, topics
+                    ).analyze_items(candidates)
+                except Exception as exc:  # noqa: BLE001 - 分析失败保留未分析条目
+                    logger.warning(
+                        "personal analyze_items failed for user %s: %s", user_id, exc
+                    )
+                await localdb.replace_user_edition_items(
+                    db,
+                    report_date_str,
+                    user_id,
+                    [
+                        localdb.item_row_from_candidate(item) | {"rank": idx}
+                        for idx, item in enumerate(candidates)
+                    ],
+                )
+                processed_users += 1
+                total_items += len(candidates)
+            except Exception as exc:  # noqa: BLE001 - 单用户失败不影响其他用户
+                logger.warning(
+                    "personal sources channel failed for user %s: %s", user_id, exc
+                )
+        _progress(
+            f"个人订阅源通道完成：{processed_users}/{len(by_user)} 位用户，"
+            f"共 {total_items} 条个人条目"
+        )
+    except Exception as exc:  # noqa: BLE001 - 个人通道绝不外抛
+        logger.warning("personal sources channel failed: %s", exc)
+
+
 async def run_news_workflow(
     *,
     settings: AppSettings,
@@ -181,11 +308,13 @@ async def run_news_workflow(
             _progress(f"停止发布并保留上一正式版本:{exc}")
             raise
 
-    topic_names = {topic.id: topic.name for topic in topics.topics}
+    topic_names = {topic.id: topic.display_name for topic in topics.topics}
+    metadata["topic_names"] = topic_names
     generated_at = utc_now()
     brief_zh = ""
 
     run_ai = use_ai and not dry_run
+    explore_pool: list[CandidateItem] = []
     if run_ai:
         # 软预筛：保留关键词命中的边缘条目，交给 triage 智能体做语义判断。
         candidates = score_and_dedupe(
@@ -212,11 +341,13 @@ async def run_news_workflow(
         metadata["themes"] = result.themes
         metadata["selected_item_ids"] = result.selected_item_ids
         metadata["risk_flags"] = result.risk_flags
-        # 通过 jsonb metadata 传导给前端，无需 Supabase 迁移即可读取导读。
+        # 通过 metadata 传导给前端，网页/API 直接读取导读。
         if brief_zh:
             metadata["brief_zh"] = brief_zh
+        explore_pool = candidates
     else:
         # 严格路径（--no-ai / dry-run）：按 min_score 硬阈值确定最终报告。
+        # 该路径保持完全确定性，不追加探索位（探索位只挂在 AI 管线路径上）。
         items = score_and_dedupe(
             records,
             topics.topics,
@@ -229,12 +360,35 @@ async def run_news_workflow(
         metadata["items_selected"] = len(items)
         metadata["records_collected"] = len(records)
 
+    if run_ai and settings.web_explore_slots > 0:
+        explore_items = pick_explore_items(
+            explore_pool, items, slots=settings.web_explore_slots
+        )
+        if explore_items:
+            items = [*items, *explore_items]
+            metadata["explore_items"] = len(explore_items)
+            _progress(f"追加 {len(explore_items)} 条探索位条目（低于常规入选线）")
+
     arxiv_selected = sum(is_arxiv_source(item) for item in items)
     arxiv_target = arxiv_soft_cap_count(len(items), settings.max_arxiv_ratio)
     metadata["arxiv_items_selected"] = arxiv_selected
     metadata["arxiv_items_backfilled"] = max(0, arxiv_selected - arxiv_target)
     metadata["arxiv_ratio"] = round(arxiv_selected / len(items), 4) if items else 0.0
     metadata["max_arxiv_ratio_target"] = settings.max_arxiv_ratio
+
+    # 信源健康摘要：聚合全员 like/dislike 供开发者参考（不回流打分），
+    # 随 run.metadata 持久化到本地 JSON、storage 与业务库；失败仅记日志不阻断。
+    try:
+        source_health = await build_source_health_digest(settings.local_web_db_path)
+        metadata["source_health"] = source_health
+        hinted = sum(1 for entry in source_health if "hint" in entry)
+        _progress(
+            f"信源健康摘要已生成：{len(source_health)} 个信源，"
+            f"其中 {hinted} 个有差评/好评提示（仅供开发者参考）"
+        )
+    except Exception as exc:  # noqa: BLE001 - 摘要失败绝不阻断主流程
+        logger.warning("source health digest failed: %s", exc)
+        _progress(f"信源健康摘要生成失败（不影响主流程）：{exc}")
 
     markdown = render_report(
         generated_at=generated_at,
@@ -269,6 +423,41 @@ async def run_news_workflow(
     document_url = (
         stored_document_url if isinstance(stored_document_url, str) else None
     )
+    if not dry_run:
+        # 本地业务库是内网 web 栈的唯一数据底座，默认开启；失败与其他 sink
+        # 一样只记录错误并继续尝试其余 sink，最终汇总为非零退出。
+        sync_attempted = True
+        _progress("写入本地业务库…")
+        try:
+            await save_run_localdb(settings.local_web_db_path, report_date(run), run)
+            run.metadata["localdb"] = "synced"
+            run.metadata.pop("localdb_error", None)
+            _progress("本地业务库写入完成")
+        except LocalDbError as exc:
+            logger.warning("Local web database write failed (local copy saved): %s", exc)
+            run.metadata["localdb"] = "failed"
+            run.metadata["localdb_error"] = str(exc)
+            _progress(f"本地业务库写入失败（本地副本已保存）：{exc}")
+            sync_errors.append(
+                LocalDbError(f"Local web database write failed after local save: {exc}")
+            )
+    if (
+        not dry_run
+        and run_ai
+        and settings.personal_items_per_user > 0
+        and settings.personal_sources_per_user > 0
+    ):
+        # 个人订阅源通道：为每位用户生成「为我推荐」条目，只进个人视图；
+        # 任何失败都在内部吞掉，不影响全局日报与其余 sink。
+        await _run_personal_sources(
+            settings,
+            topics,
+            seen_keys=seen_keys,
+            global_item_ids={item.id for item in items},
+            since_delta=since_delta,
+            report_date_str=report_date(run),
+            on_progress=_progress,
+        )
     if not dry_run and settings.lark_wiki_enabled:
         sync_attempted = True
         _progress("发布 Markdown 到飞书知识库…")
@@ -337,6 +526,7 @@ async def run_news_workflow(
                     document_url=document_url,
                     identity=settings.lark_identity,
                     project_root=settings.project_root,
+                    topic_names=topic_names,
                     timezone_name=settings.lark_timezone,
                     timeout=settings.lark_timeout,
                 )
@@ -359,34 +549,14 @@ async def run_news_workflow(
                     LarkBaseError(f"Lark Base sync failed after local save: {exc}")
                 )
 
-    if not dry_run and settings.supabase_enabled:
-        sync_attempted = True
-        _progress("同步到 Supabase…")
-        try:
-            await save_run_supabase(
-                run,
-                base_url=settings.supabase_url,
-                service_role_key=settings.supabase_service_role_key,
-                timeout=settings.supabase_timeout,
-                extended=settings.supabase_extended_schema,
-            )
-            run.metadata["supabase"] = "synced"
-            run.metadata.pop("supabase_error", None)
-            _progress("Supabase 同步完成")
-        except (SupabaseError, httpx.HTTPError) as exc:
-            logger.warning("Supabase sync failed (local copy saved): %s", exc)
-            run.metadata["supabase_error"] = str(exc)
-            run.metadata["supabase"] = "failed"
-            _progress(f"Supabase 同步失败（本地副本已保存）：{exc}")
-            sync_errors.append(
-                exc
-                if isinstance(exc, SupabaseError)
-                else SupabaseError(f"Supabase sync failed after local save: {exc}")
-            )
-
     if sync_attempted:
         run = write_run_files(run, settings.output_dir)
         await save_run(settings.database_path, run)
+
+    if not dry_run:
+        # 反馈闭环维护：按需用 LLM 刷新用户画像文本。后台批处理，
+        # 失败仅记日志不阻断。
+        await maybe_update_profiles(settings, settings.local_web_db_path)
 
     if len(sync_errors) == 1:
         raise sync_errors[0]
@@ -403,6 +573,6 @@ def rerender_report_for_date(
     date: str,
 ) -> NewsRun:
     run = load_run_json(settings.output_dir, date)
-    topic_names = {topic.id: topic.name for topic in topics.topics}
+    topic_names = {topic.id: topic.display_name for topic in topics.topics}
     rerender_run(run, topic_names)
     return write_run_files(run, settings.output_dir)

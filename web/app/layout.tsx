@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
+import { UserProvider } from "@/lib/user";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -10,16 +12,38 @@ export const metadata: Metadata = {
   },
 };
 
+/* 科技感字体组合：拉丁字母/数字用 Space Grotesk（屏显标题感），数据/代码用
+   JetBrains Mono；中文始终回退系统栈保证内网稳定。next/font 构建期下载并自托管
+   到 out/，运行时无外链请求。CSS 变量注入 <html>，globals.css 的 font-sans /
+   font-display / font-mono / font-data 均引用它们。 */
+const spaceGrotesk = Space_Grotesk({
+  subsets: ["latin"],
+  variable: "--font-space-grotesk",
+  display: "swap",
+});
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-jetbrains-mono",
+  display: "swap",
+});
+
 // 阻塞执行，避免首屏主题闪烁；key/取值/解析规则需与 lib/theme.ts 保持一致。
-const THEME_INIT_SCRIPT = `(function(){try{var KEY="autonews.theme.v2";var s=localStorage.getItem(KEY);var pref=s==="light"||s==="dark"||s==="system"?s:"light";var dark=pref==="dark"||(pref==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);var root=document.documentElement;root.classList.toggle("dark",dark);root.style.colorScheme=dark?"dark":"light";}catch(e){}})();`;
+// 深色为主角主题：无本地偏好时默认 dark。
+const THEME_INIT_SCRIPT = `(function(){try{var KEY="autonews.theme.v2";var s=localStorage.getItem(KEY);var pref=s==="light"||s==="dark"||s==="system"?s:"dark";var dark=pref==="dark"||(pref==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);var root=document.documentElement;root.classList.toggle("dark",dark);root.style.colorScheme=dark?"dark":"light";}catch(e){}})();`;
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="zh-CN" suppressHydrationWarning>
+    <html
+      lang="zh-CN"
+      suppressHydrationWarning
+      className={`${spaceGrotesk.variable} ${jetbrainsMono.variable}`}
+    >
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
-      <body className="antialiased bg-canvas text-ink">{children}</body>
+      <body className="font-sans antialiased bg-canvas text-ink">
+        <UserProvider>{children}</UserProvider>
+      </body>
     </html>
   );
 }

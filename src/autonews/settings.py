@@ -7,7 +7,7 @@ import logging
 import os
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -20,7 +20,6 @@ from autonews.exceptions import ConfigError, MissingOpenAIConfig
 ENV_PERMISSION_POLICIES = {"off", "warn", "strict"}
 SENSITIVE_ENV_KEYS = {
     "OPENAI_API_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
 }
 
 logger = logging.getLogger(__name__)
@@ -45,11 +44,15 @@ class AppSettings(BaseSettings):
     database_path: Path = Field(default=Path(".runtime/autonews.sqlite3"))
     topics_path: Path = Field(default=Path("config/topics.yaml"))
     sources_path: Path = Field(default=Path("config/sources.yaml"))
-    supabase_url: str | None = None
-    supabase_service_role_key: str | None = None
-    supabase_timeout: float = Field(default=90.0, ge=1.0, le=600.0)
-    # 已对 Supabase 应用 supabase/schema.sql 的新增列后置 True，才写 brief_zh/key_points 等新列。
-    supabase_extended_schema: bool = False
+    # 本地业务库（网页/API 数据底座）：与用户反馈、画像、评论等同库。
+    local_web_db_path: Path = Field(default=Path(".runtime/autonews_web.sqlite3"))
+    web_static_dir: Path = Field(default=Path("web/out"))
+    # 每日追加到报告末尾的探索位条数（0 关闭）。
+    web_explore_slots: int = Field(default=2, ge=0, le=20)
+    # 个人订阅源通道：每位用户每日最多抓取的个人信息源数（0 关闭个人通道）。
+    personal_sources_per_user: int = Field(default=10, ge=0)
+    # 个人订阅源通道：每位用户每日「为我推荐」个人条目数（0 关闭个人通道）。
+    personal_items_per_user: int = Field(default=3, ge=0)
     lark_base_token: str | None = None
     lark_table_id: str | None = None
     lark_wiki_parent_url: str | None = None
@@ -60,7 +63,9 @@ class AppSettings(BaseSettings):
     # 多智能体管线调参（可用 .env 覆盖）
     fetch_timeout: float = Field(default=45.0, ge=1.0, le=300.0)
     enrich_timeout: float = Field(default=60.0, ge=1.0, le=600.0)
-    agent_timeout_multiplier: float = Field(default=2.0, ge=0.25, le=10.0)
+    agent_timeout_multiplier: float = Field(default=4.0, ge=0.25, le=10.0)
+    agent_max_tokens: int = Field(default=16_000, ge=1, le=1_048_576)
+    agent_reasoning_effort: Literal["low", "high", "max"] | None = None
     agent_concurrency: int = Field(default=6, ge=1, le=32)
     triage_cap: int = Field(default=60, ge=1, le=500)
     max_arxiv_ratio: float = Field(default=0.4, ge=0.0, le=1.0)
@@ -73,6 +78,8 @@ class AppSettings(BaseSettings):
         "database_path",
         "topics_path",
         "sources_path",
+        "local_web_db_path",
+        "web_static_dir",
         mode="after",
     )
     @classmethod
@@ -81,10 +88,6 @@ class AppSettings(BaseSettings):
         if root is None or value.is_absolute():
             return value
         return root / value
-
-    @property
-    def supabase_enabled(self) -> bool:
-        return bool(self.supabase_url and self.supabase_service_role_key)
 
     @property
     def lark_enabled(self) -> bool:
@@ -205,23 +208,6 @@ def _validate_openai_base_url(
     return candidate
 
 
-def _validate_supabase_url(value: str) -> str:
-    """Protect the service-role credential from cleartext transport."""
-
-    candidate = value.strip()
-    parsed = urlsplit(candidate)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ConfigError("SUPABASE_URL must be an absolute HTTP(S) URL.")
-    if parsed.username or parsed.password:
-        raise ConfigError("SUPABASE_URL must not contain embedded credentials.")
-    if parsed.scheme == "http" and not _is_explicit_loopback_host(parsed.hostname):
-        raise ConfigError(
-            "SUPABASE_URL must use HTTPS when SUPABASE_SERVICE_ROLE_KEY is configured; "
-            "plain HTTP is allowed only for an explicit loopback host."
-        )
-    return candidate
-
-
 def _check_env_file_permissions(
     env_path: Path,
     raw_env: dict[str, str],
@@ -275,10 +261,6 @@ def load_project_settings(
     base_url = raw_env.get("OPENAI_BASE_URL") or None
     if base_url:
         base_url = _validate_openai_base_url(base_url, warn_on_plain_http=True)
-    supabase_url = raw_env.get("SUPABASE_URL") or None
-    supabase_service_role_key = raw_env.get("SUPABASE_SERVICE_ROLE_KEY") or None
-    if supabase_url and supabase_service_role_key:
-        supabase_url = _validate_supabase_url(supabase_url)
     lark_base_token = (raw_env.get("AUTO_NEWS_LARK_BASE_TOKEN") or "").strip() or None
     lark_table_id = (raw_env.get("AUTO_NEWS_LARK_TABLE_ID") or "").strip() or None
     lark_wiki_parent_url = (
@@ -314,11 +296,17 @@ def load_project_settings(
         ),
         topics_path=Path(raw_env.get("AUTO_NEWS_TOPICS_PATH") or "config/topics.yaml"),
         sources_path=Path(raw_env.get("AUTO_NEWS_SOURCES_PATH") or "config/sources.yaml"),
-        supabase_url=supabase_url,
-        supabase_service_role_key=supabase_service_role_key,
-        supabase_timeout=float(raw_env.get("AUTO_NEWS_SUPABASE_TIMEOUT") or 90),
-        supabase_extended_schema=str(raw_env.get("AUTO_NEWS_SUPABASE_EXTENDED") or "").lower()
-        in {"1", "true", "yes"},
+        local_web_db_path=Path(
+            raw_env.get("AUTO_NEWS_LOCAL_WEB_DB") or ".runtime/autonews_web.sqlite3"
+        ),
+        web_static_dir=Path(raw_env.get("AUTO_NEWS_WEB_STATIC_DIR") or "web/out"),
+        web_explore_slots=int(raw_env.get("AUTO_NEWS_WEB_EXPLORE_SLOTS") or 2),
+        personal_sources_per_user=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_SOURCES_PER_USER") or 10
+        ),
+        personal_items_per_user=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_ITEMS_PER_USER") or 3
+        ),
         lark_base_token=lark_base_token,
         lark_table_id=lark_table_id,
         lark_wiki_parent_url=lark_wiki_parent_url,
@@ -329,7 +317,12 @@ def load_project_settings(
         fetch_timeout=float(raw_env.get("AUTO_NEWS_FETCH_TIMEOUT") or 45),
         enrich_timeout=float(raw_env.get("AUTO_NEWS_ENRICH_TIMEOUT") or 60),
         agent_timeout_multiplier=float(
-            raw_env.get("AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER") or 2.0
+            raw_env.get("AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER") or 4.0
+        ),
+        agent_max_tokens=int(raw_env.get("AUTO_NEWS_AGENT_MAX_TOKENS") or 16_000),
+        agent_reasoning_effort=(
+            (raw_env.get("AUTO_NEWS_AGENT_REASONING_EFFORT") or "").strip().lower()
+            or None
         ),
         agent_concurrency=int(raw_env.get("AUTO_NEWS_AGENT_CONCURRENCY") or 6),
         triage_cap=int(raw_env.get("AUTO_NEWS_TRIAGE_CAP") or 60),

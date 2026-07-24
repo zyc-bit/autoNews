@@ -13,10 +13,6 @@ class ConfigError(AutoNewsError):
     """Raised when project configuration is invalid."""
 
 
-class SupabaseError(AutoNewsError):
-    """Raised when mirroring a run into Supabase fails."""
-
-
 class LarkBaseError(AutoNewsError):
     """Raised when mirroring a run into a Lark Base table fails."""
 
@@ -27,3 +23,7 @@ class LarkWikiError(AutoNewsError):
 
 class PublicationGateError(AutoNewsError):
     """Raised when a run is too incomplete or unhealthy to publish."""
+
+
+class LocalDbError(AutoNewsError):
+    """Raised when persisting a run into the local web database fails."""

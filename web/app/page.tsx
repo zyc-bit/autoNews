@@ -1,28 +1,39 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { motion } from "framer-motion";
 import type { BriefRun, Item, ItemSummary } from "@/lib/types";
 import {
   DataQueryError,
   getSignal,
   getLatestBrief,
-  listSignalsByIds,
+  listFavoriteSignals,
   normalizeQueryError,
   queryErrorMessage,
+  type SignalSort,
 } from "@/lib/queries";
 import { BRIEF_ID } from "@/lib/brief";
+import { TOPICS, getTopicLabel } from "@/lib/topics";
+import { formatDate } from "@/lib/format";
 import { useLocalIdSet } from "@/lib/useLocalIdSet";
 import { usePagedSignals } from "@/lib/usePagedSignals";
+import { useUser } from "@/lib/user";
 import Sidebar, { type SidebarView } from "@/components/Sidebar";
 import SignalList from "@/components/SignalList";
 import SignalDetail from "@/components/SignalDetail";
 import BriefDetail from "@/components/BriefDetail";
+import SourceRequestDialog from "@/components/SourceRequestDialog";
+import NotificationCenter from "@/components/NotificationCenter";
+import ThemeToggle from "@/components/ThemeToggle";
+import UserMenu from "@/components/UserMenu";
 import Loading from "@/components/Loading";
 import EmptyState from "@/components/EmptyState";
 import DataError from "@/components/DataError";
 
 export default function Home() {
+  const { user, requestLogin, favorites, toggleFavorite, trackClick } = useUser();
   const [brief, setBrief] = useState<BriefRun | null>(null);
+  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [briefLoading, setBriefLoading] = useState(true);
   const [briefError, setBriefError] = useState<DataQueryError | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -33,7 +44,10 @@ export default function Home() {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [view, setView] = useState<SidebarView>("all");
   const [domainId, setDomainId] = useState<string | null>(null);
-  const paged = usePagedSignals(view === "domain" ? domainId : null);
+  // 默认「为我推荐」；未登录时服务端自动回退 global，SignalList 有对应的禁用+登录引导。
+  const [sortMode, setSortMode] = useState<SignalSort>("personal");
+  // 切换账号后列表按新身份重新拉取（my_feedback / isFavorite / personal 排序都与身份相关）。
+  const paged = usePagedSignals(view === "domain" ? domainId : null, sortMode, user?.id ?? null);
   const [starredSignals, setStarredSignals] = useState<ItemSummary[]>([]);
   const [starredLoading, setStarredLoading] = useState(false);
   const [starredError, setStarredError] = useState<DataQueryError | null>(null);
@@ -41,7 +55,6 @@ export default function Home() {
   // 已加载过的详情按 id 缓存，切回不重复请求。
   const detailCache = useRef(new Map<string, Item>());
   const { ids: readIds, add: markRead } = useLocalIdSet("autonews.read.v1");
-  const { ids: starredIds, toggle: toggleStar } = useLocalIdSet("autonews.starred.v1");
 
   const handleViewChange = (next: SidebarView) => {
     setView(next);
@@ -97,13 +110,20 @@ export default function Home() {
     else if (paged.signals.length > 0) setSelectedId(paged.signals[0].id);
   }, [selectedId, view, paged.loading, paged.signals, briefLoading, brief]);
 
-  // 收藏：按 id 直接查询，不受翻页窗口限制，收藏过的条目永远能在这里找到。
+  // 收藏：登录后走服务端列表（不受翻页窗口限制）；favorites 集合变化（收藏/取消）即刷新。
+  // 未登录清空并展示登录引导，不再回退 localStorage（旧本地收藏在首次登录时已合并上传）。
   useEffect(() => {
     if (view !== "starred") return;
+    if (!user) {
+      setStarredSignals([]);
+      setStarredLoading(false);
+      setStarredError(null);
+      return;
+    }
     let active = true;
     setStarredLoading(true);
     setStarredError(null);
-    listSignalsByIds([...starredIds])
+    listFavoriteSignals()
       .then((items) => {
         if (active) setStarredSignals(items);
       })
@@ -116,7 +136,22 @@ export default function Home() {
     return () => {
       active = false;
     };
-  }, [view, starredIds, starredRetry]);
+  }, [view, user, favorites, starredRetry]);
+
+  // 切换账号后详情缓存里的 my_feedback / isFavorite 属于旧身份，整体作废重拉。
+  const prevUserId = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const id = user?.id ?? null;
+    if (prevUserId.current === undefined) {
+      prevUserId.current = id;
+      return;
+    }
+    if (prevUserId.current !== id) {
+      prevUserId.current = id;
+      detailCache.current.clear();
+      setDetailRetry((value) => value + 1);
+    }
+  }, [user?.id]);
 
   // 选中后按需拉全字段（body_zh 等）；active 防止过期响应覆盖新选择。
   useEffect(() => {
@@ -199,6 +234,16 @@ export default function Home() {
     !brief;
   const fatalListError = listError && visibleSignals.length === 0 && !(view === "all" && brief);
 
+  // 指挥台顶栏的当前视图标题（领域视图取领域中文名）。
+  const viewTitle =
+    view === "all"
+      ? "全部信号"
+      : view === "starred"
+        ? "我的收藏"
+        : getTopicLabel(domainId ?? "") ?? "领域信号";
+  // 顶栏日期：当前时刻按固定北京日历日显示（formatDate 对完整时间戳做北京时间换算）。
+  const todayLabel = formatDate(new Date().toISOString());
+
   const content =
     initialLoading ? (
       <Loading />
@@ -211,7 +256,7 @@ export default function Home() {
     ) : (
       <div className="md:flex md:h-full md:min-h-0">
         {/* 列表栏：宽屏下最宽 680px（占视口 45% 以内，防止挤垮阅读区），滚动区域交给 SignalList 自身；
-            桌面态用 surface 与阅读区的 canvas 拉开层次。 */}
+            桌面态用 surface 面板与阅读区（透出作战室网格的 canvas）拉开层次。 */}
         <div
           className={
             mobileDetailOpen
@@ -227,7 +272,9 @@ export default function Home() {
             readIds={readIds}
             emptyHint={
               view === "starred"
-                ? "还没有收藏。在详情页点「☆ 收藏」即可加入。"
+                ? user
+                  ? "还没有收藏。在详情页点「☆ 收藏」即可加入。"
+                  : "登录后可使用收藏，并跨设备同步到你的账号。"
                 : view === "domain"
                   ? "该领域暂无历史条目。"
                   : undefined
@@ -242,14 +289,25 @@ export default function Home() {
             onRetry={retryList}
             briefError={view === "all" && briefError ? queryErrorMessage(briefError) : null}
             onRetryBrief={loadBrief}
+            sortMode={sortMode}
+            onSortModeChange={setSortMode}
+            onAddSource={() => {
+              // 订阅请求需登录：未登录先唤起昵称登录框。
+              if (!user) {
+                requestLogin();
+                return;
+              }
+              setSourceDialogOpen(true);
+            }}
+            onTrackClick={trackClick}
           />
         </div>
-        {/* 阅读区：自适应剩余宽度，min-w-0 防止长文本把列宽撑开。 */}
+        {/* 阅读区：自适应剩余宽度，min-w-0 防止长文本把列宽撑开；不设底色，透出全局氛围网格。 */}
         <div
           className={
             mobileDetailOpen
-              ? "block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:bg-canvas"
-              : "hidden md:block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:bg-canvas"
+              ? "block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden"
+              : "hidden md:block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden"
           }
         >
           <div className="border-b border-line bg-surface px-3 py-2 md:hidden">
@@ -269,8 +327,8 @@ export default function Home() {
               bodyLoading={selected != null && detailLoading}
               bodyError={detailError ? queryErrorMessage(detailError) : null}
               onRetry={() => setDetailRetry((value) => value + 1)}
-              starred={selected != null && starredIds.has(selected.id)}
-              onToggleStar={() => selected && toggleStar(selected.id)}
+              starred={selected != null && favorites.has(selected.id)}
+              onToggleStar={() => selected && toggleFavorite(selected.id)}
             />
           )}
         </div>
@@ -278,15 +336,106 @@ export default function Home() {
     );
 
   return (
-    <div className="min-h-screen bg-canvas text-ink md:flex md:h-screen md:min-h-0 md:overflow-hidden">
+    <div className="min-h-screen text-ink md:flex md:h-screen md:min-h-0 md:overflow-hidden">
       <Sidebar
         view={view}
         onViewChange={handleViewChange}
-        starredCount={starredIds.size}
+        starredCount={favorites.size}
         activeDomain={domainId}
         onDomainSelect={handleDomainSelect}
       />
-      <main className="min-w-0 bg-canvas md:flex-1 md:overflow-hidden">{content}</main>
+      <div className="min-w-0 md:flex md:flex-1 md:flex-col md:overflow-hidden">
+        {/* 移动端顶栏：品牌 + 通知/主题/账号 + 视图切换 tabs（吸顶）。 */}
+        <header className="sticky top-0 z-30 border-b border-line bg-surface/85 px-3 py-2 backdrop-blur md:hidden">
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <div className="flex shrink-0 items-center gap-2 text-base font-semibold tracking-tight">
+              <span className="size-2.5 rounded-[4px] bg-gradient-brand" aria-hidden="true" />
+              <span>
+                <span className="text-ink">auto</span>
+                <span className="text-gradient">News</span>
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <NotificationCenter onOpenItem={handleSelect} />
+              <ThemeToggle />
+              <UserMenu compact />
+            </div>
+          </div>
+          <nav
+            className="mt-2 grid grid-cols-[minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.5fr)] gap-1"
+            aria-label="主导航"
+          >
+            <button
+              type="button"
+              className={mobileTabCls(view === "all")}
+              onClick={() => handleViewChange("all")}
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              className={mobileTabCls(view === "starred")}
+              onClick={() => handleViewChange("starred")}
+            >
+              收藏 {favorites.size > 0 ? favorites.size : ""}
+            </button>
+            <label className="min-w-0">
+              <span className="sr-only">选择领域</span>
+              <select
+                aria-label="选择领域"
+                value={view === "domain" ? (domainId ?? "") : ""}
+                onChange={(event) => {
+                  if (event.target.value) handleDomainSelect(event.target.value);
+                }}
+                className={`h-10 w-full min-w-0 rounded-[10px] border-0 px-2 text-sm font-medium outline-none ring-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+                  view === "domain" ? "bg-brand-soft text-brand-ink" : "bg-transparent text-ink-2"
+                }`}
+              >
+                <option value="">领域</option>
+                {TOPICS.map((topic) => (
+                  <option key={topic.id} value={topic.id}>
+                    {topic.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </nav>
+        </header>
+
+        {/* 桌面端指挥台状态栏：运行状态灯 + 当前视图 + 日期/监测概览，右侧通知/主题/账号。 */}
+        <motion.header
+          initial={{ opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+          className="hidden h-14 shrink-0 items-center gap-3 border-b border-line bg-surface/70 px-4 backdrop-blur md:flex"
+        >
+          <span
+            aria-hidden="true"
+            className="size-1.5 shrink-0 rounded-full bg-success animate-blink"
+          />
+          <div className="flex min-w-0 items-baseline gap-2.5">
+            <h1 className="truncate text-sm font-semibold text-ink">{viewTitle}</h1>
+            <span className="hidden shrink-0 font-data text-[11px] text-ink-3 lg:inline">
+              {todayLabel} · 监测 {TOPICS.length} 个领域
+            </span>
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <NotificationCenter onOpenItem={handleSelect} />
+            <ThemeToggle />
+            <UserMenu compact />
+          </div>
+        </motion.header>
+
+        <main className="min-h-0 min-w-0 md:flex-1 md:overflow-hidden">{content}</main>
+      </div>
+      <SourceRequestDialog open={sourceDialogOpen} onClose={() => setSourceDialogOpen(false)} />
     </div>
   );
+}
+
+/** 移动端 tabs：激活项 brand-soft 底 + brand-ink 字。 */
+function mobileTabCls(active: boolean) {
+  return `min-h-10 rounded-[10px] px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+    active ? "bg-brand-soft text-brand-ink" : "text-ink-2 hover:bg-surface-2"
+  }`;
 }

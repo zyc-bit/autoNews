@@ -82,6 +82,8 @@ class CandidateItem(BaseModel):
     # 由 analyst 智能体产出：要点与证据置信度（高/中/低）。
     key_points: list[str] = Field(default_factory=list)
     analysis_confidence: str | None = None
+    # 探索位：低于常规入选阈值、为防反馈收敛而随机追加的条目。
+    explore: bool = False
 
 
 class ReportPaths(BaseModel):

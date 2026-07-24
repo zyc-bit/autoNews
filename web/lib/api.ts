@@ -1,0 +1,290 @@
+// 内网后端 /api 的统一访问层。
+// - 默认同源（空前缀）：浏览器请求同源 /api/*，由后端 FastAPI 托管静态产物并提供接口。
+// - NEXT_PUBLIC_API_BASE 仅在前后端分离时（如本地 next dev 连远端后端）覆盖前缀，
+//   是构建期内联的环境变量，内网部署留空即可。
+// - 全部请求带 credentials: "same-origin"，身份靠 HttpOnly cookie（autonews_token）。
+//
+// 本文件的 DTO 类型与后端 API 契约逐字段对齐（camelCase），字段名改动必须与后端同步。
+
+const API_BASE = (process.env.NEXT_PUBLIC_API_BASE ?? "").replace(/\/+$/, "");
+
+/** HTTP 层错误：status=0 表示网络层失败（请求根本没发出去/无响应）。 */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export function isApiError(error: unknown, status?: number): error is ApiError {
+  return error instanceof ApiError && (status === undefined || error.status === status);
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method,
+      credentials: "same-origin",
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (cause) {
+    throw new ApiError(0, "无法连接后端服务", { cause });
+  }
+  if (!res.ok) {
+    // FastAPI 的错误体一般是 {detail: string}；取不到就用状态码兜底。
+    let detail = "";
+    try {
+      const data: unknown = await res.json();
+      if (typeof data === "object" && data !== null) {
+        const d = (data as Record<string, unknown>).detail;
+        if (typeof d === "string") detail = d;
+      }
+    } catch {
+      // 非 JSON 错误体，忽略
+    }
+    throw new ApiError(res.status, detail || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+// ---------- 契约 DTO（与后端字段名完全一致） ----------
+
+export type ApiUser = { id: string; nickname: string; createdAt: string };
+export type ApiUserStats = { feedbackCount: number; favoriteCount: number };
+export type ApiMeResponse = { user: ApiUser; stats: ApiUserStats };
+
+export type ApiBriefLatest = {
+  reportDate: string;
+  runId: string;
+  generatedAt: string;
+  briefZh: string | null;
+  summaryMarkdown: string | null;
+  metadata: Record<string, unknown> | null;
+};
+
+export type ApiSignalSummary = {
+  id: string;
+  title: string;
+  titleZh: string | null;
+  summaryZh: string | null;
+  url: string;
+  source: string | null;
+  sourceType: string | null;
+  publishedAt: string | null;
+  category: string | null;
+  topicIds: string[] | null;
+  totalScore: number | null;
+  rank: number | null;
+  reportDate: string;
+  keyPoints: string[] | null;
+  explore: boolean;
+  likeCount: number;
+  dislikeCount: number;
+  favoriteCount: number;
+  /** 该条目的评论总数（含回复）。 */
+  commentCount: number;
+  myFeedback: string[];
+  isFavorite: boolean;
+  /** 该条目来自本人订阅源（仅 sort=personal 列表里可能出现）。 */
+  personal: boolean;
+};
+
+export type ApiComment = {
+  /** 评论 id（后端 SQLite 自增主键，JSON number）。 */
+  id: number;
+  nickname: string;
+  body: string;
+  createdAt: string;
+  /** 父评论 id（与 id 同型）；顶层评论为 null。 */
+  parentId: number | null;
+  /** 被回复者昵称；顶层评论为 null。 */
+  replyToNickname: string | null;
+};
+
+/** 站内通知（目前只有 comment_reply 一种：有人回复了我的评论）。 */
+export type ApiNotification = {
+  id: number;
+  type: "comment_reply";
+  itemId: string;
+  itemTitle: string | null;
+  /** 触发通知的人（回复者）昵称。 */
+  fromNickname: string;
+  /** 回复正文摘要（截取开头）。 */
+  excerpt: string;
+  /** 触发通知的那条回复评论 id。 */
+  commentId: number;
+  createdAt: string;
+  /** 未读为 null；已读为读取时刻。 */
+  readAt: string | null;
+};
+
+export type ApiSignalDetail = ApiSignalSummary & {
+  bodyZh: string | null;
+  authors: string[] | null;
+  doi: string | null;
+  arxivId: string | null;
+  evidenceUrls: string[] | null;
+  reasons: string[] | null;
+  riskFlags: string[] | null;
+  analysisConfidence: number | null;
+  score: Record<string, number> | null;
+  comments: ApiComment[];
+};
+
+export type ApiProfile = {
+  nickname: string;
+  profileText: string | null;
+  topicWeights: { topicId: string; weight: number; n: number }[];
+  stats: {
+    feedbackCount: number;
+    likeCount: number;
+    dislikeCount: number;
+    clickCount: number;
+    favoriteCount: number;
+  };
+  recentFeedback: { itemId: string; title: string; signal: string; createdAt: string }[];
+};
+
+/** 用户提交的信息源订阅请求（kind 与后端枚举一致）。 */
+export type ApiSourceRequest = {
+  id: number;
+  kind: "wechat" | "site" | "conference" | "topic" | "other";
+  name: string;
+  url: string | null;
+  note: string | null;
+  duration: "long" | "temp";
+  status: "pending" | "resolved" | "rejected";
+  reply: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+};
+
+/** 已入本人信息源的订阅条目（只影响本人的「为我推荐」）。 */
+export type ApiUserSource = {
+  id: number;
+  name: string;
+  url: string;
+  sourceType: string;
+  language: string;
+  status: "active" | "failed" | "expired" | "removed";
+  expiresAt: string | null;
+  createdAt: string;
+};
+
+// ---------- 端点 ----------
+
+/** 昵称登录（同昵称幂等；服务端种下 HttpOnly cookie）。 */
+export function login(nickname: string): Promise<ApiMeResponse> {
+  return request("POST", "/api/users", { nickname });
+}
+
+/** 当前身份；未登录抛 ApiError(401)。 */
+export function getMe(): Promise<ApiMeResponse> {
+  return request("GET", "/api/me");
+}
+
+/** 最新日报；无数据抛 ApiError(404)。 */
+export function getLatestBrief(): Promise<ApiBriefLatest> {
+  return request("GET", "/api/brief/latest");
+}
+
+export function listSignals(params: URLSearchParams): Promise<{ items: ApiSignalSummary[]; nextCursor: string | null }> {
+  return request("GET", `/api/signals?${params.toString()}`);
+}
+
+/** 条目详情（含正文与评论）；不存在抛 ApiError(404)。 */
+export function getSignal(id: string): Promise<ApiSignalDetail> {
+  return request("GET", `/api/signals/${encodeURIComponent(id)}`);
+}
+
+/** 👍/👎 反馈；like/dislike 互斥由服务端处理。需登录。 */
+export function postFeedback(
+  itemId: string,
+  signal: "like" | "dislike",
+  on: boolean,
+): Promise<{ ok: boolean; myFeedback: string[] }> {
+  return request("POST", "/api/feedback", { itemId, signal, on });
+}
+
+/**
+ * 记录原文点击（弱反馈信号）。fire-and-forget：keepalive 保证跳转途中也能发出，
+ * 失败静默吞掉——点击追踪绝不应该影响阅读动线。
+ */
+export function trackClick(itemId: string): void {
+  fetch(`${API_BASE}/api/click`, {
+    method: "POST",
+    credentials: "same-origin",
+    keepalive: true,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ itemId }),
+  }).catch(() => {});
+}
+
+/** 我的收藏列表。需登录。 */
+export function listFavorites(): Promise<{ items: ApiSignalSummary[] }> {
+  return request("GET", "/api/favorites");
+}
+
+/** 收藏/取消收藏。需登录。 */
+export function setFavorite(itemId: string, on: boolean): Promise<{ ok: boolean; isFavorite: boolean }> {
+  return request("POST", "/api/favorites", { itemId, on });
+}
+
+export function listComments(itemId: string): Promise<{ comments: ApiComment[] }> {
+  return request("GET", `/api/comments?itemId=${encodeURIComponent(itemId)}`);
+}
+
+/** 发表评论；parentId 传入时回复同条目下的指定评论（评论 id 为 number）。需登录。 */
+export function postComment(
+  itemId: string,
+  body: string,
+  parentId?: number | null,
+): Promise<{ comment: ApiComment }> {
+  return request("POST", "/api/comments", { itemId, body, parentId: parentId ?? null });
+}
+
+/** 我的站内通知（最新在前，最多 50 条）与未读数。需登录。 */
+export function listNotifications(): Promise<{ notifications: ApiNotification[]; unreadCount: number }> {
+  return request("GET", "/api/notifications");
+}
+
+/** 通知标已读；不传 ids 表示全部标已读。需登录。 */
+export function markNotificationsRead(ids?: number[]): Promise<{ ok: boolean }> {
+  return request("POST", "/api/notifications/read", { ids: ids ?? null });
+}
+
+/** 个人画像；未登录抛 ApiError(401)。 */
+export function getMyProfile(): Promise<ApiProfile> {
+  return request("GET", "/api/profile/me");
+}
+
+/** 提交信息源订阅请求；未登录抛 ApiError(401)。 */
+export function postSourceRequest(body: {
+  kind: ApiSourceRequest["kind"];
+  name: string;
+  url?: string;
+  note?: string;
+  duration: ApiSourceRequest["duration"];
+}): Promise<{ request: ApiSourceRequest }> {
+  return request("POST", "/api/source-requests", body);
+}
+
+/** 我的订阅请求记录（最新在前）。需登录。 */
+export function listMySourceRequests(): Promise<{ requests: ApiSourceRequest[] }> {
+  return request("GET", "/api/source-requests/mine");
+}
+
+/** 我的个人订阅源列表。需登录。 */
+export function listMySources(): Promise<{ sources: ApiUserSource[] }> {
+  return request("GET", "/api/sources/mine");
+}
+
+/** 移除我的某个订阅源；不存在抛 ApiError(404)。需登录。 */
+export function deleteMySource(id: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/sources/mine/${id}`);
+}

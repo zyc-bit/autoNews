@@ -3,25 +3,61 @@
 /* dark: 变体改为由 .dark class 驱动（而非 prefers-color-scheme），配合手动主题切换。 */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ==========================================================================
+   autoNews 设计系统 ·「Mission Control / 深空情报枢纽」
+   - 深色为主角主题：深空蓝黑底 + 青（brand）/ 紫（accent）霓虹辉光
+   - 浅色为协调副主题：冷调纸面 + 淡青
+   - 所有语义 token 名称保持稳定，业务组件只引用语义类（bg-canvas/text-ink/…）
+   ========================================================================== */
+
 :root {
-  /* 设计令牌 · 浅色主题：冷白纸感分层 */
-  --canvas: #f6f7f9;
+  /* 设计令牌 · 浅色主题：冷调纸面分层 */
+  --canvas: #edf1f7;
   --surface: #ffffff;
-  --surface-2: #eef1f5;
-  --ink: #16213a;
-  --ink-2: #5b6b84;
-  --ink-3: #94a3b8;
-  --line: #e3e8ef;
-  --line-2: #d3dae4;
-  --brand: #4f46e5;
-  --brand-ink: #4338ca;
-  --brand-soft: #eef0fe;
-  --cat-research: #0369a1;
-  --cat-product: #6d28d9;
+  --surface-2: #e6ecf5;
+  --ink: #0b1424;
+  --ink-2: #48556e;
+  --ink-3: #8090a8;
+  --line: #dfe6f0;
+  --line-2: #c8d4e4;
+  --brand: #0891b2;
+  --brand-ink: #0e7490;
+  --brand-soft: #dcf5fc;
+  --accent: #7c3aed;
+  --gold: #d97706;
+  --success: #059669;
+  --danger: #dc2626;
+  --cat-research: #0284c7;
+  --cat-product: #7c3aed;
   --cat-opinion: #b45309;
-  --cat-policy: #be123c;
-  --cat-industry: #0e7490;
+  --cat-policy: #e11d48;
+  --cat-industry: #0d9488;
   --cat-neutral: #64748b;
+
+  /* 品牌渐变：青 → 紫，只用于 logo、「为我推荐」、快报头图条等关键品牌时刻，禁止滥用 */
+  --gradient-brand: linear-gradient(135deg, var(--brand), var(--accent));
+
+  /* 圆角 */
+  --radius-card: 14px;
+  --radius-pop: 16px;
+  --radius-chip: 999px;
+
+  /* 阴影：浅色靠柔和投影分层 */
+  --shadow-card: 0 1px 2px rgb(11 20 36 / 0.05), 0 10px 30px -12px rgb(11 20 36 / 0.14);
+  --shadow-pop: 0 4px 12px rgb(11 20 36 / 0.07), 0 24px 64px -20px rgb(11 20 36 / 0.24);
+
+  /* 动效令牌：micro 交互 150ms / 常规 180ms / 入场编排 320ms；
+     ease-standard 用于状态切换，ease-emphasized（easeOutExpo 系）用于入场 */
+  --duration-fast: 150ms;
+  --duration-standard: 180ms;
+  --duration-slow: 320ms;
+  --ease-standard: cubic-bezier(0.2, 0.6, 0.2, 1);
+  --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 全局氛围层（body::before 消费）：浅色下更克制 */
+  --ambient-grid: color-mix(in srgb, var(--line-2) 20%, transparent);
+  --ambient-glow-brand: color-mix(in srgb, var(--brand) 7%, transparent);
+  --ambient-glow-accent: color-mix(in srgb, var(--accent) 6%, transparent);
 
   /* 兼容旧变量名，防止遗漏引用 */
   --background: var(--canvas);
@@ -29,30 +65,44 @@
 }
 
 :root.dark {
-  /* 设计令牌 · 深色主题：深蓝黑 elevation 分层，非纯黑 */
-  --canvas: #0a0e1a;
-  --surface: #111726;
-  --surface-2: #1a2336;
-  --ink: #e7ecf5;
-  --ink-2: #9fadc4;
-  --ink-3: #64748b;
-  --line: #202a40;
-  --line-2: #2c3852;
-  --brand: #818cf8;
-  --brand-ink: #a5b4fc;
-  --brand-soft: #1e2340;
+  /* 设计令牌 · 深色主题（主角）：深空蓝黑 elevation 分层 + 青/紫霓虹 */
+  --canvas: #05070e;
+  --surface: #0a1020;
+  --surface-2: #121b31;
+  --ink: #e7eefb;
+  --ink-2: #93a4c0;
+  --ink-3: #5d6e8a;
+  --line: #1a2540;
+  --line-2: #2b3d61;
+  --brand: #22d3ee;
+  --brand-ink: #67e8f9;
+  --brand-soft: #0c2333;
+  --accent: #a78bfa;
+  --gold: #fbbf24;
+  --success: #34d399;
+  --danger: #fb7185;
   --cat-research: #38bdf8;
   --cat-product: #a78bfa;
   --cat-opinion: #fbbf24;
   --cat-policy: #fb7185;
-  --cat-industry: #22d3ee;
+  --cat-industry: #2dd4bf;
   --cat-neutral: #94a3b8;
+
+  /* 深色阴影：近黑深影，拉开 surface 层级（霓虹辉光请用 glow-* 工具类，不要滥用阴影） */
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.5), 0 12px 32px -16px rgb(1 5 16 / 0.8);
+  --shadow-pop: 0 2px 6px rgb(0 0 0 / 0.5), 0 24px 64px -20px rgb(1 5 16 / 0.9);
+
+  /* 全局氛围层：深色下网格与辉光更明显，构成「作战室底板」 */
+  --ambient-grid: color-mix(in srgb, var(--line-2) 32%, transparent);
+  --ambient-glow-brand: color-mix(in srgb, var(--brand) 13%, transparent);
+  --ambient-glow-accent: color-mix(in srgb, var(--accent) 11%, transparent);
 
   --background: var(--canvas);
   --foreground: var(--ink);
 }
 
-/* 把运行时 CSS 变量映射为 Tailwind utility：bg-canvas / text-ink / border-line 等。 */
+/* 把运行时 CSS 变量映射为 Tailwind utility：bg-canvas / text-ink / border-line 等。
+   用 @theme inline + var() 引用，深浅主题切换时无需重新生成 CSS。 */
 @theme inline {
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
@@ -65,6 +115,10 @@
   --color-brand: var(--brand);
   --color-brand-ink: var(--brand-ink);
   --color-brand-soft: var(--brand-soft);
+  --color-accent: var(--accent);
+  --color-gold: var(--gold);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
   --color-cat-research: var(--cat-research);
   --color-cat-product: var(--cat-product);
   --color-cat-opinion: var(--cat-opinion);
@@ -72,15 +126,242 @@
   --color-cat-industry: var(--cat-industry);
   --color-cat-neutral: var(--cat-neutral);
 
-  /* 浅色卡片阴影；深色主题不用阴影，靠 surface 分层 + 边框区分层级 */
-  --shadow-card: 0 1px 2px rgb(22 33 58 / 0.04), 0 4px 16px rgb(22 33 58 / 0.05);
+  /* 品牌渐变 → bg-gradient-brand */
+  --background-image-gradient-brand: var(--gradient-brand);
+
+  /* 圆角 → rounded-card / rounded-pop / rounded-chip */
+  --radius-card: var(--radius-card);
+  --radius-pop: var(--radius-pop);
+  --radius-chip: var(--radius-chip);
+
+  /* 阴影 → shadow-card / shadow-pop */
+  --shadow-card: var(--shadow-card);
+  --shadow-pop: var(--shadow-pop);
+
+  /* 字体 → font-sans（正文默认）/ font-display（大标题/品牌时刻）/ font-mono（数据）；
+     --font-space-grotesk 与 --font-jetbrains-mono 由 next/font 在 <html> 上注入，
+     中文始终回退系统栈，保证内网环境稳定。 */
+  --font-sans:
+    var(--font-space-grotesk), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC",
+    "WenQuanYi Micro Hei", sans-serif;
+  --font-display:
+    var(--font-space-grotesk), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono:
+    var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", monospace;
+
+  /* 缓动 → ease-standard / ease-emphasized */
+  --ease-standard: var(--ease-standard);
+  --ease-emphasized: var(--ease-emphasized);
+
+  /* 动画 → animate-shimmer（骨架脉动）/ animate-scan（扫描光束）/
+     animate-aurora（极光漂移）/ animate-blink（状态闪烁） */
+  --animate-shimmer: shimmer 1.8s var(--ease-standard) infinite;
+  --animate-scan: scan 2.8s linear infinite;
+  --animate-aurora: aurora 16s ease-in-out infinite alternate;
+  --animate-blink: blink 1.6s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* 扫描光束：配合 background-size 拉高的渐变带，从上向下扫过容器（见 scan-beam） */
+@keyframes scan {
+  from {
+    background-position: 50% 200%;
+  }
+  to {
+    background-position: 50% -100%;
+  }
+}
+
+/* 极光漂移：用于大面积径向辉光容器的缓慢位移（transform 合成层，开销低） */
+@keyframes aurora {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(2%, -3%, 0) scale(1.06);
+  }
+  100% {
+    transform: translate3d(-2%, 2%, 0) scale(1);
+  }
+}
+
+/* 状态闪烁：在线/录制指示灯等 */
+@keyframes blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+/* ==========================================================================
+   工具层 · Mission Control 质感（业务组件直接组合使用）
+   ========================================================================== */
+
+/* 玻璃拟态面板：半透明 surface + 背景模糊 + 细腻描边。
+   适合顶栏、悬浮面板、弹层、侧栏。叠加 rounded-* / shadow-* 使用。 */
+@utility panel-glass {
+  background: color-mix(in srgb, var(--surface) 68%, transparent);
+  backdrop-filter: blur(16px) saturate(1.5);
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  border: 1px solid color-mix(in srgb, var(--line-2) 55%, transparent);
+}
+
+/* 渐变描边卡片：青 → 紫霓虹描边 + 近实心底。适合头版卡片、重点面板。
+   需自行叠加 rounded-card / rounded-pop，描边会跟随圆角。 */
+@utility card-holo {
+  border: 1px solid transparent;
+  background:
+    linear-gradient(
+        color-mix(in srgb, var(--surface) 92%, transparent),
+        color-mix(in srgb, var(--surface) 92%, transparent)
+      )
+      padding-box,
+    linear-gradient(
+        135deg,
+        color-mix(in srgb, var(--brand) 55%, transparent),
+        color-mix(in srgb, var(--accent) 45%, transparent) 55%,
+        color-mix(in srgb, var(--brand) 25%, transparent)
+      )
+      border-box;
+}
+
+/* 盒辉光：霓虹外发光，用于激活态、重点卡片、主按钮。可叠加 hover: 变体。 */
+@utility glow-brand {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--brand) 45%, transparent),
+    0 0 18px -2px color-mix(in srgb, var(--brand) 50%, transparent),
+    0 0 48px -10px color-mix(in srgb, var(--brand) 35%, transparent);
+}
+@utility glow-accent {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent),
+    0 0 18px -2px color-mix(in srgb, var(--accent) 50%, transparent),
+    0 0 48px -10px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+@utility glow-success {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--success) 45%, transparent),
+    0 0 18px -2px color-mix(in srgb, var(--success) 50%, transparent),
+    0 0 48px -10px color-mix(in srgb, var(--success) 35%, transparent);
+}
+@utility glow-danger {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--danger) 45%, transparent),
+    0 0 18px -2px color-mix(in srgb, var(--danger) 50%, transparent),
+    0 0 48px -10px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+/* 文字辉光：跟随 currentColor，与 text-brand / text-accent / text-danger 等组合使用。 */
+@utility text-glow {
+  text-shadow:
+    0 0 12px color-mix(in srgb, currentColor 55%, transparent),
+    0 0 36px color-mix(in srgb, currentColor 25%, transparent);
+}
+
+/* 渐变文字：品牌青 → 紫。仅用于大标题/品牌时刻，正文禁止。 */
+@utility text-gradient {
+  background-image: var(--gradient-brand);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* 细腻网格背景：44px 作战室网格，用于面板/区块底层。 */
+@utility bg-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--line-2) 40%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--line-2) 40%, transparent) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+/* 网格 + 顶部径向淡出遮罩：用于英雄区/空态等需要边缘消融的场景。 */
+@utility bg-grid-fade {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--line-2) 40%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--line-2) 40%, transparent) 1px, transparent 1px);
+  background-size: 44px 44px;
+  -webkit-mask-image: radial-gradient(ellipse 90% 75% at 50% 0%, black 30%, transparent 75%);
+  mask-image: radial-gradient(ellipse 90% 75% at 50% 0%, black 30%, transparent 75%);
+}
+
+/* 极光辉光背景：青/紫径向光斑，用于英雄区、头版卡片底层。可叠加 animate-aurora 缓慢漂移。 */
+@utility bg-aurora {
+  background-image:
+    radial-gradient(ellipse 55% 45% at 12% -5%, color-mix(in srgb, var(--brand) 16%, transparent), transparent 70%),
+    radial-gradient(ellipse 45% 40% at 88% 5%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%),
+    radial-gradient(ellipse 65% 55% at 50% 110%, color-mix(in srgb, var(--brand) 9%, transparent), transparent 70%);
+}
+
+/* 扫描线纹理：CRT/数据终端质感，低透明度，仅用于小面积装饰（表头条、状态面板）。 */
+@utility bg-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--ink) 5%, transparent) 0 1px,
+    transparent 1px 3px
+  );
+}
+
+/* 扫描光束覆盖层：一条品牌色光带循环从上向下扫过。绝对定位铺满
+   overflow-hidden 的容器（relative + pointer-events-none）即可。 */
+@utility scan-beam {
+  background-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--brand) 10%, transparent) 44%,
+    color-mix(in srgb, var(--brand) 22%, transparent) 50%,
+    color-mix(in srgb, var(--brand) 10%, transparent) 56%,
+    transparent 100%
+  );
+  background-size: 100% 250%;
+  background-repeat: no-repeat;
+  animation: scan 2.8s linear infinite;
+}
+
+/* 数据感文字：等宽 + 表格数字 + 微字距，用于分数、时间戳、坐标、快捷键等。 */
+@utility font-data {
+  font-family:
+    var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+/* 尊重减少动态偏好：全局禁用 CSS 动画与过渡（framer-motion 组件内用 useReducedMotion 适配） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 body {
   background: var(--canvas);
   color: var(--ink);
-  /* 显式中文字体栈：避免 Linux/Windows 上回退到观感很差的默认字体 */
+  /* 阅读产品基调：15px 正文 + 宽松行高；rem 布局不受影响 */
+  font-size: 15px;
+  line-height: 1.6;
+  /* 拉丁/数字走 Space Grotesk（科技感），中文显式系统栈保证内网稳定 */
   font-family:
+    var(--font-space-grotesk),
     ui-sans-serif,
     system-ui,
     -apple-system,
@@ -93,6 +374,24 @@ body {
     "Source Han Sans SC",
     "WenQuanYi Micro Hei",
     sans-serif;
+}
+
+/* 全局氛围层：固定网格 + 青/紫径向辉光，构成「作战室底板」。
+   静态背景（无 JS、无滚动重绘、无动画），透明度由 --ambient-* 令牌按主题调节；
+   位于所有内容之下，面板覆盖处自然隐藏。 */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(ellipse 60% 45% at 12% -10%, var(--ambient-glow-brand), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 88% -5%, var(--ambient-glow-accent), transparent 70%),
+    radial-gradient(ellipse 70% 55% at 50% 115%, var(--ambient-glow-brand), transparent 75%),
+    linear-gradient(to right, var(--ambient-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--ambient-grid) 1px, transparent 1px);
+  background-size: auto, auto, auto, 44px 44px, 44px 44px;
 }
 
 /* 选中文本：品牌浅底 + 品牌文字色，两主题共用同一组令牌自动适配 */

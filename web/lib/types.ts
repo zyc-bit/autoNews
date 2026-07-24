@@ -1,4 +1,5 @@
-// 与 supabase/schema.sql 的 runs / items 表对应的前端类型。
+// 前端视图模型：字段名保持 snake_case（组件不感知后端 camelCase 契约，
+// 由 lib/queries.ts 在边界处做映射）。字段集合与后端 /api 契约对齐。
 
 export type Score = {
   relevance?: number;
@@ -8,12 +9,37 @@ export type Score = {
   total?: number;
 };
 
+export type FeedbackSignal = "like" | "dislike";
+
+export type ItemComment = {
+  id: number; // 后端自增主键
+  nickname: string;
+  body: string;
+  created_at: string; // 精确时刻（ISO）：按北京时间显示
+  // 契约始终返回（顶层评论为 null）；可选是因为组件手工构造评论对象时允许缺省
+  parent_id?: number | null; // 父评论 id；顶层评论为 null
+  reply_to_nickname?: string | null; // 被回复者昵称；顶层评论为 null
+};
+
+/** 站内通知（有人回复了我的评论）。 */
+export type Notification = {
+  id: number;
+  type: "comment_reply";
+  item_id: string;
+  item_title: string | null;
+  from_nickname: string; // 回复者昵称
+  excerpt: string; // 回复正文摘要
+  comment_id: number; // 触发通知的回复评论 id
+  created_at: string; // 精确时刻（ISO）
+  read_at: string | null; // 未读为 null
+};
+
 export type Item = {
   id: string;
-  report_date: string; // 纯日历日 YYYY-MM-DD（date）：显示用 formatDate，不做时区偏移
+  report_date: string; // 纯日历日 YYYY-MM-DD：显示用 formatDate，不做时区偏移
   rank: number | null;
   title: string;
-  summary: string | null;
+  summary: string | null; // 契约未提供英文摘要，保留字段恒为 null（中英切换按钮的兼容判断用）
   title_zh: string | null;
   summary_zh: string | null;
   category: string | null;
@@ -21,7 +47,7 @@ export type Item = {
   url: string;
   source: string | null;
   source_type: string | null;
-  published_at: string | null; // 精确时刻（timestamptz，带偏移）：按北京时间显示
+  published_at: string | null; // 精确时刻（带偏移）：按北京时间显示
   authors: string[] | null;
   doi: string | null;
   arxiv_id: string | null;
@@ -31,34 +57,60 @@ export type Item = {
   risk_flags: string[] | null;
   score: Score | null;
   total_score: number | null;
-  created_at: string; // 精确时刻（timestamptz）
+  analysis_confidence: number | null;
+  key_points: string[] | null;
+  /** 探索位条目（低于阈值的随机插入，防反馈收敛死），UI 显示「探索」标签。 */
+  explore: boolean;
+  like_count: number;
+  dislike_count: number;
+  favorite_count: number;
+  /** 该条目的评论总数（含回复）。 */
+  comment_count: number;
+  my_feedback: FeedbackSignal[];
+  is_favorite: boolean;
+  /** 该条目来自本人订阅源（仅 sort=personal 里可能出现），UI 显示「我的订阅」角标。 */
+  personal: boolean;
+  /** 仅详情接口返回；列表态为 undefined。 */
+  comments?: ItemComment[];
 };
 
-// 列表查询只取这些轻量列（body_zh / summary / reasons 等大字段选中后由 getSignal 按需取）。
-// 数组与 ItemSummary 通过 (typeof ...)[number] 保持同步，增删列改这里即可。
-export const ITEM_SUMMARY_COLUMNS = [
-  "id",
-  "report_date",
-  "title",
-  "title_zh",
-  "summary_zh",
-  "category",
-  "url",
-  "source",
-  "published_at",
-  "created_at",
-  "total_score",
-] as const;
-
-export type ItemSummary = Pick<Item, (typeof ITEM_SUMMARY_COLUMNS)[number]>;
+/**
+ * 列表/精选用的轻量字段（body_zh、reasons 等大字段选中后由 getSignal 按需取）。
+ * 反馈计数与我的反馈状态也随列表下发，行内 👍/👎 按钮直接可用。
+ */
+export type ItemSummary = Pick<
+  Item,
+  | "id"
+  | "report_date"
+  | "rank"
+  | "title"
+  | "title_zh"
+  | "summary_zh"
+  | "category"
+  | "url"
+  | "source"
+  | "source_type"
+  | "published_at"
+  | "topic_ids"
+  | "total_score"
+  | "key_points"
+  | "explore"
+  | "like_count"
+  | "dislike_count"
+  | "favorite_count"
+  | "comment_count"
+  | "my_feedback"
+  | "is_favorite"
+  | "personal"
+>;
 
 /** 详情视图：列表已有的轻量字段 + 按需加载的全字段（未加载完成时缺省）。 */
 export type ItemView = ItemSummary & Partial<Item>;
 
 export type Run = {
-  report_date: string; // 纯日历日 YYYY-MM-DD（date）：显示用 formatDate，不做时区偏移
+  report_date: string; // 纯日历日 YYYY-MM-DD：显示用 formatDate，不做时区偏移
   run_id: string;
-  generated_at: string; // 精确时刻（timestamptz）
+  generated_at: string; // 精确时刻
   since: string | null;
   item_limit: number | null;
   dry_run: boolean;
@@ -66,10 +118,10 @@ export type Run = {
   brief_zh: string | null;
   summary_markdown: string | null;
   metadata: Record<string, unknown> | null;
-  created_at: string; // 精确时刻（timestamptz）
+  created_at: string; // 精确时刻
 };
 
-/** 首页日报只需要的轻量字段；summary_markdown 仅为旧数据兼容时按需回填。 */
+/** 首页日报只需要的轻量字段；契约无 since 字段，由 metadata.since 尽力回填。 */
 export type BriefRun = Pick<
   Run,
   "report_date" | "run_id" | "generated_at" | "since" | "brief_zh" | "summary_markdown" | "metadata"

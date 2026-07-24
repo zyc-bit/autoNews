@@ -13,7 +13,8 @@ function load(key: string): Set<string> {
 }
 
 /**
- * localStorage 持久化的 id 集合（已读 / 收藏用，登录体系上线前的本地方案）。
+ * localStorage 持久化的 id 集合（当前仅「已读」在用；收藏已改走服务端 /api/favorites，
+ * 旧收藏键 autonews.starred.v1 由 lib/user.tsx 在首次登录时合并上传）。
  * cap 限制持久化数量防止无限增长（保留最新加入的）。
  * 初始值固定为空集合（与静态导出的服务端渲染结果一致，避免 hydration mismatch），
  * 挂载后再读真实值；写回 effect 要等真实值加载完成才启用，否则会先把空集合写回去、

@@ -6,7 +6,6 @@ import asyncio
 import time
 from pathlib import Path
 
-import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -15,7 +14,6 @@ from autonews.exceptions import (
     AutoNewsError,
     LarkBaseError,
     LarkWikiError,
-    SupabaseError,
 )
 from autonews.lark_sink import save_run_lark
 from autonews.lark_wiki_sink import save_run_lark_wiki
@@ -24,7 +22,6 @@ from autonews.sources import load_sources, validate_sources_config, validate_sou
 from autonews.storage import (
     load_run_json,
     save_run,
-    save_run_supabase,
     write_run_files,
 )
 from autonews.topics import load_topics
@@ -87,12 +84,6 @@ def run(
         console.print(f"Markdown: {run_result.paths.markdown}")
         console.print(f"JSON: {run_result.paths.json_path}")
     console.print(f"Items: {len(run_result.items)}")
-    if run_result.metadata.get("supabase") == "synced":
-        console.print("[green]Supabase: synced.[/green]")
-    elif "supabase_error" in run_result.metadata:
-        console.print(
-            f"[yellow]Supabase sync failed:[/yellow] {run_result.metadata['supabase_error']}"
-        )
     if run_result.metadata.get("lark_base") == "synced":
         action = run_result.metadata.get("lark_base_action", "synced")
         console.print(f"[green]Lark Base: {action}.[/green]")
@@ -121,41 +112,6 @@ def report(
         console.print(f"Markdown: {run_result.paths.markdown}")
 
 
-@app.command("sync")
-def sync(
-    date: str = typer.Option(..., help="Report date YYYY-MM-DD to re-sync from local history."),
-    project_root: Path | None = typer.Option(None, help="Project root override."),
-) -> None:
-    """Re-sync a locally saved run to Supabase (no fetch / no AI / no regeneration)."""
-
-    try:
-        settings = load_project_settings(project_root, require_openai_key=False)
-        if not settings.supabase_enabled:
-            console.print(
-                "[red]error:[/red] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY 未在 .env 配置。"
-            )
-            raise typer.Exit(1)
-        run = load_run_json(settings.output_dir, date)
-        asyncio.run(
-            save_run_supabase(
-                run,
-                base_url=settings.supabase_url,
-                service_role_key=settings.supabase_service_role_key,
-                timeout=settings.supabase_timeout,
-                extended=settings.supabase_extended_schema,
-            )
-        )
-    except (SupabaseError, httpx.HTTPError) as exc:
-        console.print(f"[red]Supabase sync failed:[/red] {exc}")
-        raise typer.Exit(1) from exc
-    except (AutoNewsError, FileNotFoundError) as exc:
-        console.print(f"[red]error:[/red] {exc}")
-        raise typer.Exit(1) from exc
-
-    console.print(f"[green]Supabase synced from local {date}.[/green]")
-    console.print(f"Items: {len(run.items)}")
-
-
 @app.command("sync-lark")
 def sync_lark(
     date: str = typer.Option(..., help="Report date YYYY-MM-DD to re-sync to Lark Base."),
@@ -165,6 +121,7 @@ def sync_lark(
 
     try:
         settings = load_project_settings(project_root, require_openai_key=False)
+        topics = load_topics(settings.topics_path)
         if not settings.lark_enabled:
             console.print(
                 "[red]error:[/red] AUTO_NEWS_LARK_BASE_TOKEN / "
@@ -186,6 +143,7 @@ def sync_lark(
             document_url=document_url,
             identity=settings.lark_identity,
             project_root=settings.project_root,
+            topic_names={topic.id: topic.display_name for topic in topics.topics},
             timezone_name=settings.lark_timezone,
             timeout=settings.lark_timeout,
         )

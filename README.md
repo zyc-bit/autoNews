@@ -1,6 +1,6 @@
 # autoNews
 
-`autoNews` builds an academic-first frontier brief for AI4S, AGI, scientific discovery, Earth system models (ESM), AI-HPC convergence, quantum computing, and frontier-lab/industry moves. It fetches public research/news sources (learned papers, official lab blogs, Chinese tech media / WeChat 公众号 via RSS bridges), soft-prescreens candidates, then runs a **multi-agent pipeline** that triages, de-duplicates across sources, reads the original full text, writes grounded Chinese deep-dives, fact-checks them, and composes a daily editor's note — before writing Markdown plus structured JSON history and (optionally) mirroring to Supabase.
+`autoNews` builds an academic-first frontier brief for AI4S, AGI, scientific discovery, Earth system models (ESM), AI-HPC convergence, quantum computing, and frontier-lab/industry moves. It fetches public research/news sources (learned papers, official lab blogs, Chinese tech media / WeChat 公众号 via RSS bridges), soft-prescreens candidates, then runs a **multi-agent pipeline** that triages, de-duplicates across sources, reads the original full text, writes grounded Chinese deep-dives, fact-checks them, and composes a daily editor's note — before writing Markdown plus structured JSON history and mirroring into the local SQLite business database that backs the intranet web app (see 内网部署 below).
 
 ## 多智能体管线
 
@@ -31,25 +31,40 @@ Fill `.env` with the OpenAI-compatible credentials for this project:
 ```bash
 OPENAI_API_KEY=...
 OPENAI_BASE_URL=https://...
-OPENAI_MODEL=gpt-5.5
+OPENAI_MODEL=kimi-k3
+AUTO_NEWS_AGENT_REASONING_EFFORT=max
 ```
 
 The workflow only reads OpenAI credentials from the project root `.env` and injects them directly into each SDK provider, so concurrent runs do not mutate process-global `OPENAI_*` variables. `OPENAI_BASE_URL` is normalized to end with `/v1`. HTTPS is recommended, but trusted internal gateways may use plain HTTP; the workflow emits a warning without blocking the run. On POSIX systems, secret-bearing `.env` files with group/other access produce a warning by default; run `chmod 600 .env`, or set `AUTO_NEWS_ENV_PERMISSION_POLICY=strict` to make unsafe permissions fatal.
 
-### Supabase (optional)
+For `kimi-k3`, the pipeline explicitly sends the Chat Completions top-level field
+`reasoning_effort: "max"`; if the environment setting is omitted, `kimi-k3` still defaults to
+`max` in the pipeline. Kimi's API itself also defaults K3 to `max`, so making it explicit locks the
+quality setting rather than changing the provider's current default. Use
+`AUTO_NEWS_AGENT_REASONING_EFFORT=low|high|max` to override it. The completion budget defaults to
+16,000 tokens (including reasoning tokens) and can be changed with
+`AUTO_NEWS_AGENT_MAX_TOKENS`. See Kimi's [Thinking Effort documentation](https://platform.kimi.com/docs/guide/use-thinking-effort).
 
-To mirror each day's brief into Supabase for the website, apply `supabase/schema.sql` once in the Supabase SQL Editor, then add to `.env`:
+### 内网部署（SQLite + FastAPI，推荐）
+
+内网版本以**本地 SQLite 业务库**为唯一数据底座（默认 `.runtime/autonews_web.sqlite3`，可用 `AUTO_NEWS_LOCAL_WEB_DB` 覆盖，WAL 模式），日报、用户、反馈、画像都存这一个文件。每个非 dry-run 的 `run` 在本地落盘后自动写入该库（幂等：同日重跑整体替换当日 edition），无需任何额外配置。
+
+Web 服务由 FastAPI 提供（`uvicorn autonews.webapi:app`，`0.0.0.0:8000`）：`/api/*` 输出日报/条目/登录/反馈/收藏/评论/画像 JSON（昵称登录、cookie 记住身份），其余路径托管 `web/out` 的 Next.js 静态产物（SPA fallback，`/_next/` 长缓存；目录可用 `AUTO_NEWS_WEB_STATIC_DIR` 覆盖）。同事们直接访问 `http://<内网 IP>:8000`。
 
 ```bash
-SUPABASE_URL=https://<project>.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=...
+# 构建前端静态产物（Node 环境准备好之后，在 web/ 下执行一次）
+cd web && npm ci && npm run build && cd ..
+
+# 启动 web 服务（已在运行则跳过；日志 .runtime/logs/web-YYYYMMDD.log）
+scripts/run_web.sh
+
+# 重启后自动拉起：执行一次 `crontab -e` 粘贴下面这行
+# @reboot /home/autonews/autonews/scripts/run_web.sh
 ```
 
-When both are set, every non-dry `run` calls the `replace_daily_edition` RPC once. The database transaction upserts the dated `runs` row and canonical `items`, then replaces that day's `edition_items` membership and rank list. This preserves an item appearing on multiple days and removes stale membership after same-day reruns. Existing installations must re-apply the idempotent `schema.sql` before deploying this writer. The `service_role` key must stay server-side only. Without these variables the workflow behaves exactly as before.
+反馈闭环：用户的 👍/👎/点击写入 `feedback` 表后按条目 topic 做 EMA 归因（`user_topic_weights`，λ=0.2，like=+1.0 / click=+0.3 / dislike=−1.0），网页端「为我推荐」按 `0.6·全局分 + 0.4·画像分` 重排最新日报（冷启动按反馈数向全局分收缩）；每日 run 聚合全员 like/dislike 生成信源健康摘要（随当日报告 metadata 的 `source_health` 字段持久化，含 Wilson 下界与降权提示，仅供开发者参考，不再自动回流打分），开发者据此人工调整 sources.yaml 的 weight；并为积累 ≥20 条新反馈的用户生成 LLM 画像文本。每日报告末尾还会随机追加 `AUTO_NEWS_WEB_EXPLORE_SLOTS` 条「探索」条目（低于常规入选线，防止反馈收敛死，0 关闭）。
 
-The upgrade backfills the one date still present in each legacy `items` row. To reconstruct older cross-day membership that the legacy schema already overwrote, re-run `autonews sync --date YYYY-MM-DD` for each retained local report.
-
-The latest `schema.sql` adds `runs.brief_zh` and `items.key_points` / `items.analysis_confidence`. These stay **unwritten** until you set `AUTO_NEWS_SUPABASE_EXTENDED=1` (after applying the migration), so an un-migrated database keeps syncing. Until then the daily 导读 still reaches the frontend via `runs.metadata->>'brief_zh'`.
+用户主动订阅：网页端「＋ 添加信息源」是引导式表单（公众号 / 网站·博客 / 会议·期刊 / 其他方向，可选长期或临时 7 天），后端 agent 即时分析并回复用户——网站类链接立即校验可达性后激活，公众号类需 RSS 桥接待接入（pending），会议/方向类则一次性提升该用户相关主题权重。个人信息源只影响本人的「为我推荐」（带「我的订阅」角标），不进全局日报：每日 run 为每个用户抓取其个人源（仅 AI 管线、非 dry-run），上限由 `AUTO_NEWS_PERSONAL_SOURCES_PER_USER`（默认 10）与 `AUTO_NEWS_PERSONAL_ITEMS_PER_USER`（默认 3）控制，个人条目走 analyst 中文摘要但不进 writer 深度解读。定位上，全局日报是开发者维护的基线（初始状态），个人反馈与个人订阅都只作用于个人视图。
 
 ### 飞书多维表格（可选）
 
@@ -69,7 +84,7 @@ AUTO_NEWS_LARK_IDENTITY=user
 AUTO_NEWS_LARK_TIMEZONE=Asia/Singapore
 ```
 
-目标表应包含：`文本`、`同步键`、`报告日期`、`生成时间`、`Run ID`、`条目数`、`今日导读`、URL 样式的 `文档链接`、`同步状态`。飞书子进程会单独移除 HTTP/HTTPS/ALL proxy 环境变量，不影响抓取流程继续使用 `AUTO_NEWS_HTTP_PROXY`。失败后可直接从本地 JSON 补同步，无需重新抓取或调用 AI；若本地报告尚无 Wiki URL，先补发布 Wiki，再补同步 Base：
+目标表应包含：`文本`、`同步键`、`报告日期`、`生成时间`、`Run ID`、`条目数`、`今日导读`、URL 样式的 `文档链接`、`同步状态`。`今日导读` 以适合飞书消息的 Markdown 写入，依次包含总综述、全部关注领域的当日速览，以及前 5 篇精选文章；每个领域保留全局排名靠前的 2 条，当日没有入选信息时会明确标注。飞书子进程会单独移除 HTTP/HTTPS/ALL proxy 环境变量，不影响抓取流程继续使用 `AUTO_NEWS_HTTP_PROXY`。失败后可直接从本地 JSON 补同步，无需重新抓取或调用 AI；若本地报告尚无 Wiki URL，先补发布 Wiki，再补同步 Base：
 
 ```bash
 uv run autonews sync-lark-wiki --date 2026-07-10
@@ -98,7 +113,7 @@ AUTO_NEWS_LARK_IDENTITY=user
 AUTO_NEWS_LARK_TIMEOUT=300
 ```
 
-Wiki 发布发生在本地文件落盘之后、Base 和 Supabase 同步之前。任一外部 sink
+Wiki 发布发生在本地文件落盘之后、Base 同步之前。任一外部 sink
 失败不会阻止其余 sink 尝试，但任务最终会返回非零状态并把错误写入本地 JSON。
 失败后可以从本地历史幂等补发布，无需重新抓取或调用 AI：
 
@@ -119,18 +134,19 @@ uv run autonews run --dry-run
 uv run autonews report --date 2026-06-25
 uv run autonews sync-lark --date 2026-07-10
 uv run autonews sync-lark-wiki --date 2026-07-10
+scripts/run_web.sh                          # 启动内网 web 服务（FastAPI :8000）
 .venv/bin/python -m pytest               # 使用项目本地虚拟环境运行测试
 ```
 
 `--dry-run` uses deterministic sample records and skips the pipeline plus external HTTP. `sources validate --live` performs live network checks for the **enabled** sources.
 
 Timeouts are deliberately generous for slow models, proxies, and large daily editions. The
-defaults are: source requests 45s, full-text extraction 60s, AI calls 180-300s (a 2x multiplier
-over each stage's baseline), Supabase 90s, each Lark command 300s, and the cron wrapper 12h.
+defaults are: source requests 45s, full-text extraction 60s, AI calls 360-600s (a 4x multiplier
+over each stage's baseline), each Lark command 300s, and the cron wrapper 12h.
 They can be adjusted independently with `AUTO_NEWS_FETCH_TIMEOUT`,
 `AUTO_NEWS_ENRICH_TIMEOUT`, `AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER`,
-`AUTO_NEWS_SUPABASE_TIMEOUT`, and `AUTO_NEWS_LARK_TIMEOUT` in `.env`.
+and `AUTO_NEWS_LARK_TIMEOUT` in `.env`.
 `AUTONEWS_TIMEOUT` belongs to the shell/cron environment rather than `.env`; the wrapper defaults
 to 43200 seconds and force-kills a process that ignores `TERM` for another 60 seconds.
 
-Production runs stop before writing or syncing when they collect fewer than `AUTO_NEWS_MIN_RECORDS` records or when the successful-source ratio falls below `AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO`. Supabase sync failures are persisted locally and return a non-zero exit status so cron/CI can alert instead of reporting a false success.
+Production runs stop before writing or syncing when they collect fewer than `AUTO_NEWS_MIN_RECORDS` records or when the successful-source ratio falls below `AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO`.

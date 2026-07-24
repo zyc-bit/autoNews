@@ -60,12 +60,12 @@ def test_same_run_can_record_generated_and_final_sync_status_versions(tmp_path):
     storage.write_run_files(generated, tmp_path)
 
     completed = _run("run-1", "# Brief")
-    completed.metadata["supabase"] = "synced"
+    completed.metadata["lark_base"] = "synced"
     storage.write_run_files(completed, tmp_path)
 
     artifacts = tmp_path / "artifacts" / "2026-07-10"
     assert len(list(artifacts.glob("*.json"))) == 2
-    assert storage.load_run_json(tmp_path, "2026-07-10").metadata["supabase"] == "synced"
+    assert storage.load_run_json(tmp_path, "2026-07-10").metadata["lark_base"] == "synced"
 
 
 def test_atomic_write_removes_temporary_file_when_replace_fails(tmp_path, monkeypatch):

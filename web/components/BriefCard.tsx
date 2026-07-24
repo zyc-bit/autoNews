@@ -7,9 +7,10 @@ const MAX_PREVIEW_POINTS = 4;
 
 /**
  * 窄栏顶部的「每日速递」入口卡；点击后在右侧阅读区展开全文。
- * 品牌化处理：品牌浅底渐变常驻（区别于普通信号行），选中态描边转实心品牌色。
+ * 头版化处理（设计规范 §3.2）：card-holo 青紫渐变描边 + 顶部 3px 品牌条 + font-data 日期 kicker，
+ * 比普通信号行更挺；选中态叠 glow-brand 辉光（与 Loading 骨架的占位造型一致）。
  * 正文复用阅读区同款的 splitBriefOverview 分点规则，把「引导句 + 其一/其二…」的整段导读
- * 拆成一行导语 + 分点列表，比整段堆文字更易扫读；历史数据没有语篇标记时退回整段截断。
+ * 拆成一行导语 + 分点列表；历史数据没有语篇标记时退回整段截断。
  */
 export default function BriefCard({
   run,
@@ -30,16 +31,20 @@ export default function BriefCard({
     <button
       onClick={onSelect}
       aria-current={active}
-      className={`block w-full rounded-xl border bg-gradient-to-br from-brand-soft to-surface p-3 text-left shadow-card transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
-        active ? "border-brand" : "border-line hover:border-line-2"
+      className={`card-holo relative block w-full overflow-hidden rounded-card p-3.5 pt-4 text-left shadow-card transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+        active ? "glow-brand" : "hover:-translate-y-px"
       }`}
     >
-      <span className="flex items-center gap-2">
+      {/* 头版顶条：3px 品牌渐变（设计规范 §3.2） */}
+      <span aria-hidden="true" className="absolute inset-x-0 top-0 h-[3px] bg-gradient-brand" />
+      <span className="flex items-baseline gap-2">
         <span className={`text-[15px] font-semibold ${active ? "text-brand-ink" : "text-ink"}`}>
           每日速递
         </span>
-        <span className="ml-auto shrink-0 rounded-md bg-surface-2 px-1.5 py-0.5 text-xs tabular-nums text-ink-2">
+        {/* kicker：日期 + 条数（font-data 等宽数字） */}
+        <span className="ml-auto shrink-0 font-data text-[11px] font-medium tracking-[0.08em] text-ink-3">
           {formatDate(run.report_date)}
+          {hasPoints ? ` · ${overview.points.length} 条主线` : ""}
         </span>
       </span>
       {hasPoints ? (

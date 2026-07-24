@@ -1,6 +1,7 @@
 topics:
   - id: ai4s
     name: AI for Science
+    name_zh: AI for Science
     description: AI systems used to accelerate scientific modeling, simulation, experiment design, and discovery.
     keywords:
       - AI for science
@@ -39,6 +40,7 @@ topics:
     min_score: 0.48
   - id: agi
     name: AGI and Agentic Systems
+    name_zh: AGI 与智能体
     description: General intelligence, reasoning, autonomous agents, tool use, alignment, and scalable evaluation.
     keywords:
       - artificial general intelligence
@@ -79,6 +81,7 @@ topics:
     min_score: 0.50
   - id: scientific_discovery
     name: Automated Scientific Discovery
+    name_zh: 自动化科学发现
     description: Closed-loop hypothesis generation, experiment planning, literature mining, and discovery agents.
     keywords:
       - scientific discovery
@@ -114,6 +117,7 @@ topics:
     min_score: 0.48
   - id: earth_system_model
     name: Earth System Models (ESM)
+    name_zh: 地球系统模型（ESM）
     description: Development, evaluation, intercomparison, and application of coupled physical and data-driven Earth system models spanning the atmosphere, ocean, land, cryosphere, biosphere, biogeochemistry, and carbon-cycle feedbacks.
     keywords:
       - Earth system model
@@ -199,6 +203,7 @@ topics:
     min_score: 0.48
   - id: ai_hpc_convergence
     name: AI-HPC Convergence
+    name_zh: AI 与 HPC 融合
     description: Research and systems at the intersection of AI and high-performance computing, including AI-assisted HPC software and operations, HPC-scale scientific AI, and coupled simulation-AI-data workflows with measurable system, workflow, performance, energy, or resilience advances.
     keywords:
       - AI-HPC convergence
@@ -266,6 +271,7 @@ topics:
     min_score: 0.48
   - id: frontier_labs
     name: Frontier Labs and Industry
+    name_zh: 前沿实验室与产业
     description: Frontier model releases, product launches, safety/policy moves, and industry dynamics from major AI labs.
     academic_search: false
     keywords:
@@ -305,6 +311,7 @@ topics:
     min_score: 0.42
   - id: quantum_computing
     name: Quantum Computing
+    name_zh: 量子计算
     description: Quantum hardware, error correction, algorithms, and the intersection of quantum computing with AI.
     keywords:
       - quantum computing

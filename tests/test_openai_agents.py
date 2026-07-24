@@ -43,6 +43,40 @@ def _mk(i: int, *, score: float = 0.6) -> CandidateItem:
     )
 
 
+def test_build_agent_sets_max_reasoning_and_expanded_request_limits(monkeypatch):
+    monkeypatch.setattr(
+        openai_agents,
+        "_load_agents_sdk",
+        lambda: (FakeAgent, SimpleNamespace(run=None), fake_function_tool),
+    )
+
+    agent = openai_agents._build_agent(
+        "kimi-test",
+        "test",
+        "kimi-k3",
+        max_tokens=16_000,
+        request_timeout=630,
+    )
+
+    model_settings = agent.kwargs["model_settings"]
+    assert model_settings.reasoning.effort == "max"
+    assert model_settings.max_tokens == 16_000
+    assert model_settings.extra_args == {"timeout": 630}
+
+
+def test_orchestrator_defaults_kimi_k3_to_max_reasoning(project_root):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\nOPENAI_MODEL=kimi-k3\n",
+        encoding="utf-8",
+    )
+    settings = load_project_settings(project_root)
+    topics = load_topics(settings.topics_path)
+
+    orchestrator = OpenAINewsOrchestrator(settings, topics, run_func=None)
+
+    assert orchestrator.reasoning_effort == "max"
+
+
 @pytest.mark.asyncio
 async def test_structured_runner_applies_timeout_multiplier(project_root, monkeypatch):
     (project_root / ".env").write_text(
@@ -51,7 +85,7 @@ async def test_structured_runner_applies_timeout_multiplier(project_root, monkey
     )
     settings = load_project_settings(project_root)
     topics = load_topics(settings.topics_path)
-    seen: dict[str, float] = {}
+    seen: dict[str, object] = {}
 
     async def fake_run(_agent, _prompt):
         return {"ok": True}
@@ -60,7 +94,11 @@ async def test_structured_runner_applies_timeout_multiplier(project_root, monkey
         seen["timeout"] = timeout
         return await awaitable
 
-    monkeypatch.setattr(openai_agents, "_build_agent", lambda *_args, **_kwargs: object())
+    def fake_build_agent(*_args, **kwargs):
+        seen["build_kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(openai_agents, "_build_agent", fake_build_agent)
     monkeypatch.setattr(openai_agents.asyncio, "wait_for", fake_wait_for)
 
     result = await OpenAINewsOrchestrator(
@@ -76,6 +114,12 @@ async def test_structured_runner_applies_timeout_multiplier(project_root, monkey
 
     assert result == {"ok": True}
     assert seen["timeout"] == 30
+    assert seen["build_kwargs"] == {
+        "output_type": None,
+        "max_tokens": 16_000,
+        "reasoning_effort": None,
+        "request_timeout": 60,
+    }
 
 
 @pytest.mark.asyncio
@@ -132,6 +176,7 @@ async def test_run_pipeline_applies_structured_output_and_validates_ids(
         if stage == "reviewer":
             return _out({"verdict": "通过", "issues": [], "corrected_body_zh": ""})
         if stage == "editor":
+            seen["editor_prompt"] = prompt
             return _out({"brief_zh": "今日导读。", "themes": ["主题"], "selected_item_ids": ["ghost", "id1", "id1", "id0"], "risk_flags": ["证据有限"]})
         return _out({})
 
@@ -145,6 +190,7 @@ async def test_run_pipeline_applies_structured_output_and_validates_ids(
     assert "Earth System Models (ESM)" in str(seen["triage_prompt"])
     assert "AI-HPC Convergence" in str(seen["triage_prompt"])
     assert "configured topics" in str(seen["triage_prompt"])
+    assert "configured focus areas" in str(seen["editor_prompt"])
 
     # 六阶段都被调用
     assert calls["triage"] == 1

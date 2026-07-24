@@ -111,7 +111,8 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
         "AUTO_NEWS_FETCH_TIMEOUT=75\n"
         "AUTO_NEWS_ENRICH_TIMEOUT=120\n"
         "AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER=3\n"
-        "AUTO_NEWS_SUPABASE_TIMEOUT=150\n",
+        "AUTO_NEWS_AGENT_MAX_TOKENS=24000\n"
+        "AUTO_NEWS_AGENT_REASONING_EFFORT=HIGH\n",
         encoding="utf-8",
     )
 
@@ -126,7 +127,8 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
     assert settings.fetch_timeout == 75
     assert settings.enrich_timeout == 120
     assert settings.agent_timeout_multiplier == 3
-    assert settings.supabase_timeout == 150
+    assert settings.agent_max_tokens == 24_000
+    assert settings.agent_reasoning_effort == "high"
 
 
 def test_timeout_defaults_are_relaxed(project_root):
@@ -134,8 +136,9 @@ def test_timeout_defaults_are_relaxed(project_root):
 
     assert settings.fetch_timeout == 45
     assert settings.enrich_timeout == 60
-    assert settings.agent_timeout_multiplier == 2
-    assert settings.supabase_timeout == 90
+    assert settings.agent_timeout_multiplier == 4
+    assert settings.agent_max_tokens == 16_000
+    assert settings.agent_reasoning_effort is None
     assert settings.lark_timeout == 300
 
 
@@ -209,17 +212,6 @@ def test_lark_base_settings_reject_invalid_identity(project_root):
         load_project_settings(project_root, require_openai_key=False)
 
 
-def test_supabase_service_role_requires_https(project_root):
-    (project_root / ".env").write_text(
-        "SUPABASE_URL=http://database.example\n"
-        "SUPABASE_SERVICE_ROLE_KEY=service-key\n",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ConfigError, match="SUPABASE_URL must use HTTPS"):
-        load_project_settings(project_root, require_openai_key=False)
-
-
 def test_publish_thresholds_are_range_checked(project_root):
     (project_root / ".env").write_text(
         "OPENAI_API_KEY=project-key\n"
@@ -235,6 +227,17 @@ def test_arxiv_ratio_is_range_checked(project_root):
     (project_root / ".env").write_text(
         "OPENAI_API_KEY=project-key\n"
         "AUTO_NEWS_MAX_ARXIV_RATIO=-0.1\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_project_settings(project_root)
+
+
+def test_reasoning_effort_is_range_checked(project_root):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=project-key\n"
+        "AUTO_NEWS_AGENT_REASONING_EFFORT=extreme\n",
         encoding="utf-8",
     )
 

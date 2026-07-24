@@ -1,9 +1,26 @@
-import ThemeToggle from "./ThemeToggle";
 import { TOPICS } from "@/lib/topics";
 
 export type SidebarView = "all" | "starred" | "domain";
 
-/** 左侧固定导航栏。收藏为 localStorage 本地方案；登录/评论/领域订阅在 B 阶段接入。 */
+/** 领域列表圆点：按序循环 6 个分类色（设计规范 §3.4），仅作视觉区分。 */
+const DOMAIN_DOT = [
+  "bg-cat-research",
+  "bg-cat-product",
+  "bg-cat-opinion",
+  "bg-cat-policy",
+  "bg-cat-industry",
+  "bg-cat-neutral",
+] as const;
+
+/** 快捷键 kbd 小胶囊：描边 + surface-2 底 + font-data，贴合「控制台」质感。 */
+const kbdCls =
+  "inline-flex min-w-5 items-center justify-center rounded border border-line bg-surface-2 px-1 py-px font-data text-[10px] text-ink-2";
+
+/**
+ * 左侧固定导航轨（仅桌面端；移动端导航在 page.tsx 顶栏）。
+ * 使命控制台式：品牌徽标 + 监测状态 chip + 视图导航 + 领域清单，底部为快捷键提示。
+ * 账号/主题/通知入口统一收进顶栏（page.tsx），此处不再重复。
+ */
 export default function Sidebar({
   view,
   onViewChange,
@@ -17,115 +34,103 @@ export default function Sidebar({
   activeDomain: string | null;
   onDomainSelect: (id: string) => void;
 }) {
+  // 区块标题 kicker（设计规范 §2.3：11px / 500 / tracking .08em / ink-3）
+  const kickerCls = "px-3 text-[11px] font-medium tracking-[0.08em] text-ink-3";
+  // 导航项：radius-10px；激活项 brand-soft 底 + brand-ink 字 + 左侧 2px brand 条；hover surface-2
   const itemCls = (active: boolean) =>
-    `flex h-9 w-full items-center justify-between gap-2 rounded-md px-3 text-left transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-      active ? "bg-brand-soft font-medium text-brand-ink" : "text-ink-2 hover:bg-surface-2"
-    }`;
-  const mobileTabCls = (active: boolean) =>
-    `min-h-10 rounded-md px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-      active ? "bg-brand-soft text-brand-ink" : "text-ink-2 hover:bg-surface-2"
+    `flex h-9 w-full items-center gap-2.5 rounded-[10px] px-3 text-left text-sm transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+      active
+        ? "bg-brand-soft font-medium text-brand-ink shadow-[inset_2px_0_0_0_var(--brand)]"
+        : "text-ink-2 hover:bg-surface-2 hover:text-ink"
     }`;
 
   return (
-    <>
-      <header className="sticky top-0 z-30 border-b border-line bg-surface/95 px-3 py-2 backdrop-blur md:hidden">
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <div className="shrink-0 text-base font-semibold tracking-tight">
-            <span className="text-ink">auto</span>
-            <span className="bg-gradient-to-r from-[#6366f1] to-[#8b5cf6] bg-clip-text text-transparent">
-              News
-            </span>
+    <aside className="hidden shrink-0 flex-col border-r border-line bg-surface/80 backdrop-blur md:flex md:h-full md:w-56 xl:w-60">
+      {/* 品牌区：渐变徽标（全屏仅有的 2 处辉光之一）+ 字标 + EN kicker + 监测状态 chip */}
+      <div className="px-4 pt-5 pb-4">
+        <div className="flex items-center gap-2.5">
+          <span
+            aria-hidden="true"
+            className="grid size-8 shrink-0 place-items-center rounded-[10px] bg-gradient-brand text-sm glow-brand"
+          >
+            📡
+          </span>
+          <div className="min-w-0">
+            <div className="font-display text-base font-semibold tracking-tight">
+              <span className="text-ink">auto</span>
+              <span className="text-gradient">News</span>
+            </div>
+            <div className="font-data text-[10px] tracking-[0.18em] text-ink-3">
+              MISSION CONTROL
+            </div>
           </div>
-          <ThemeToggle />
         </div>
-        <nav
-          className="mt-2 grid grid-cols-[minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.5fr)] gap-1"
-          aria-label="主导航"
+        <div className="mt-3 inline-flex items-center gap-1.5 rounded-chip border border-line bg-surface-2/60 px-2.5 py-1">
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-success animate-blink" />
+          <span className="text-[11px] text-ink-2">
+            监测中 · <span className="font-data">{TOPICS.length}</span> 个领域
+          </span>
+        </div>
+      </div>
+
+      <div className={kickerCls}>今日信号</div>
+      <nav className="mt-1.5 space-y-0.5 px-2 text-sm">
+        <button type="button" className={itemCls(view === "all")} onClick={() => onViewChange("all")}>
+          全部
+        </button>
+        <button
+          type="button"
+          className={itemCls(view === "starred")}
+          onClick={() => onViewChange("starred")}
         >
-          <button
-            type="button"
-            className={mobileTabCls(view === "all")}
-            onClick={() => onViewChange("all")}
+          收藏
+          <span
+            className={`ml-auto rounded-chip px-1.5 py-0.5 font-data text-[11px] ${
+              view === "starred" ? "bg-brand/15 text-brand-ink" : "bg-surface-2 text-ink-2"
+            }`}
           >
-            全部
-          </button>
+            {starredCount}
+          </span>
+        </button>
+      </nav>
+
+      <div className={`mt-6 ${kickerCls}`}>关注领域</div>
+      <div className="mt-1.5 space-y-0.5 px-2 text-sm">
+        {TOPICS.map((d, i) => (
           <button
+            key={d.id}
             type="button"
-            className={mobileTabCls(view === "starred")}
-            onClick={() => onViewChange("starred")}
+            className={itemCls(view === "domain" && activeDomain === d.id)}
+            onClick={() => onDomainSelect(d.id)}
           >
-            收藏 {starredCount > 0 ? starredCount : ""}
+            <span
+              className={`size-2 shrink-0 rounded-full ${DOMAIN_DOT[i % DOMAIN_DOT.length]}`}
+              aria-hidden="true"
+            />
+            <span className="truncate">{d.label}</span>
           </button>
-          <label className="min-w-0">
-            <span className="sr-only">选择领域</span>
-            <select
-              aria-label="选择领域"
-              value={view === "domain" ? (activeDomain ?? "") : ""}
-              onChange={(event) => {
-                if (event.target.value) onDomainSelect(event.target.value);
-              }}
-              className={`h-10 w-full min-w-0 rounded-md border-0 px-2 text-sm font-medium outline-none ring-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-                view === "domain" ? "bg-brand-soft text-brand-ink" : "bg-transparent text-ink-2"
-              }`}
-            >
-              <option value="">领域</option>
-              {TOPICS.map((topic) => (
-                <option key={topic.id} value={topic.id}>
-                  {topic.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </nav>
-      </header>
+        ))}
+      </div>
 
-      <aside className="hidden shrink-0 flex-col border-r border-line bg-surface md:flex md:h-full md:w-56 xl:w-60">
-        <div className="px-4 py-4">
-          <div className="text-base font-semibold tracking-tight">
-            <span className="text-ink">auto</span>
-            <span className="bg-gradient-to-r from-[#6366f1] to-[#8b5cf6] bg-clip-text text-transparent">
-              News
-            </span>
-          </div>
-          <div className="mt-0.5 text-xs text-ink-3">前沿动态 · 可追溯</div>
+      <div className="mt-auto border-t border-line px-4 py-4 text-xs text-ink-3">
+        <div className="text-[11px] font-medium tracking-[0.08em]">快捷键</div>
+        <div className="mt-2 space-y-1.5">
+          <p className="flex items-center gap-1">
+            <kbd className={kbdCls}>↑↓</kbd>
+            <span>/</span>
+            <kbd className={kbdCls}>J</kbd>
+            <kbd className={kbdCls}>K</kbd>
+            <span className="ml-0.5">切换</span>
+          </p>
+          <p className="flex items-center gap-1">
+            <kbd className={kbdCls}>O</kbd>
+            <span className="ml-0.5">打开原文</span>
+            <kbd className={kbdCls}>/</kbd>
+            <span className="ml-0.5">搜索</span>
+          </p>
         </div>
-
-        <nav className="space-y-0.5 px-2 text-sm">
-          <button className={itemCls(view === "all")} onClick={() => onViewChange("all")}>
-            今日信号
-          </button>
-          <button className={itemCls(view === "starred")} onClick={() => onViewChange("starred")}>
-            收藏
-            <span className="rounded-full bg-surface-2 px-1.5 py-0.5 text-xs tabular-nums text-ink-2">
-              {starredCount}
-            </span>
-          </button>
-        </nav>
-
-        <div className="mt-6 px-4 text-xs tracking-wide text-ink-3">关注领域</div>
-        <div className="mt-2 space-y-0.5 px-2 text-sm">
-          {TOPICS.map((d) => (
-            <button
-              key={d.id}
-              className={itemCls(view === "domain" && activeDomain === d.id)}
-              onClick={() => onDomainSelect(d.id)}
-            >
-              {d.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="mt-auto border-t border-line px-4 py-4 text-xs text-ink-3">
-          <div className="flex items-center justify-between">
-            <span className="text-ink-2">主题</span>
-            <ThemeToggle />
-          </div>
-          <div className="mt-3 space-y-1.5 leading-relaxed">
-            <p>↑↓ 或 j/k 切换 · o 打开原文 · / 搜索</p>
-            <p>登录 / 评论即将上线</p>
-          </div>
-        </div>
-      </aside>
-    </>
+        <p className="mt-3 leading-relaxed">登录后 👍/👎 会让推荐更懂你</p>
+      </div>
+    </aside>
   );
 }
