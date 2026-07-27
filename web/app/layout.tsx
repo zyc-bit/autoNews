@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
 import { UserProvider } from "@/lib/user";
+import AskAssistant from "@/components/AskAssistant";
 import MotionProvider from "@/components/MotionProvider";
 import "./globals.css";
 
@@ -45,6 +46,8 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       <body className="font-sans antialiased bg-canvas text-ink">
         <MotionProvider>
           <UserProvider>{children}</UserProvider>
+          {/* 全站常驻的右下角助手浮标（当前为占位版，见组件注释） */}
+          <AskAssistant />
         </MotionProvider>
       </body>
     </html>
