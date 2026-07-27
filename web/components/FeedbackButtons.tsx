@@ -8,6 +8,24 @@
 
 import { useUser, type FeedbackTarget } from "@/lib/user";
 
+function ThumbIcon({ down = false, filled = false }: { down?: boolean; filled?: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={`size-3.5 shrink-0 ${down ? "rotate-180" : ""}`}
+    >
+      <path d="M6.9 8.2 9.7 2.8c.45-.88 1.75-.58 1.78.41l.1 3.12h3.05c1.28 0 2.22 1.2 1.92 2.45l-1.35 5.55a1.98 1.98 0 0 1-1.92 1.51H6.9V8.2Z" />
+      <path d="M3.4 8.2h3.5v7.62H3.4a.9.9 0 0 1-.9-.9V9.1a.9.9 0 0 1 .9-.9Z" />
+    </svg>
+  );
+}
+
 export default function FeedbackButtons({
   item,
   size = "md",
@@ -46,6 +64,7 @@ export default function FeedbackButtons({
       <button
         type="button"
         aria-pressed={likeOn}
+        aria-label={`${likeOn ? "取消点赞" : "点赞"}，当前 ${fb.likeCount} 个赞`}
         title={likeOn ? "取消点赞" : "点赞（下次更懂你的口味）"}
         onClick={(e) => {
           e.stopPropagation();
@@ -53,11 +72,13 @@ export default function FeedbackButtons({
         }}
         className={`${base} ${likeCls}`}
       >
-        👍 {fb.likeCount > 0 ? fb.likeCount : ""}
+        <ThumbIcon filled={likeOn} />
+        {fb.likeCount > 0 ? fb.likeCount : ""}
       </button>
       <button
         type="button"
         aria-pressed={dislikeOn}
+        aria-label={`${dislikeOn ? "取消点踩" : "点踩"}，当前 ${fb.dislikeCount} 个踩`}
         title={dislikeOn ? "取消点踩" : "点踩（减少此类内容）"}
         onClick={(e) => {
           e.stopPropagation();
@@ -65,7 +86,8 @@ export default function FeedbackButtons({
         }}
         className={`${base} ${dislikeCls}`}
       >
-        👎 {fb.dislikeCount > 0 ? fb.dislikeCount : ""}
+        <ThumbIcon down filled={dislikeOn} />
+        {fb.dislikeCount > 0 ? fb.dislikeCount : ""}
       </button>
     </span>
   );

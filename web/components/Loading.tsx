@@ -7,9 +7,9 @@
  */
 export default function Loading() {
   return (
-    <div className="md:flex md:h-full" aria-label="加载中" role="status">
+    <div className="md:flex md:h-full md:gap-3" aria-label="加载中" role="status">
       {/* 列表栏骨架 */}
-      <div className="w-full space-y-3 p-4 md:h-full md:flex-1 md:overflow-hidden md:border-r md:border-line">
+      <div className="workspace-panel w-full space-y-3 p-4 md:h-full md:w-[min(43vw,390px)] md:shrink-0 md:overflow-hidden md:rounded-[22px] lg:w-[min(38vw,500px)] xl:w-[min(36vw,590px)]">
         {/* 「每日速递」头版卡片：渐变描边 + 扫描光束 + 内容条 */}
         <div className="card-holo relative overflow-hidden rounded-card">
           <div className="scan-beam pointer-events-none absolute inset-0" aria-hidden="true" />
@@ -48,7 +48,7 @@ export default function Loading() {
         </div>
       </div>
       {/* 阅读区骨架：文章版式 */}
-      <div className="hidden p-10 md:block md:flex-[2]">
+      <div className="workspace-panel detail-grid reading-cone hidden p-7 md:block md:min-w-0 md:flex-1 md:rounded-[22px] xl:p-9">
         <div className="animate-shimmer mx-auto max-w-3xl space-y-6" style={{ animationDelay: "300ms" }}>
           {/* meta：分类徽章 + 来源 + 日期 + 分数迷你条 */}
           <div className="flex items-center gap-2">

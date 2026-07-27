@@ -15,6 +15,7 @@ import { getTopicLabel } from "@/lib/topics";
 import { useUser } from "@/lib/user";
 import DataError from "@/components/DataError";
 import ThemeToggle from "@/components/ThemeToggle";
+import AmbientBackground from "@/components/AmbientBackground";
 
 /** 入场编排：整体交错淡入上移，缓动与设计令牌 --ease-emphasized 一致。 */
 const container: Variants = {
@@ -214,8 +215,9 @@ export default function ProfilePage() {
     : 1;
 
   return (
-    <div className="min-h-screen bg-canvas text-ink">
-      <header className="sticky top-0 z-30 border-b border-line bg-surface/80 backdrop-blur-md">
+    <div className="app-shell relative isolate min-h-screen bg-canvas text-ink">
+      <AmbientBackground />
+      <header className="command-bar panel-glass sticky top-0 z-30 border-x-0 border-t-0 md:top-3 md:mx-auto md:max-w-4xl md:rounded-[20px] md:border">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-2 px-4 py-3">
           <a
             href="/"
@@ -226,11 +228,11 @@ export default function ProfilePage() {
           <span className="font-data text-[11px] uppercase tracking-[0.2em] text-ink-3">
             我的画像
           </span>
-          <ThemeToggle />
+          <ThemeToggle compact />
         </div>
       </header>
 
-      <main className="mx-auto max-w-4xl px-4 py-6 sm:py-10">
+      <main className="relative z-10 mx-auto max-w-4xl px-4 py-6 sm:py-10">
         {authLoading ? (
           <p
             role="status"

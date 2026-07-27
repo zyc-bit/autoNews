@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import type { BriefRun, Item, ItemSummary } from "@/lib/types";
 import {
   DataQueryError,
+  getBriefPicks,
   getSignal,
   getLatestBrief,
   listFavoriteSignals,
@@ -29,13 +30,28 @@ import UserMenu from "@/components/UserMenu";
 import Loading from "@/components/Loading";
 import EmptyState from "@/components/EmptyState";
 import DataError from "@/components/DataError";
+import AmbientBackground from "@/components/AmbientBackground";
+
+type BriefPicksState = {
+  key: string | null;
+  items: ItemSummary[];
+  loading: boolean;
+  error: DataQueryError | null;
+};
 
 export default function Home() {
-  const { user, requestLogin, favorites, toggleFavorite, trackClick } = useUser();
+  const { user, authLoading, requestLogin, favorites, toggleFavorite, trackClick } = useUser();
   const [brief, setBrief] = useState<BriefRun | null>(null);
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [briefLoading, setBriefLoading] = useState(true);
   const [briefError, setBriefError] = useState<DataQueryError | null>(null);
+  const [briefPicksState, setBriefPicksState] = useState<BriefPicksState>({
+    key: null,
+    items: [],
+    loading: false,
+    error: null,
+  });
+  const [briefPicksRetry, setBriefPicksRetry] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Item | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -55,6 +71,17 @@ export default function Home() {
   // 已加载过的详情按 id 缓存，切回不重复请求。
   const detailCache = useRef(new Map<string, Item>());
   const { ids: readIds, add: markRead } = useLocalIdSet("autonews.read.v1");
+  const briefPicksKey =
+    !authLoading && brief?.report_date
+      ? `${brief.report_date}:${user?.id ?? "anonymous"}`
+      : null;
+  // 渲染时校验 owner/date，而不是等待 effect 清空，杜绝账号切换瞬间复用上一人的个人订阅条目。
+  const briefPicks = briefPicksState.key === briefPicksKey ? briefPicksState.items : [];
+  const briefPicksLoading =
+    briefPicksKey !== null &&
+    (briefPicksState.key !== briefPicksKey || briefPicksState.loading);
+  const briefPicksError =
+    briefPicksState.key === briefPicksKey ? briefPicksState.error : null;
 
   const handleViewChange = (next: SidebarView) => {
     setView(next);
@@ -103,10 +130,36 @@ export default function Home() {
     };
   }, []);
 
+  // 日报三块内容共用同一份排序：登录后严格采用后端 personal 顺序，游客采用 global。
+  // 请求状态携带 owner/date；账号切换后的第一次 render 就会拒绝旧 owner 数据。
+  useEffect(() => {
+    if (authLoading || !brief?.report_date) return;
+    let active = true;
+    const key = `${brief.report_date}:${user?.id ?? "anonymous"}`;
+    setBriefPicksState({ key, items: [], loading: true, error: null });
+    getBriefPicks(brief.report_date, user ? "personal" : "global")
+      .then((items) => {
+        if (active) setBriefPicksState({ key, items, loading: false, error: null });
+      })
+      .catch((cause) => {
+        if (active) {
+          setBriefPicksState({
+            key,
+            items: [],
+            loading: false,
+            error: normalizeQueryError(cause, "加载个性化日报"),
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [authLoading, brief?.report_date, user?.id, briefPicksRetry]);
+
   // 落地视图：数据首次就绪后优先今日速递，其次翻页视图第一条；一旦有选中值（含用户手动选择）就不再触发。
   useEffect(() => {
     if (selectedId !== null || view !== "all" || paged.loading || briefLoading) return;
-    if (brief?.summary_markdown) setSelectedId(BRIEF_ID);
+    if (brief?.summary_markdown || brief?.brief_zh) setSelectedId(BRIEF_ID);
     else if (paged.signals.length > 0) setSelectedId(paged.signals[0].id);
   }, [selectedId, view, paged.loading, paged.signals, briefLoading, brief]);
 
@@ -254,19 +307,20 @@ export default function Home() {
         <DataError message={queryErrorMessage(fatalListError)} onRetry={retryList} />
       </div>
     ) : (
-      <div className="md:flex md:h-full md:min-h-0">
-        {/* 列表栏：宽屏下最宽 680px（占视口 45% 以内，防止挤垮阅读区），滚动区域交给 SignalList 自身；
-            桌面态用 surface 面板与阅读区（透出作战室网格的 canvas）拉开层次。 */}
+      <div className="md:flex md:h-full md:min-h-0 md:gap-3">
+        {/* 列表栏：平板约 43vw、大屏约 36–38vw；与阅读舱留出独立间距，避免传统硬分栏感。 */}
         <div
           className={
             mobileDetailOpen
-              ? "hidden md:block md:h-full md:min-h-0 md:w-[360px] lg:w-[min(45vw,612px)] xl:w-[min(45vw,680px)] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
-              : "md:h-full md:min-h-0 md:w-[360px] lg:w-[min(45vw,612px)] xl:w-[min(45vw,680px)] md:shrink-0 md:overflow-hidden md:border-r md:border-line md:bg-surface"
+              ? "workspace-panel hidden md:block md:h-full md:min-h-0 md:w-[min(43vw,390px)] md:shrink-0 md:overflow-hidden md:rounded-[22px] lg:w-[min(38vw,500px)] xl:w-[min(36vw,590px)]"
+              : "workspace-panel md:h-full md:min-h-0 md:w-[min(43vw,390px)] md:shrink-0 md:overflow-hidden md:rounded-[22px] lg:w-[min(38vw,500px)] xl:w-[min(36vw,590px)]"
           }
         >
           <SignalList
             signals={visibleSignals}
             brief={view === "all" && paged.page === 0 ? brief : null}
+            briefPicks={briefPicks}
+            personalizedFor={user?.nickname ?? null}
             selectedId={selectedId}
             onSelect={handleSelect}
             readIds={readIds}
@@ -306,8 +360,8 @@ export default function Home() {
         <div
           className={
             mobileDetailOpen
-              ? "block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden"
-              : "hidden md:block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden"
+              ? "workspace-panel detail-grid block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:rounded-[22px]"
+              : "workspace-panel detail-grid hidden md:block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:rounded-[22px]"
           }
         >
           <div className="border-b border-line bg-surface px-3 py-2 md:hidden">
@@ -320,7 +374,15 @@ export default function Home() {
             </button>
           </div>
           {selectedId === BRIEF_ID && brief ? (
-            <BriefDetail run={brief} onSelectSignal={handleSelect} />
+            <BriefDetail
+              run={brief}
+              picks={briefPicks}
+              picksLoading={briefPicksLoading}
+              picksError={briefPicksError ? queryErrorMessage(briefPicksError) : null}
+              onRetryPicks={() => setBriefPicksRetry((value) => value + 1)}
+              personalizedFor={user?.nickname ?? null}
+              onSelectSignal={handleSelect}
+            />
           ) : (
             <SignalDetail
               item={selected}
@@ -336,7 +398,8 @@ export default function Home() {
     );
 
   return (
-    <div className="min-h-screen text-ink md:flex md:h-screen md:min-h-0 md:overflow-hidden">
+    <div className="app-shell relative min-h-screen text-ink md:flex md:h-dvh md:min-h-0 md:gap-3 md:overflow-hidden md:p-3">
+      <AmbientBackground />
       <Sidebar
         view={view}
         onViewChange={handleViewChange}
@@ -344,20 +407,23 @@ export default function Home() {
         activeDomain={domainId}
         onDomainSelect={handleDomainSelect}
       />
-      <div className="min-w-0 md:flex md:flex-1 md:flex-col md:overflow-hidden">
+      <div className="relative z-10 min-w-0 md:flex md:flex-1 md:flex-col md:gap-3 md:overflow-hidden">
         {/* 移动端顶栏：品牌 + 通知/主题/账号 + 视图切换 tabs（吸顶）。 */}
-        <header className="sticky top-0 z-30 border-b border-line bg-surface/85 px-3 py-2 backdrop-blur md:hidden">
+        <header className="command-bar panel-glass sticky top-0 z-30 border-x-0 border-t-0 px-3 py-2 xl:hidden md:static md:shrink-0 md:rounded-[18px] md:border">
           <div className="flex min-w-0 items-center justify-between gap-2">
             <div className="flex shrink-0 items-center gap-2 text-base font-semibold tracking-tight">
-              <span className="size-2.5 rounded-[4px] bg-gradient-brand" aria-hidden="true" />
-              <span>
+              <span className="relative grid size-7 place-items-center rounded-[9px] border border-brand/40 bg-brand/10 text-brand shadow-[inset_0_0_12px_color-mix(in_srgb,var(--brand)_18%,transparent)]" aria-hidden="true">
+                <span className="size-2 rounded-full border border-current shadow-[0_0_8px_currentColor]" />
+                <span className="absolute size-4 rounded-full border border-current/30" />
+              </span>
+              <span className="mobile-wordmark">
                 <span className="text-ink">auto</span>
                 <span className="text-gradient">News</span>
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <NotificationCenter onOpenItem={handleSelect} />
-              <ThemeToggle />
+              <ThemeToggle compact />
               <UserMenu compact />
             </div>
           </div>
@@ -407,16 +473,31 @@ export default function Home() {
           initial={{ opacity: 0, y: -8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
-          className="hidden h-14 shrink-0 items-center gap-3 border-b border-line bg-surface/70 px-4 backdrop-blur md:flex"
+          className="command-bar panel-glass relative z-30 hidden h-[62px] shrink-0 items-center gap-3 rounded-[20px] px-4 xl:flex"
         >
-          <span
-            aria-hidden="true"
-            className="size-1.5 shrink-0 rounded-full bg-success animate-blink"
-          />
-          <div className="flex min-w-0 items-baseline gap-2.5">
-            <h1 className="truncate text-sm font-semibold text-ink">{viewTitle}</h1>
-            <span className="hidden shrink-0 font-data text-[11px] text-ink-3 lg:inline">
-              {todayLabel} · 监测 {TOPICS.length} 个领域
+          <span className="relative grid size-9 shrink-0 place-items-center rounded-[12px] border border-brand/35 bg-brand/10 text-brand">
+            <span aria-hidden="true" className="absolute size-5 rounded-full border border-current/25" />
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-current shadow-[0_0_12px_currentColor] animate-blink" />
+          </span>
+          <div className="min-w-0">
+            <p className="font-data text-[9px] uppercase tracking-[0.24em] text-brand/75">
+              Live Intelligence Feed
+            </p>
+            <div className="mt-0.5 flex min-w-0 items-baseline gap-2.5">
+              <h1 className="truncate text-sm font-semibold text-ink">{viewTitle}</h1>
+              <span className="hidden shrink-0 font-data text-[10px] text-ink-3 xl:inline">
+                {todayLabel}
+              </span>
+            </div>
+          </div>
+          <div className="ml-3 hidden items-center gap-2 xl:flex">
+            <span className="telemetry-chip">
+              <span className="font-data text-[9px] uppercase tracking-[0.16em] text-ink-3">Page Nodes</span>
+              <strong className="font-data text-[11px] font-medium text-brand-ink">{visibleSignals.length}</strong>
+            </span>
+            <span className="telemetry-chip">
+              <span className="font-data text-[9px] uppercase tracking-[0.16em] text-ink-3">Channels</span>
+              <strong className="font-data text-[11px] font-medium text-accent">{TOPICS.length}</strong>
             </span>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">

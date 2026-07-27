@@ -235,7 +235,7 @@ export async function getLatestBrief(): Promise<BriefRun | null> {
       // 契约没有独立 since 字段，旧数据里它在 metadata 里，尽力回填。
       since: nonEmptyString(metadata?.since),
       brief_zh: briefZh,
-      summary_markdown: briefZh ?? nonEmptyString(row.summaryMarkdown),
+      summary_markdown: nonEmptyString(row.summaryMarkdown),
       metadata,
     };
   } catch (error) {
@@ -246,16 +246,20 @@ export async function getLatestBrief(): Promise<BriefRun | null> {
 
 /**
  * 某天 edition 的完整入选条目（「今日精选」全量列表）：契约没有按日期取条目的专用
- * 端点，这里沿全局列表（report_date 新→旧、rank 升序）向下翻页，收集目标日期的条目，
+ * 端点，这里沿信号列表向下翻页，收集目标日期的条目；登录态可请求 personal，
+ * 直接保留后端画像排序与个人订阅合并后的顺序，游客则使用全局 rank 顺序。
  * 遇到更早日期即停。只有最新一天的速递会走到这里，通常一两个翻页就收齐；
  * 页数上限兜底防止异常游标导致死循环。
  */
-export async function getBriefPicks(reportDate: string): Promise<ItemSummary[]> {
+export async function getBriefPicks(
+  reportDate: string,
+  sort: SignalSort = "global",
+): Promise<ItemSummary[]> {
   try {
     const picks: ItemSummary[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < 10; page += 1) {
-      const params = new URLSearchParams({ sort: "global", limit: String(PAGE_SIZE) });
+      const params = new URLSearchParams({ sort, limit: String(PAGE_SIZE) });
       if (cursor) params.set("cursor", cursor);
       const data = await apiListSignals(params);
       let reachedOlder = false;
@@ -270,7 +274,10 @@ export async function getBriefPicks(reportDate: string): Promise<ItemSummary[]> 
       if (reachedOlder || data.nextCursor == null) break;
       cursor = data.nextCursor;
     }
-    picks.sort((a, b) => (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER));
+    // personal 的返回顺序已经由后端画像权重 + 冷启动收缩计算完成，不能再用全局 rank 覆盖。
+    if (sort === "global") {
+      picks.sort((a, b) => (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER));
+    }
     return picks;
   } catch (error) {
     throw normalizeQueryError(error, "加载今日精选");

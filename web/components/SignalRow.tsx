@@ -31,6 +31,23 @@ const rowVariants: Variants = {
   show: { opacity: 1, y: 0, transition: { duration: 0.4, ease: [0.16, 1, 0.3, 1] } },
 };
 
+function CommentIcon() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true" className="size-3.5">
+      <path d="M3 4.2h14v9.1H8.2L4.4 16v-2.7H3V4.2Z" strokeLinejoin="round" />
+      <path d="M6.2 8.7h7.6" strokeLinecap="round" opacity=".65" />
+    </svg>
+  );
+}
+
+function StarIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg viewBox="0 0 20 20" fill={filled ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden="true" className="size-4">
+      <path d="m10 2.4 2.28 4.62 5.1.74-3.69 3.6.87 5.08L10 14.04l-4.56 2.4.87-5.08-3.69-3.6 5.1-.74L10 2.4Z" />
+    </svg>
+  );
+}
+
 export default function SignalRow({
   item,
   active,
@@ -42,7 +59,7 @@ export default function SignalRow({
   read?: boolean;
   onSelect: (id: string) => void;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
+  const ref = useRef<HTMLElement>(null);
   const { favorites, toggleFavorite } = useUser();
   const favOn = favorites.has(item.id);
 
@@ -55,37 +72,40 @@ export default function SignalRow({
   const category = item.category ?? "未分类";
 
   return (
-    // 外层是 div[role=button] 而非 <button>：行内要嵌 👍/👎/⭐ 按钮，HTML 不允许按钮套按钮。
-    // Enter/Space 选中后 stopPropagation，避免冒泡到 SignalList 的全局键 handler（Enter 会误开原文）。
-    // motion.div 承接 SignalList 容器的 variants 编排，只在挂载时做入场，后续重渲染不重复动画。
-    <motion.div
+    // 整卡打开详情的透明 button 与反馈按钮互为兄弟，不再使用 role=button 包裹原生按钮。
+    // 内容层 pointer-events:none，让点击落到整卡按钮；行尾操作重新开启 pointer-events。
+    <motion.article
       ref={ref}
       variants={rowVariants}
-      role="button"
-      tabIndex={0}
-      onClick={() => onSelect(item.id)}
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return;
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          e.stopPropagation();
-          onSelect(item.id);
-        }
-      }}
-      aria-current={active}
-      className={`relative mx-3 mb-2 block cursor-pointer scroll-mt-10 rounded-card border px-3.5 py-3 text-left transition-all duration-[180ms] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand ${
+      data-active={active}
+      className={`signal-card interactive-lift relative mx-3 mb-2 block scroll-mt-10 overflow-hidden rounded-card border px-3.5 py-3 text-left transition-all duration-[180ms] ${
         active
-          ? "border-brand/40 bg-brand-soft glow-brand"
-          : "border-line bg-surface hover:-translate-y-px hover:border-line-2 hover:shadow-card"
+          ? "border-brand/45 bg-brand-soft shadow-[0_0_0_1px_color-mix(in_srgb,var(--brand)_12%,transparent),0_12px_36px_-22px_var(--brand)]"
+          : "border-line bg-surface/75 hover:border-brand/30 hover:shadow-card"
       }`}
     >
+      <button
+        type="button"
+        data-signal-trigger="true"
+        aria-label={`查看信号：${title.primary}`}
+        aria-current={active}
+        onClick={() => onSelect(item.id)}
+        className="peer absolute inset-0 z-10 cursor-pointer rounded-card focus-visible:outline-none"
+      />
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-40 rounded-card opacity-0 ring-2 ring-inset ring-brand peer-focus-visible:opacity-100"
+      />
       {/* 选中态：左侧 3px 渐变指示条（设计规范 §3.2） */}
       {active && (
-        <span
+        <motion.span
+          layoutId="active-signal-indicator"
           aria-hidden="true"
-          className="absolute top-2.5 bottom-2.5 -left-px w-[3px] rounded-full bg-gradient-brand"
+          className="absolute bottom-2.5 -left-px top-2.5 z-30 w-[3px] rounded-full bg-gradient-brand"
+          transition={{ type: "spring", stiffness: 420, damping: 38 }}
         />
       )}
+      <div className="pointer-events-none relative z-20">
       {/* 顶部 meta 行：分类 chip · 探索 · 来源 · 相对时间；右侧分数色阶徽标（font-data）。 */}
       <span className="flex items-center gap-1.5 text-xs text-ink-3">
         <span
@@ -155,11 +175,11 @@ export default function SignalRow({
             className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-3"
             title={`${item.comment_count} 条评论`}
           >
-            <span aria-hidden="true">💬</span>
+            <CommentIcon />
             <span className="font-data">{item.comment_count}</span>
           </span>
         )}
-        <span className="ml-auto inline-flex items-center gap-1">
+        <span className="pointer-events-auto ml-auto inline-flex items-center gap-1">
           <FeedbackButtons item={item} size="sm" />
           <button
             type="button"
@@ -173,10 +193,11 @@ export default function SignalRow({
               favOn ? "text-gold" : "text-ink-3 hover:bg-surface-2 hover:text-gold"
             }`}
           >
-            ⭐
+            <StarIcon filled={favOn} />
           </button>
         </span>
       </span>
-    </motion.div>
+      </div>
+    </motion.article>
   );
 }

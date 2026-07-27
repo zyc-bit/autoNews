@@ -36,7 +36,7 @@ const KICKER = "text-[11px] font-medium uppercase tracking-[0.08em] text-ink-3";
 /** 入场编排：整体交错淡入上移，缓动与设计令牌 --ease-emphasized 一致。 */
 const container: Variants = {
   hidden: {},
-  show: { transition: { staggerChildren: 0.12, delayChildren: 0.05 } },
+  show: { transition: { staggerChildren: 0.07, delayChildren: 0.04 } },
 };
 const section: Variants = {
   hidden: { opacity: 0, y: 12 },
@@ -219,16 +219,26 @@ export default function SignalDetail({
     : null;
 
   return (
-    <article ref={scrollRef} className="w-full overflow-y-auto p-6 md:h-full md:flex-[2] md:p-10">
-      <div className="mx-auto max-w-[46rem]">
+    <article ref={scrollRef} className="reading-cone w-full overflow-y-auto p-5 md:h-full md:flex-[2] md:p-7 xl:p-9">
+      <div className="mx-auto max-w-[50rem]">
         {/* key 按条目 id 重挂：切换信号时入场编排重播一遍 */}
         <motion.div key={item.id} variants={container} initial="hidden" animate="show">
           {/* 头部：font-data kicker → chip 行 → 标题 → 原题 → 作者/主题/标识符 */}
-          <motion.header variants={section}>
-            <p className="font-data text-[11px] uppercase tracking-[0.3em] text-brand/70">
-              Signal Intel
-            </p>
-            <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-2 text-xs">
+          <motion.header
+            variants={section}
+            className="detail-hero card-holo relative overflow-hidden rounded-[18px] p-5 shadow-card sm:p-6"
+          >
+            <span aria-hidden="true" className="absolute inset-x-0 top-0 h-[2px] bg-gradient-brand" />
+            <div className="relative flex items-center gap-3">
+              <p className="font-data text-[10px] uppercase tracking-[0.3em] text-brand/80">
+                Signal Intel
+              </p>
+              <span aria-hidden="true" className="h-px flex-1 bg-gradient-to-r from-brand/35 to-transparent" />
+              <span className="font-data text-[9px] uppercase tracking-[0.16em] text-ink-3">
+                Node {item.id.slice(0, 6)}
+              </span>
+            </div>
+            <div className="relative mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-2 text-xs">
               {item.category && (
                 <span
                   className={`rounded-chip px-2.5 py-0.5 text-[11px] font-medium ${
@@ -278,18 +288,18 @@ export default function SignalDetail({
               )}
             </div>
 
-            <h1 className="mt-3.5 font-display text-[24px] font-bold leading-[1.4] tracking-[-0.01em] text-ink">
+            <h1 className="relative mt-4 font-display text-[24px] font-bold leading-[1.38] tracking-[-0.015em] text-ink sm:text-[27px]">
               {detailTitle}
             </h1>
             {isZh && title.original && (
-              <p className="mt-2 text-[15px] leading-[1.6] text-ink-3">原题：{title.original}</p>
+              <p className="relative mt-2 text-[15px] leading-[1.6] text-ink-3">原题：{title.original}</p>
             )}
             {!isZh && title.primary && title.primary !== item.title && (
-              <p className="mt-2 text-sm leading-[1.6] text-ink-3">中文标题：{title.primary}</p>
+              <p className="relative mt-2 text-sm leading-[1.6] text-ink-3">中文标题：{title.primary}</p>
             )}
 
             {(authors.length > 0 || topics.length > 0 || item.doi || item.arxiv_id) && (
-              <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-ink-3">
+              <div className="relative mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-line/70 pt-3 text-xs text-ink-3">
                 {authors.length > 0 && (
                   <span>
                     {authors.slice(0, 6).join("、")}
@@ -319,8 +329,9 @@ export default function SignalDetail({
             <motion.section
               variants={section}
               title="综合评分（0–1）：相关性 / 新颖性 / 可信度 / 影响力加权"
-              className="mt-6 rounded-card border border-line bg-surface/70 p-4 shadow-card"
+              className="relative mt-5 overflow-hidden rounded-[18px] border border-line bg-surface/65 p-4 shadow-card backdrop-blur-sm"
             >
+              <span aria-hidden="true" className="absolute inset-y-0 left-0 w-px bg-gradient-to-b from-brand via-accent to-transparent opacity-70" />
               <div className="flex items-center gap-4">
                 <div className="flex shrink-0 items-baseline gap-1">
                   <span
@@ -335,9 +346,11 @@ export default function SignalDetail({
                 <div className="min-w-0 flex-1">
                   <span className={KICKER}>综合评分</span>
                   <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface-2">
-                    <div
+                    <motion.div
                       className={`h-full rounded-full ${scoreTones(score).bar}`}
-                      style={{ width: `${Math.min(100, Math.max(0, score * 100))}%` }}
+                      initial={{ width: 0 }}
+                      animate={{ width: `${Math.min(100, Math.max(0, score * 100))}%` }}
+                      transition={{ duration: 0.75, delay: 0.2 }}
                     />
                   </div>
                 </div>
@@ -353,11 +366,11 @@ export default function SignalDetail({
                         </span>
                       </div>
                       <div className="mt-1 h-1 overflow-hidden rounded-full bg-surface-2">
-                        <div
+                        <motion.div
                           className={`h-full rounded-full ${scoreTones(dim.value).bar}`}
-                          style={{
-                            width: `${Math.min(100, Math.max(0, dim.value * 100))}%`,
-                          }}
+                          initial={{ width: 0 }}
+                          animate={{ width: `${Math.min(100, Math.max(0, dim.value * 100))}%` }}
+                          transition={{ duration: 0.65, delay: 0.28 }}
                         />
                       </div>
                     </div>
@@ -470,7 +483,7 @@ export default function SignalDetail({
         <CommentsSection itemId={item.id} />
 
         {/* 吸底操作条：panel-glass 毛玻璃浮动在正文之上；sticky 保持文档流，滚到底时自然归位不遮内容。 */}
-        <div className="sticky bottom-4 z-10 mt-10">
+        <div className="action-dock sticky z-10 mt-10">
           <div className="panel-glass flex flex-wrap items-center gap-2 rounded-pop px-3 py-2 shadow-pop">
             <FeedbackButtons item={item} />
             {onToggleStar && (

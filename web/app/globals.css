@@ -17,11 +17,11 @@
   --surface-2: #e6ecf5;
   --ink: #0b1424;
   --ink-2: #48556e;
-  --ink-3: #8090a8;
+  --ink-3: #5c6b82;
   --line: #dfe6f0;
   --line-2: #c8d4e4;
-  --brand: #0891b2;
-  --brand-ink: #0e7490;
+  --brand: #087d96;
+  --brand-ink: #075f73;
   --brand-soft: #dcf5fc;
   --accent: #7c3aed;
   --gold: #d97706;
@@ -54,10 +54,8 @@
   --ease-standard: cubic-bezier(0.2, 0.6, 0.2, 1);
   --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
 
-  /* 全局氛围层（body::before 消费）：浅色下更克制 */
+  /* 静态网格的主题透明度 */
   --ambient-grid: color-mix(in srgb, var(--line-2) 20%, transparent);
-  --ambient-glow-brand: color-mix(in srgb, var(--brand) 7%, transparent);
-  --ambient-glow-accent: color-mix(in srgb, var(--accent) 6%, transparent);
 
   /* 兼容旧变量名，防止遗漏引用 */
   --background: var(--canvas);
@@ -71,7 +69,7 @@
   --surface-2: #121b31;
   --ink: #e7eefb;
   --ink-2: #93a4c0;
-  --ink-3: #5d6e8a;
+  --ink-3: #7c8ca7;
   --line: #1a2540;
   --line-2: #2b3d61;
   --brand: #22d3ee;
@@ -92,10 +90,8 @@
   --shadow-card: 0 1px 2px rgb(0 0 0 / 0.5), 0 12px 32px -16px rgb(1 5 16 / 0.8);
   --shadow-pop: 0 2px 6px rgb(0 0 0 / 0.5), 0 24px 64px -20px rgb(1 5 16 / 0.9);
 
-  /* 全局氛围层：深色下网格与辉光更明显，构成「作战室底板」 */
+  /* 深色下网格更明显，构成「作战室底板」 */
   --ambient-grid: color-mix(in srgb, var(--line-2) 32%, transparent);
-  --ambient-glow-brand: color-mix(in srgb, var(--brand) 13%, transparent);
-  --ambient-glow-accent: color-mix(in srgb, var(--accent) 11%, transparent);
 
   --background: var(--canvas);
   --foreground: var(--ink);
@@ -205,6 +201,16 @@
   }
   50% {
     opacity: 0.25;
+  }
+}
+
+/* 控制台边缘的流光：只移动渐变背景，不触发布局。 */
+@keyframes hud-line {
+  from {
+    background-position: 200% 50%;
+  }
+  to {
+    background-position: -200% 50%;
   }
 }
 
@@ -376,9 +382,205 @@ body {
     sans-serif;
 }
 
-/* 全局氛围层：固定网格 + 青/紫径向辉光，构成「作战室底板」。
-   静态背景（无 JS、无滚动重绘、无动画），透明度由 --ambient-* 令牌按主题调节；
-   位于所有内容之下，面板覆盖处自然隐藏。 */
+/* 页面级应用外壳：环境层与内容层隔离，避免装饰影响任何点击与滚动。 */
+.app-shell {
+  isolation: isolate;
+}
+
+/* 悬浮式工作舱。四角 HUD 标记通过多重线性渐变绘制，不引入图片资源。 */
+.workspace-panel {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--line-2) 72%, transparent);
+  background:
+    linear-gradient(color-mix(in srgb, var(--brand) 70%, transparent), color-mix(in srgb, var(--brand) 70%, transparent)) left top / 18px 1px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--brand) 70%, transparent), color-mix(in srgb, var(--brand) 70%, transparent)) left top / 1px 18px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--accent) 65%, transparent), color-mix(in srgb, var(--accent) 65%, transparent)) right top / 18px 1px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--accent) 65%, transparent), color-mix(in srgb, var(--accent) 65%, transparent)) right top / 1px 18px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--brand) 45%, transparent), color-mix(in srgb, var(--brand) 45%, transparent)) left bottom / 18px 1px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--brand) 45%, transparent), color-mix(in srgb, var(--brand) 45%, transparent)) left bottom / 1px 18px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--accent) 45%, transparent), color-mix(in srgb, var(--accent) 45%, transparent)) right bottom / 18px 1px no-repeat,
+    linear-gradient(color-mix(in srgb, var(--accent) 45%, transparent), color-mix(in srgb, var(--accent) 45%, transparent)) right bottom / 1px 18px no-repeat,
+    color-mix(in srgb, var(--surface) 84%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--ink) 4%, transparent),
+    0 18px 50px -28px rgb(0 0 0 / 0.7);
+  backdrop-filter: blur(18px) saturate(1.28);
+  -webkit-backdrop-filter: blur(18px) saturate(1.28);
+}
+
+.workspace-panel::after {
+  content: "";
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  left: 8%;
+  width: 38%;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--brand), var(--accent), transparent);
+  background-size: 200% 100%;
+  opacity: 0.7;
+  animation: hud-line 7s linear infinite;
+}
+
+.command-bar {
+  position: relative;
+  overflow: visible;
+  box-shadow: 0 12px 38px -28px rgb(0 0 0 / 0.8);
+}
+
+.command-bar::after {
+  content: "";
+  position: absolute;
+  inset-inline: 5%;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--brand), var(--accent), transparent);
+  background-size: 200% 100%;
+  opacity: 0.65;
+  animation: hud-line 8s linear infinite;
+}
+
+.compact-theme-toggle {
+  border-color: color-mix(in srgb, var(--brand) 40%, transparent);
+}
+
+.compact-theme-toggle:hover {
+  border-color: color-mix(in srgb, var(--brand) 68%, transparent);
+}
+
+.telemetry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2rem;
+  border: 1px solid color-mix(in srgb, var(--line-2) 62%, transparent);
+  border-radius: 999px;
+  padding-inline: 0.65rem;
+  background: color-mix(in srgb, var(--surface-2) 54%, transparent);
+}
+
+/* 信号卡的掠光反馈。光带只在 hover/选中时出现，触屏上不会持续闪烁。 */
+.signal-card {
+  isolation: isolate;
+}
+
+.signal-card::after {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    transparent 16%,
+    color-mix(in srgb, var(--brand) 8%, transparent) 42%,
+    color-mix(in srgb, var(--accent) 12%, transparent) 50%,
+    transparent 72%
+  );
+  transform: translateX(-115%);
+  transition: transform 650ms var(--ease-emphasized);
+}
+
+.signal-card:hover::after,
+.signal-card[data-active="true"]::after {
+  transform: translateX(115%);
+}
+
+.brief-card::before,
+.detail-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 12% 0%, color-mix(in srgb, var(--brand) 16%, transparent), transparent 42%),
+    radial-gradient(circle at 90% 16%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 38%);
+}
+
+.detail-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--line-2) 19%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--line-2) 19%, transparent) 1px, transparent 1px);
+  background-size: 52px 52px;
+  background-position: -1px -1px;
+}
+
+/* 阅读光锥：中心用半透明 surface 压住网格，边缘仍保留空间感。 */
+.reading-cone {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--surface) 32%, transparent) 9%,
+    color-mix(in srgb, var(--surface) 50%, transparent) 50%,
+    color-mix(in srgb, var(--surface) 32%, transparent) 91%,
+    transparent
+  );
+}
+
+.action-dock {
+  bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+/* 只在具备精确指针的设备上启用位移，避免触屏出现“粘住”的 hover。 */
+@media (hover: hover) and (pointer: fine) {
+  .interactive-lift {
+    transition:
+      transform var(--duration-standard) var(--ease-emphasized),
+      border-color var(--duration-standard) var(--ease-standard),
+      box-shadow var(--duration-standard) var(--ease-standard);
+  }
+
+  .interactive-lift:hover {
+    transform: translate3d(0, -2px, 0);
+  }
+}
+
+@media (max-width: 767px) {
+  .command-bar {
+    border-top-width: 0;
+    border-right-width: 0;
+    border-left-width: 0;
+    border-radius: 0;
+  }
+
+  .workspace-panel {
+    isolation: auto;
+    overflow: visible;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .workspace-panel::after {
+    display: none;
+  }
+
+  .detail-grid {
+    background-image: none;
+  }
+}
+
+@media (max-width: 349px) {
+  .mobile-wordmark {
+    display: none;
+  }
+}
+
+@media (max-width: 380px) {
+  .brief-card-date {
+    flex-basis: calc(100% - 2.25rem);
+    margin-top: -0.15rem;
+    margin-left: 2.25rem;
+  }
+}
+
+/* 全局氛围层只负责静态网格；动态光场交给 AmbientBackground，避免重复叠层。 */
 body::before {
   content: "";
   position: fixed;
@@ -386,12 +588,9 @@ body::before {
   z-index: -1;
   pointer-events: none;
   background-image:
-    radial-gradient(ellipse 60% 45% at 12% -10%, var(--ambient-glow-brand), transparent 70%),
-    radial-gradient(ellipse 50% 40% at 88% -5%, var(--ambient-glow-accent), transparent 70%),
-    radial-gradient(ellipse 70% 55% at 50% 115%, var(--ambient-glow-brand), transparent 75%),
     linear-gradient(to right, var(--ambient-grid) 1px, transparent 1px),
     linear-gradient(to bottom, var(--ambient-grid) 1px, transparent 1px);
-  background-size: auto, auto, auto, 44px 44px, 44px 44px;
+  background-size: 44px 44px;
 }
 
 /* 选中文本：品牌浅底 + 品牌文字色，两主题共用同一组令牌自动适配 */

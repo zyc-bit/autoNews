@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
 import { UserProvider } from "@/lib/user";
+import MotionProvider from "@/components/MotionProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -42,7 +43,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="font-sans antialiased bg-canvas text-ink">
-        <UserProvider>{children}</UserProvider>
+        <MotionProvider>
+          <UserProvider>{children}</UserProvider>
+        </MotionProvider>
       </body>
     </html>
   );

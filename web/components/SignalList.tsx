@@ -16,10 +16,10 @@ import SignalRow from "./SignalRow";
 /** 分类 chips 的固定展示顺序；渲染时只保留实际有数据的分类。 */
 const CATEGORY_ORDER = ["研究", "产品", "观点", "政策", "行业", "其他", "未分类"];
 
-/** 列表区容器：仅负责入场编排（staggerChildren 0.12s 交错），自身无视觉变化。 */
+/** 列表区容器：轻量交错入场，15 条时最后一条仍会在约 0.65s 内启动。 */
 const listVariants: Variants = {
   hidden: {},
-  show: { transition: { staggerChildren: 0.12, delayChildren: 0.04 } },
+  show: { transition: { staggerChildren: 0.045, delayChildren: 0.025 } },
 };
 
 /** 列表头（速递卡/排序切换/搜索）的入场：淡入 + 上移，0.35s。 */
@@ -46,6 +46,8 @@ function SkeletonRows() {
 export default function SignalList({
   signals,
   brief,
+  briefPicks,
+  personalizedFor,
   selectedId,
   onSelect,
   readIds,
@@ -67,6 +69,8 @@ export default function SignalList({
 }: {
   signals: ItemSummary[];
   brief: BriefRun | null;
+  briefPicks: ItemSummary[];
+  personalizedFor: string | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
   readIds?: Set<string>;
@@ -137,7 +141,7 @@ export default function SignalList({
   /** 键盘导航用的可见顺序：速递入口在最前，然后按分组展开。 */
   const flatIds = useMemo(() => {
     const ids: string[] = [];
-    if (brief?.summary_markdown) ids.push(BRIEF_ID);
+    if (brief?.summary_markdown || brief?.brief_zh) ids.push(BRIEF_ID);
     for (const b of BUCKETS) for (const s of groups[b] ?? []) ids.push(s.id);
     return ids;
   }, [groups, brief]);
@@ -161,6 +165,12 @@ export default function SignalList({
         }
         return;
       }
+      // 原生控件、弹层和菜单拥有自己的键盘语义；不能让全局 J/K/方向键穿透到背后的列表。
+      const inInteractiveSurface =
+        target instanceof HTMLSelectElement ||
+        (target.closest("[data-signal-trigger='true']") === null &&
+          target.closest("button, a, [role='dialog'], [role='menu'], [role='listbox']") !== null);
+      if (inInteractiveSurface) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "/") {
         e.preventDefault();
@@ -205,7 +215,7 @@ export default function SignalList({
   return (
     <div
       ref={scrollRef}
-      className="signal-list-scroll w-full border-b border-line bg-surface md:h-full md:flex-1 md:overflow-y-auto md:border-b-0"
+      className="signal-list-scroll w-full border-b border-line bg-surface md:h-full md:flex-1 md:overflow-y-auto md:border-b-0 md:bg-transparent"
     >
       {/* 列表头：速递卡 / 排序切换 / 搜索分类，入场淡入。 */}
       <motion.div
@@ -214,7 +224,21 @@ export default function SignalList({
         animate="show"
         className="space-y-3 p-4"
       >
-        <BriefCard run={brief} active={selectedId === BRIEF_ID} onSelect={() => onSelect(BRIEF_ID)} />
+        <div className="flex items-center gap-2 px-0.5">
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-success shadow-[0_0_8px_var(--success)] animate-blink" />
+          <span className="font-data text-[9px] uppercase tracking-[0.24em] text-ink-3">Signal Stream</span>
+          <span aria-hidden="true" className="h-px flex-1 bg-gradient-to-r from-line-2/70 to-transparent" />
+          <span className="font-data text-[10px] text-ink-3">
+            {String(signals.length).padStart(2, "0")} NODES
+          </span>
+        </div>
+        <BriefCard
+          run={brief}
+          picks={briefPicks}
+          personalizedFor={personalizedFor}
+          active={selectedId === BRIEF_ID}
+          onSelect={() => onSelect(BRIEF_ID)}
+        />
         {briefError && <DataError message={briefError} onRetry={onRetryBrief} compact />}
         {paginated && sortMode && onSortModeChange && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
