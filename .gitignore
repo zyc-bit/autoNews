@@ -7,3 +7,6 @@ __pycache__/
 .ruff_cache/
 *.py[cod]
 *.sqlite3
+node_modules/
+dist/
+.next/
