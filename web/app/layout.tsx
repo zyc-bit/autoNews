@@ -29,9 +29,9 @@ const jetbrainsMono = JetBrains_Mono({
   display: "swap",
 });
 
-// 阻塞执行，避免首屏主题闪烁；key/取值/解析规则需与 lib/theme.ts 保持一致。
-// 深色为主角主题：无本地偏好时默认 dark。
-const THEME_INIT_SCRIPT = `(function(){try{var KEY="autonews.theme.v3";var s=localStorage.getItem(KEY);var pref=s==="light"||s==="dark"||s==="system"?s:"dark";var dark=pref==="dark"||(pref==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);var root=document.documentElement;root.classList.toggle("dark",dark);root.style.colorScheme=dark?"dark":"light";}catch(e){}})();`;
+// 阻塞执行，避免首屏主题闪烁；key/取值/解析规则需与 lib/theme.ts 保持一致
+// （包括 DEFAULT_THEME_PREFERENCE —— 这里无法 import，改动时两处一起改）。
+const THEME_INIT_SCRIPT = `(function(){try{var KEY="autonews.theme.v4";var s=localStorage.getItem(KEY);var pref=s==="light"||s==="dark"||s==="system"?s:"light";var dark=pref==="dark"||(pref==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);var root=document.documentElement;root.classList.toggle("dark",dark);root.style.colorScheme=dark?"dark":"light";}catch(e){}})();`;
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (

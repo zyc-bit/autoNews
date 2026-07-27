@@ -91,9 +91,9 @@ export default function ThemeToggle({ compact = false }: ThemeToggleProps) {
   const pillId = useId();
 
   if (compact) {
-    const currentOption = OPTIONS.find((option) => option.value === preference) ?? OPTIONS[1];
+    const currentOption = OPTIONS.find((option) => option.value === preference) ?? OPTIONS[0];
     const nextPreference = NEXT_THEME[preference];
-    const nextOption = OPTIONS.find((option) => option.value === nextPreference) ?? OPTIONS[2];
+    const nextOption = OPTIONS.find((option) => option.value === nextPreference) ?? OPTIONS[1];
     const accessibilityHint = mounted
       ? `当前为${currentOption.title}，点击切换至${nextOption.title}`
       : "主题切换，正在读取当前设置";
