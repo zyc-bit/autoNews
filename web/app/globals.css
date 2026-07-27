@@ -148,6 +148,12 @@
     var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
     "Liberation Mono", monospace;
 
+  /* 报纸衬线 → font-serif：只给头版报头与头条大标题用（B1 的「一手学术情报」分量）。
+     中文衬线体积过大不走 next/font，全部走系统栈；缺字时自然回退到默认无衬线。 */
+  --font-serif:
+    Georgia, "Times New Roman", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC",
+    "STSong", SimSun, serif;
+
   /* 缓动 → ease-standard / ease-emphasized */
   --ease-standard: var(--ease-standard);
   --ease-emphasized: var(--ease-emphasized);
@@ -578,6 +584,89 @@ body {
     margin-top: -0.15rem;
     margin-left: 2.25rem;
   }
+}
+
+/* ==========================================================================
+   头版 + 长河（B1 × B3）：报纸排版层
+   上区（头版）与下区（长河）共用同一套线条语言——没有卡片边框，只有
+   分隔线、留白与字号阶梯，两个区衔接处才不会像两个网站拼起来。
+   ========================================================================== */
+
+/* 报头粗墨线：报纸的「刊头下双线」。深色主题下 ink 是近白，压到 62% 免得刺眼。 */
+.rule-heavy {
+  height: 5px;
+  border-top: 3px solid color-mix(in srgb, var(--ink) 62%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--ink) 38%, transparent);
+}
+
+/* 栏目标签行右侧的延伸细线（「今天 ————————」）。 */
+.section-rule {
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-2), transparent);
+}
+
+/* 长河的中轴框线：桌面端在正文两侧各一条极淡竖线，把视线锁在这一栏里。 */
+.river-rail::before,
+.river-rail::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--line-2) 45%, transparent);
+}
+.river-rail::before {
+  left: -34px;
+}
+.river-rail::after {
+  right: -34px;
+}
+@media (max-width: 1023px) {
+  .river-rail::before,
+  .river-rail::after {
+    display: none;
+  }
+}
+
+/* 长河条目：折叠态无容器（只有底部细线），展开态才长出面板底与描边。
+   hover 的淡底稍稍溢出到栏外，读起来像整行被点亮而不是一张卡片浮起来。 */
+.river-item {
+  position: relative;
+  border-bottom: 1px solid var(--line);
+  transition:
+    background-color var(--duration-standard) var(--ease-standard),
+    box-shadow var(--duration-standard) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .river-item:not([data-expanded="true"]):hover {
+    background: color-mix(in srgb, var(--surface) 55%, transparent);
+    box-shadow:
+      -14px 0 0 color-mix(in srgb, var(--surface) 55%, transparent),
+      14px 0 0 color-mix(in srgb, var(--surface) 55%, transparent);
+  }
+}
+.river-item[data-expanded="true"] {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  box-shadow:
+    -14px 0 0 color-mix(in srgb, var(--surface) 82%, transparent),
+    14px 0 0 color-mix(in srgb, var(--surface) 82%, transparent);
+}
+
+/* 高分条目（≥0.65）的左侧品牌色标：折叠时是一小截，展开后贯穿整条。 */
+.river-item[data-hot="true"]::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 18px;
+  width: 3px;
+  height: 30px;
+  border-radius: 2px;
+  background: var(--gradient-brand);
+  transition: height var(--duration-slow) var(--ease-emphasized);
+}
+.river-item[data-hot="true"][data-expanded="true"]::before {
+  height: calc(100% - 36px);
 }
 
 /* 全局氛围层只负责静态网格；动态光场交给 AmbientBackground，避免重复叠层。 */

@@ -40,10 +40,28 @@ const PROSE_CLASSES = [
   "prose-img:rounded-card",
 ].join(" ");
 
+/**
+ * 紧凑档：长河的原地展开区栏宽只有 720px，且正文上方就是 13.5px 的要点列表，
+ * 用默认 prose 尺度会出现明显的字号台阶，这里整体降一档并压掉首元素的上边距。
+ */
+const COMPACT_CLASSES = [
+  "prose-sm",
+  "prose-h2:mt-7 prose-h2:mb-3 prose-h2:text-[17px]",
+  "prose-h3:mt-5 prose-h3:mb-2 prose-h3:text-[15px]",
+  "prose-p:leading-[1.8] prose-li:leading-[1.8]",
+  "[&>*:first-child]:mt-0",
+].join(" ");
+
 /** 渲染速递/正文 markdown。外链一律新标签页打开。纯展示，可作为 Server Component。 */
-export default function Markdown({ children }: { children: string }) {
+export default function Markdown({
+  children,
+  compact = false,
+}: {
+  children: string;
+  compact?: boolean;
+}) {
   return (
-    <div className={PROSE_CLASSES}>
+    <div className={compact ? `${PROSE_CLASSES} ${COMPACT_CLASSES}` : PROSE_CLASSES}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{

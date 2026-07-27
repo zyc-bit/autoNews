@@ -64,6 +64,15 @@ export function relativeTime(value: string | null): string {
   return `${Math.floor(diffH / 24)} 天前`;
 }
 
+/** 「星期X」（北京时区）。纯日历日按字面解析，避免负时区访客差一天。 */
+export function formatWeekday(value: string | null): string {
+  if (!value) return "";
+  const iso = DATE_ONLY.test(value) ? `${value}T00:00:00+08:00` : value;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleDateString("zh-CN", { timeZone: DISPLAY_TZ, weekday: "long" });
+}
+
 export type Bucket = "今天" | "昨天" | "本周" | "更早";
 export const BUCKETS: Bucket[] = ["今天", "昨天", "本周", "更早"];
 

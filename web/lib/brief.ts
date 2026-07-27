@@ -10,20 +10,11 @@ import { getTitleDisplay, localizeTitleFallback } from "./title";
 import { getTopicLabel, TOPICS } from "./topics";
 import type { ItemSummary } from "./types";
 
-export const BRIEF_ID = "__brief__";
-
 const DEEP_DIVE_RE = /^(?:#{2,6}\s*(?:Deep Dive|深度解读)|\*\*(?:Deep Dive|深度解读)\*\*)\s*$/i;
 const NEXT_PICK_RE = /^(?:###\s+\d+[.、]|##\s+\*\*\d+[.、])/;
 const TAIL_RE = /^##\s+(Method|Run Metadata|方法说明|运行元数据)\s*$/i;
 const HEADER_META_RE = /^(Generated|Window|Mode|生成时间|数据窗口|模式)[:：]/;
 const ITEM_BLOCK_RE = /^(Why selected|Evidence|Risks\s*\/\s*caveats|入选理由|证据链接|风险提示)[:：]\s*$/i;
-
-/** 提取每条 pick 的标题（入口卡预览用）。 */
-export function briefPicks(md: string): string[] {
-  const standard = [...md.matchAll(/^###\s+\d+[.、]\s*\[([^\]]+)\]/gm)];
-  const bold = [...md.matchAll(/^##\s+\*\*\d+[.、]\s*\[([^\]]+)\]/gm)];
-  return [...standard, ...bold].map((match) => localizeTitleFallback(match[1]));
-}
 
 /** 「作者未知」对阅读没有信息量，清洗时直接丢弃这行（兼容英文源 Unknown authors 与已中文化两种形态）。 */
 const UNKNOWN_AUTHORS_RE = /^-\s*(Authors:\s*Unknown authors|作者：\s*作者未知)\s*$/i;

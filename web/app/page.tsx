@@ -1,36 +1,40 @@
 "use client";
 
+// 主界面 =「上下双区」：
+//   上区 = B1 头版——编辑导读 + 唯一头条 + 大号编辑评级，回答「今天最该读什么」；
+//   下区 = B3 长河——单栏时间流，点标题原地展开通读，不跳页、不丢滚动位置。
+// 两区不重复同一条信号：头条只在头版出现，长河从今天的第二条开始。
+// 侧栏与详情栏都已删除，导航能力收进 ⌘K 命令面板 + 长河顶部的一行状态条。
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { motion } from "framer-motion";
-import type { BriefRun, Item, ItemSummary } from "@/lib/types";
+import type { BriefRun, ItemSummary } from "@/lib/types";
 import {
   DataQueryError,
   getBriefPicks,
-  getSignal,
   getLatestBrief,
   listFavoriteSignals,
   normalizeQueryError,
   queryErrorMessage,
   type SignalSort,
 } from "@/lib/queries";
-import { BRIEF_ID } from "@/lib/brief";
-import { TOPICS, getTopicLabel } from "@/lib/topics";
-import { formatDate } from "@/lib/format";
+import { getTopicLabel, TOPICS } from "@/lib/topics";
 import { useLocalIdSet } from "@/lib/useLocalIdSet";
-import { usePagedSignals } from "@/lib/usePagedSignals";
+import { useSignalDetails } from "@/lib/useSignalDetails";
+import { categoryOf, countCategories, type CategoryCount } from "@/lib/category";
+import { useSignalRiver } from "@/lib/useSignalRiver";
 import { useUser } from "@/lib/user";
-import Sidebar, { type SidebarView } from "@/components/Sidebar";
-import SignalList from "@/components/SignalList";
-import SignalDetail from "@/components/SignalDetail";
-import BriefDetail from "@/components/BriefDetail";
-import SourceRequestDialog from "@/components/SourceRequestDialog";
-import NotificationCenter from "@/components/NotificationCenter";
-import ThemeToggle from "@/components/ThemeToggle";
-import UserMenu from "@/components/UserMenu";
-import Loading from "@/components/Loading";
-import EmptyState from "@/components/EmptyState";
-import DataError from "@/components/DataError";
 import AmbientBackground from "@/components/AmbientBackground";
+import Broadsheet from "@/components/Broadsheet";
+import CategoryRail from "@/components/CategoryRail";
+import CommandPalette, { type RiverView } from "@/components/CommandPalette";
+import EmptyState from "@/components/EmptyState";
+import Masthead from "@/components/Masthead";
+import River from "@/components/River";
+import RiverItem from "@/components/RiverItem";
+import SourceRequestDialog from "@/components/SourceRequestDialog";
+
+/** 头条轮播的条数：多到值得轮播，又不至于把太多今日条目从长河里藏走。 */
+const LEAD_COUNT = 4;
 
 type BriefPicksState = {
   key: string | null;
@@ -40,68 +44,43 @@ type BriefPicksState = {
 };
 
 export default function Home() {
-  const { user, authLoading, requestLogin, favorites, toggleFavorite, trackClick } = useUser();
+  const { user, authLoading, requestLogin, favorites, trackClick } = useUser();
+
   const [brief, setBrief] = useState<BriefRun | null>(null);
-  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [briefLoading, setBriefLoading] = useState(true);
   const [briefError, setBriefError] = useState<DataQueryError | null>(null);
+  const [briefOpen, setBriefOpen] = useState(false);
   const [briefPicksState, setBriefPicksState] = useState<BriefPicksState>({
     key: null,
     items: [],
     loading: false,
     error: null,
   });
-  const [briefPicksRetry, setBriefPicksRetry] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Item | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<DataQueryError | null>(null);
-  const [detailRetry, setDetailRetry] = useState(0);
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
-  const [view, setView] = useState<SidebarView>("all");
-  const [domainId, setDomainId] = useState<string | null>(null);
-  // 默认「为我推荐」；未登录时服务端自动回退 global，SignalList 有对应的禁用+登录引导。
+
+  const [view, setView] = useState<RiverView>("all");
+  const [topicId, setTopicId] = useState<string | null>(null);
+  // 栏目（研究/产品/观点/…）：只筛长河，不影响头版。
+  const [category, setCategory] = useState<string | null>(null);
+  // 默认「为我推荐」；未登录时服务端自动回退 global。
   const [sortMode, setSortMode] = useState<SignalSort>("personal");
-  // 切换账号后列表按新身份重新拉取（my_feedback / isFavorite / personal 排序都与身份相关）。
-  const paged = usePagedSignals(view === "domain" ? domainId : null, sortMode, user?.id ?? null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  // 通知/命令面板可能指向当前长河窗口之外的条目，单独钉在长河顶部展示。
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
+
   const [starredSignals, setStarredSignals] = useState<ItemSummary[]>([]);
   const [starredLoading, setStarredLoading] = useState(false);
   const [starredError, setStarredError] = useState<DataQueryError | null>(null);
   const [starredRetry, setStarredRetry] = useState(0);
-  // 已加载过的详情按 id 缓存，切回不重复请求。
-  const detailCache = useRef(new Map<string, Item>());
+
   const { ids: readIds, add: markRead } = useLocalIdSet("autonews.read.v1");
-  const briefPicksKey =
-    !authLoading && brief?.report_date
-      ? `${brief.report_date}:${user?.id ?? "anonymous"}`
-      : null;
-  // 渲染时校验 owner/date，而不是等待 effect 清空，杜绝账号切换瞬间复用上一人的个人订阅条目。
-  const briefPicks = briefPicksState.key === briefPicksKey ? briefPicksState.items : [];
-  const briefPicksLoading =
-    briefPicksKey !== null &&
-    (briefPicksState.key !== briefPicksKey || briefPicksState.loading);
-  const briefPicksError =
-    briefPicksState.key === briefPicksKey ? briefPicksState.error : null;
+  const userKey = user?.id ?? null;
+  const details = useSignalDetails(userKey);
+  // 栏目不参与数据加载：它只是同一批条目的不同视图，混进来会让计数随点击而变。
+  const river = useSignalRiver(sortMode, userKey, view === "all" ? topicId : null);
 
-  const handleViewChange = (next: SidebarView) => {
-    setView(next);
-    setDomainId(null);
-    setSelectedId(null);
-    setMobileDetailOpen(false);
-  };
-
-  const handleDomainSelect = (id: string) => {
-    if (view === "domain" && domainId === id) {
-      setView("all");
-      setDomainId(null);
-    } else {
-      setView("domain");
-      setDomainId(id);
-    }
-    setSelectedId(null);
-    setMobileDetailOpen(false);
-  };
-
+  // ---------- 每日速递 ----------
   const loadBrief = useCallback(() => {
     setBriefLoading(true);
     setBriefError(null);
@@ -116,8 +95,8 @@ export default function Home() {
     setBriefLoading(true);
     setBriefError(null);
     getLatestBrief()
-      .then((b) => {
-        if (active) setBrief(b);
+      .then((value) => {
+        if (active) setBrief(value);
       })
       .catch((cause) => {
         if (active) setBriefError(normalizeQueryError(cause, "加载每日速递"));
@@ -130,8 +109,12 @@ export default function Home() {
     };
   }, []);
 
-  // 日报三块内容共用同一份排序：登录后严格采用后端 personal 顺序，游客采用 global。
-  // 请求状态携带 owner/date；账号切换后的第一次 render 就会拒绝旧 owner 数据。
+  // 今日精选：登录后严格采用后端 personal 顺序，游客采用 global。
+  // 请求状态携带 owner/date，账号切换后的第一次 render 就会拒绝旧 owner 的数据。
+  const briefPicksKey =
+    !authLoading && brief?.report_date ? `${brief.report_date}:${user?.id ?? "anonymous"}` : null;
+  const briefPicks = briefPicksState.key === briefPicksKey ? briefPicksState.items : [];
+
   useEffect(() => {
     if (authLoading || !brief?.report_date) return;
     let active = true;
@@ -147,24 +130,16 @@ export default function Home() {
             key,
             items: [],
             loading: false,
-            error: normalizeQueryError(cause, "加载个性化日报"),
+            error: normalizeQueryError(cause, "加载今日精选"),
           });
         }
       });
     return () => {
       active = false;
     };
-  }, [authLoading, brief?.report_date, user?.id, briefPicksRetry]);
+  }, [authLoading, brief?.report_date, user?.id, user]);
 
-  // 落地视图：数据首次就绪后优先今日速递，其次翻页视图第一条；一旦有选中值（含用户手动选择）就不再触发。
-  useEffect(() => {
-    if (selectedId !== null || view !== "all" || paged.loading || briefLoading) return;
-    if (brief?.summary_markdown || brief?.brief_zh) setSelectedId(BRIEF_ID);
-    else if (paged.signals.length > 0) setSelectedId(paged.signals[0].id);
-  }, [selectedId, view, paged.loading, paged.signals, briefLoading, brief]);
-
-  // 收藏：登录后走服务端列表（不受翻页窗口限制）；favorites 集合变化（收藏/取消）即刷新。
-  // 未登录清空并展示登录引导，不再回退 localStorage（旧本地收藏在首次登录时已合并上传）。
+  // ---------- 收藏 ----------
   useEffect(() => {
     if (view !== "starred") return;
     if (!user) {
@@ -191,332 +166,342 @@ export default function Home() {
     };
   }, [view, user, favorites, starredRetry]);
 
-  // 切换账号后详情缓存里的 my_feedback / isFavorite 属于旧身份，整体作废重拉。
-  const prevUserId = useRef<string | null | undefined>(undefined);
-  useEffect(() => {
-    const id = user?.id ?? null;
-    if (prevUserId.current === undefined) {
-      prevUserId.current = id;
-      return;
-    }
-    if (prevUserId.current !== id) {
-      prevUserId.current = id;
-      detailCache.current.clear();
-      setDetailRetry((value) => value + 1);
-    }
-  }, [user?.id]);
+  // ---------- 头版 / 长河的条目划分 ----------
+  // 头条位是轮播，占用今日排序的前 LEAD_COUNT 条；这几条整体从长河里剔除，
+  // 两区永远不会出现同一条信号。
+  // 头版只在「全部信号」下出现，且不受栏目筛选影响——它回答的是「今天整体最该读什么」。
+  const showBroadsheet = view === "all" && topicId === null;
+  const leads = useMemo(() => {
+    if (!showBroadsheet) return [];
+    const pool = briefPicks.length > 0 ? briefPicks : river.items;
+    return pool.slice(0, LEAD_COUNT);
+  }, [showBroadsheet, briefPicks, river.items]);
+  const leadIds = useMemo(() => new Set(leads.map((item) => item.id)), [leads]);
 
-  // 选中后按需拉全字段（body_zh 等）；active 防止过期响应覆盖新选择。
-  useEffect(() => {
-    if (!selectedId || selectedId === BRIEF_ID) {
-      setDetailLoading(false);
-      setDetailError(null);
-      return;
-    }
-    if (detailCache.current.has(selectedId)) {
-      setDetailLoading(false);
-      setDetailError(null);
-      return;
-    }
-    let active = true;
-    setDetailLoading(true);
-    setDetailError(null);
-    getSignal(selectedId)
-      .then((d) => {
-        if (!active) return;
-        if (!d) {
-          setDetailError(new DataQueryError("该信号不存在或已被删除", "database", "NOT_FOUND"));
-          return;
-        }
-        detailCache.current.set(d.id, d);
-        setDetail(d);
-      })
-      .catch((cause) => {
-        if (active) setDetailError(normalizeQueryError(cause, "加载信号详情"));
-      })
-      .finally(() => {
-        if (active) setDetailLoading(false);
+  // 栏目计数以「长河里真正会出现的条目」为准（先剔除被头版占走的那几条），
+  // 否则左栏写着 15 条、长河只有 11 条，对不上。
+  // 这份池子与当前选中的栏目无关，所以点栏目只会换视图，数字不会跟着变。
+  const isStarredView = view === "starred";
+  const riverPool = useMemo(() => {
+    const base = isStarredView ? starredSignals : river.items;
+    return leadIds.size > 0 ? base.filter((item) => !leadIds.has(item.id)) : base;
+  }, [isStarredView, starredSignals, river.items, leadIds]);
+  const displayCategories = useMemo(() => countCategories(riverPool), [riverPool]);
+  const categoryTotal = riverPool.length;
+  const riverItems = useMemo(
+    () => (category ? riverPool.filter((item) => categoryOf(item) === category) : riverPool),
+    [riverPool, category],
+  );
+
+  const focusItem = focusId ? details.get(focusId) : undefined;
+  const focusVisible =
+    focusItem != null &&
+    !leadIds.has(focusItem.id) &&
+    !riverItems.some((item) => item.id === focusItem.id);
+
+  const expand = useCallback(
+    (id: string) => {
+      setExpandedIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        return next;
       });
-    return () => {
-      active = false;
-    };
-  }, [selectedId, detailRetry]);
+      details.load(id);
+      markRead(id);
+    },
+    [details, markRead],
+  );
 
-  // 打开即记已读（本地）。
+  const toggleExpanded = useCallback(
+    (id: string) => {
+      if (expandedIds.has(id)) {
+        setExpandedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+        return;
+      }
+      expand(id);
+    },
+    [expandedIds, expand],
+  );
+
+  /** 从导读要点、通知、命令面板打开一条信号：展开它（RiverItem 展开时会自己滚过去）。 */
+  const openSignal = useCallback(
+    (id: string) => {
+      const known = leadIds.has(id) || riverItems.some((item) => item.id === id);
+      if (!known) setFocusId(id);
+      expand(id);
+      // 已在页面上的条目由 RiverItem 的展开 effect 负责滚动；这里只兜住「已经展开过」的情况。
+      window.requestAnimationFrame(() => {
+        document.getElementById(`signal-${id}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+      });
+    },
+    [leadIds, riverItems, expand],
+  );
+
+  // ⌘K / Ctrl+K 打开命令面板；/ 也打开（长河没有常驻搜索框）。
   useEffect(() => {
-    if (selectedId && selectedId !== BRIEF_ID) markRead(selectedId);
-  }, [selectedId, markRead]);
+    const handler = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing = target?.closest("input, textarea, select, [contenteditable='true']");
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen(true);
+      } else if (event.key === "/" && !typing && !event.metaKey && !event.ctrlKey) {
+        event.preventDefault();
+        setPaletteOpen(true);
+      }
+    };
+    document.addEventListener("keydown", handler);
+    return () => document.removeEventListener("keydown", handler);
+  }, []);
 
-  // 轻量字段先显示（标题/来源/评分秒开），全字段到位后合并进来。
-  // 翻页/切换领域后，之前选中的条目很可能已经不在当前页里；summary 两处都找不到时
-  // 直接退回已加载的全字段详情（full 本身包含展示所需的全部字段）。
-  const selected = useMemo(() => {
-    if (!selectedId) return null;
-    const summary =
-      paged.signals.find((s) => s.id === selectedId) ?? starredSignals.find((s) => s.id === selectedId) ?? null;
-    const full = detail?.id === selectedId ? detail : detailCache.current.get(selectedId);
-    if (!summary) return full ?? null;
-    return full ? { ...summary, ...full } : summary;
-  }, [paged.signals, starredSignals, selectedId, detail]);
-
-  const visibleSignals = view === "starred" ? starredSignals : paged.signals;
-  const listLoading = view === "starred" ? starredLoading : paged.loading;
-  const listError = view === "starred" ? starredError : paged.error;
-  const retryList =
-    view === "starred" ? () => setStarredRetry((value) => value + 1) : paged.retry;
-
-  const handleSelect = (id: string) => {
-    setSelectedId(id);
-    setMobileDetailOpen(true);
+  const handleViewChange = (next: RiverView) => {
+    setView(next);
+    if (next === "starred" && !user) requestLogin();
   };
 
-  const initialLoading =
-    view === "all" &&
-    paged.page === 0 &&
-    paged.signals.length === 0 &&
-    paged.loading &&
-    briefLoading;
+  /** 报头栏目导航与命令面板共用：选领域时一并退出收藏视图。 */
+  const handleTopicChange = (next: string | null) => {
+    setTopicId(next);
+    setView("all");
+  };
+
+  const handleSortChange = (next: SignalSort) => {
+    setSortMode(next);
+    if (next === "personal" && !user) requestLogin();
+  };
+
+  const handleAddSource = () => {
+    if (!user) {
+      requestLogin();
+      return;
+    }
+    setSourceDialogOpen(true);
+  };
+
+  const listLoading = view === "starred" ? starredLoading : river.loading;
+  const listError = view === "starred" ? starredError : river.error;
+  const retryList =
+    view === "starred" ? () => setStarredRetry((value) => value + 1) : river.retry;
+
   const appIsEmpty =
     view === "all" &&
-    paged.page === 0 &&
-    paged.signals.length === 0 &&
-    !paged.loading &&
-    !paged.error &&
+    topicId === null &&
     !briefLoading &&
-    !briefError &&
-    !brief;
-  const fatalListError = listError && visibleSignals.length === 0 && !(view === "all" && brief);
+    !brief &&
+    !river.loading &&
+    !river.error &&
+    river.items.length === 0;
 
-  // 指挥台顶栏的当前视图标题（领域视图取领域中文名）。
-  const viewTitle =
-    view === "all"
-      ? "全部信号"
-      : view === "starred"
-        ? "我的收藏"
-        : getTopicLabel(domainId ?? "") ?? "领域信号";
-  // 顶栏日期：当前时刻按固定北京日历日显示（formatDate 对完整时间戳做北京时间换算）。
-  const todayLabel = formatDate(new Date().toISOString());
-
-  const content =
-    initialLoading ? (
-      <Loading />
-    ) : appIsEmpty ? (
-      <EmptyState />
-    ) : fatalListError ? (
-      <div className="flex min-h-[60vh] items-center justify-center">
-        <DataError message={queryErrorMessage(fatalListError)} onRetry={retryList} />
-      </div>
-    ) : (
-      <div className="md:flex md:h-full md:min-h-0 md:gap-3">
-        {/* 列表栏：平板约 43vw、大屏约 36–38vw；与阅读舱留出独立间距，避免传统硬分栏感。 */}
-        <div
-          className={
-            mobileDetailOpen
-              ? "workspace-panel hidden md:block md:h-full md:min-h-0 md:w-[min(43vw,390px)] md:shrink-0 md:overflow-hidden md:rounded-[22px] lg:w-[min(38vw,500px)] xl:w-[min(36vw,590px)]"
-              : "workspace-panel md:h-full md:min-h-0 md:w-[min(43vw,390px)] md:shrink-0 md:overflow-hidden md:rounded-[22px] lg:w-[min(38vw,500px)] xl:w-[min(36vw,590px)]"
-          }
-        >
-          <SignalList
-            signals={visibleSignals}
-            brief={view === "all" && paged.page === 0 ? brief : null}
-            briefPicks={briefPicks}
-            personalizedFor={user?.nickname ?? null}
-            selectedId={selectedId}
-            onSelect={handleSelect}
-            readIds={readIds}
-            emptyHint={
-              view === "starred"
-                ? user
-                  ? "还没有收藏。在详情页点「☆ 收藏」即可加入。"
-                  : "登录后可使用收藏，并跨设备同步到你的账号。"
-                : view === "domain"
-                  ? "该领域暂无历史条目。"
-                  : undefined
-            }
-            paginated={view !== "starred"}
-            page={view === "starred" ? undefined : paged.page}
-            hasMore={view === "starred" ? undefined : paged.hasMore}
-            loading={listLoading}
-            onPrevPage={view === "starred" ? undefined : paged.prevPage}
-            onNextPage={view === "starred" ? undefined : paged.nextPage}
-            error={listError ? queryErrorMessage(listError) : null}
-            onRetry={retryList}
-            briefError={view === "all" && briefError ? queryErrorMessage(briefError) : null}
-            onRetryBrief={loadBrief}
-            sortMode={sortMode}
-            onSortModeChange={setSortMode}
-            onAddSource={() => {
-              // 订阅请求需登录：未登录先唤起昵称登录框。
-              if (!user) {
-                requestLogin();
-                return;
-              }
-              setSourceDialogOpen(true);
-            }}
-            onTrackClick={trackClick}
-          />
-        </div>
-        {/* 阅读区：自适应剩余宽度，min-w-0 防止长文本把列宽撑开；不设底色，透出全局氛围网格。 */}
-        <div
-          className={
-            mobileDetailOpen
-              ? "workspace-panel detail-grid block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:rounded-[22px]"
-              : "workspace-panel detail-grid hidden md:block md:h-full md:min-h-0 md:min-w-0 md:flex-1 md:overflow-hidden md:rounded-[22px]"
-          }
-        >
-          <div className="border-b border-line bg-surface px-3 py-2 md:hidden">
-            <button
-              type="button"
-              onClick={() => setMobileDetailOpen(false)}
-              className="rounded-md px-2 py-1.5 text-sm font-medium text-brand-ink transition-colors duration-150 hover:bg-brand-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-            >
-              ← 返回列表
-            </button>
-          </div>
-          {selectedId === BRIEF_ID && brief ? (
-            <BriefDetail
-              run={brief}
-              picks={briefPicks}
-              picksLoading={briefPicksLoading}
-              picksError={briefPicksError ? queryErrorMessage(briefPicksError) : null}
-              onRetryPicks={() => setBriefPicksRetry((value) => value + 1)}
-              personalizedFor={user?.nickname ?? null}
-              onSelectSignal={handleSelect}
-            />
-          ) : (
-            <SignalDetail
-              item={selected}
-              bodyLoading={selected != null && detailLoading}
-              bodyError={detailError ? queryErrorMessage(detailError) : null}
-              onRetry={() => setDetailRetry((value) => value + 1)}
-              starred={selected != null && favorites.has(selected.id)}
-              onToggleStar={() => selected && toggleFavorite(selected.id)}
-            />
-          )}
-        </div>
-      </div>
-    );
+  const topicLabel = topicId ? (getTopicLabel(topicId) ?? "领域信号") : null;
 
   return (
-    <div className="app-shell relative min-h-screen text-ink md:flex md:h-dvh md:min-h-0 md:gap-3 md:overflow-hidden md:p-3">
+    <div className="app-shell relative min-h-screen text-ink">
       <AmbientBackground />
-      <Sidebar
+      <Masthead
+        reportDate={brief?.report_date ?? null}
+        topicId={topicId}
+        onTopicChange={handleTopicChange}
+        starredActive={view === "starred"}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenSignal={openSignal}
+      />
+
+      <main id="top" className="relative z-10 mx-auto w-full max-w-[1180px] px-4 pb-24 sm:px-7">
+        {appIsEmpty ? (
+          <div className="py-20">
+            <EmptyState />
+          </div>
+        ) : (
+          <>
+            {showBroadsheet && (
+              <Broadsheet
+                brief={brief}
+                briefLoading={briefLoading}
+                briefError={briefError ? queryErrorMessage(briefError) : null}
+                onRetryBrief={loadBrief}
+                picks={briefPicks}
+                personalizedFor={user?.nickname ?? null}
+                briefOpen={briefOpen}
+                onToggleBrief={() => setBriefOpen((value) => !value)}
+                leads={leads}
+                details={details}
+                expandedIds={expandedIds}
+                readIds={readIds}
+                onToggleSignal={toggleExpanded}
+                onOpenSignal={openSignal}
+              />
+            )}
+
+            {/* 上下两区之间唯一的一条粗墨线：往下就是长河。
+                没有头版（筛选/收藏视图）时不画，否则它会紧贴栏目导航变成一条多余的线。 */}
+            {showBroadsheet && <div className="rule-heavy mt-1" aria-hidden="true" />}
+
+            {/* 三列：左栏目栏 + 长河 + 等宽占位（占位让长河严格居中，
+                而不是被左栏推偏）。窄屏只剩长河，栏目退化成顶部横向 chips。 */}
+            <div className="mt-5 flex w-full justify-center gap-12">
+              <aside className="hidden w-[132px] shrink-0 lg:block">
+                <CategoryRail
+                  categories={displayCategories}
+                  totalCount={categoryTotal}
+                  active={category}
+                  onChange={setCategory}
+                />
+              </aside>
+
+              <div className="river-rail relative w-full min-w-0 max-w-[720px]">
+                <div className="mb-2 lg:hidden">
+                  <CategoryRail
+                    categories={displayCategories}
+                    totalCount={categoryTotal}
+                    active={category}
+                    onChange={setCategory}
+                    layout="chips"
+                  />
+                </div>
+              {/* 长河的一行状态条：视图/筛选/排序都在这里可见可改，
+                  命令面板负责快，这一行负责「看得见」。 */}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pb-1 text-[12px] text-ink-3">
+                <span className="font-data text-[10px] uppercase tracking-[0.2em] text-ink-3">
+                  {view === "starred" ? "Starred" : topicLabel ? "Topic" : "The River"}
+                </span>
+                {/* 领域筛选态由报头栏目导航的高亮表达，这里不再重复一遍；
+                    收藏没有常驻导航入口，所以留一个可见的状态与出口。 */}
+                {view === "starred" && (
+                  <>
+                    <span className="rounded-chip bg-gold/10 px-2 py-0.5 text-[11px] font-medium text-gold">
+                      我的收藏
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleViewChange("all")}
+                      className="text-ink-3 underline decoration-line-2 underline-offset-4 transition-colors duration-150 hover:text-brand-ink"
+                    >
+                      返回全部
+                    </button>
+                  </>
+                )}
+                {topicLabel && <span className="text-ink-3">{topicLabel}</span>}
+                <span className="ml-auto inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSortChange("personal")}
+                    className={`rounded-md px-1.5 py-0.5 transition-colors duration-150 ${
+                      sortMode === "personal" ? "bg-brand-soft text-brand-ink" : "hover:text-ink-2"
+                    }`}
+                  >
+                    为我推荐
+                  </button>
+                  <span aria-hidden="true" className="text-line-2">
+                    /
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleSortChange("global")}
+                    className={`rounded-md px-1.5 py-0.5 transition-colors duration-150 ${
+                      sortMode === "global" ? "bg-brand-soft text-brand-ink" : "hover:text-ink-2"
+                    }`}
+                  >
+                    全站热度
+                  </button>
+                  {/* 全站唯一的主动作按钮：这条动线（订阅自己的源）是个性化的入口，
+                      不能和排序切换一样淡，所以给足品牌色与辉光。 */}
+                  <button
+                    type="button"
+                    onClick={handleAddSource}
+                    className="ml-2 inline-flex h-7 shrink-0 items-center gap-1 rounded-chip border border-brand/50 bg-brand-soft px-2.5 text-[11.5px] font-semibold text-brand-ink transition-all duration-150 hover:border-brand hover:glow-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                  >
+                    <span aria-hidden="true" className="font-data text-[12px] leading-none">
+                      ＋
+                    </span>
+                    个性化定制信息源
+                  </button>
+                </span>
+              </div>
+
+              {/* 通知/搜索定位到的、当前窗口之外的条目 */}
+              {focusVisible && focusItem && (
+                <section aria-label="定位到的信号">
+                  <div className="mb-1 mt-6 flex items-center gap-3.5">
+                    <span aria-hidden="true" className="h-px flex-1 bg-line" />
+                    <h2 className="text-[11px] font-bold tracking-[0.22em] text-ink-3">已定位</h2>
+                    <span aria-hidden="true" className="h-px flex-1 bg-line" />
+                  </div>
+                  <RiverItem
+                    item={focusItem}
+                    detail={focusItem}
+                    expanded={expandedIds.has(focusItem.id)}
+                    read={readIds.has(focusItem.id)}
+                    detailLoading={details.isLoading(focusItem.id)}
+                    detailError={details.errorOf(focusItem.id)}
+                    onToggle={toggleExpanded}
+                    onRetryDetail={details.retry}
+                  />
+                </section>
+              )}
+
+              <River
+                items={riverItems}
+                expandedIds={expandedIds}
+                readIds={readIds}
+                details={details}
+                onToggle={toggleExpanded}
+                loading={listLoading}
+                loadingMore={river.loadingMore}
+                hasMore={view === "starred" ? false : river.hasMore}
+                onLoadMore={river.loadMore}
+                error={listError ? queryErrorMessage(listError) : null}
+                onRetry={retryList}
+                onTrackClick={trackClick}
+                emptyHint={
+                  view === "starred"
+                    ? user
+                      ? category
+                        ? `收藏里没有「${category}」栏目的条目。`
+                        : "还没有收藏。展开任意一条后点「☆ 收藏」即可加入。"
+                      : "登录后可使用收藏，并跨设备同步到你的账号。"
+                    : category
+                      ? `当前窗口里没有「${category}」栏目的条目${topicLabel ? `（领域：${topicLabel}）` : ""}，可切左侧「全部」或继续加载更早的信号。`
+                      : topicId
+                        ? "该领域在最近的窗口里没有条目，可继续加载更早的信号。"
+                        : "今天只有头版这几条，长河暂时是空的。"
+                }
+                />
+              </div>
+
+              <div aria-hidden="true" className="hidden w-[132px] shrink-0 lg:block" />
+            </div>
+          </>
+        )}
+      </main>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        items={[...leads, ...riverItems]}
         view={view}
         onViewChange={handleViewChange}
-        starredCount={favorites.size}
-        activeDomain={domainId}
-        onDomainSelect={handleDomainSelect}
+        topicId={topicId}
+        onTopicChange={handleTopicChange}
+        categories={displayCategories}
+        category={category}
+        onCategoryChange={setCategory}
+        sortMode={sortMode}
+        onSortChange={handleSortChange}
+        onOpenSignal={openSignal}
+        onAddSource={handleAddSource}
       />
-      <div className="relative z-10 min-w-0 md:flex md:flex-1 md:flex-col md:gap-3 md:overflow-hidden">
-        {/* 移动端顶栏：品牌 + 通知/主题/账号 + 视图切换 tabs（吸顶）。 */}
-        <header className="command-bar panel-glass sticky top-0 z-30 border-x-0 border-t-0 px-3 py-2 xl:hidden md:static md:shrink-0 md:rounded-[18px] md:border">
-          <div className="flex min-w-0 items-center justify-between gap-2">
-            <div className="flex shrink-0 items-center gap-2 text-base font-semibold tracking-tight">
-              <span className="relative grid size-7 place-items-center rounded-[9px] border border-brand/40 bg-brand/10 text-brand shadow-[inset_0_0_12px_color-mix(in_srgb,var(--brand)_18%,transparent)]" aria-hidden="true">
-                <span className="size-2 rounded-full border border-current shadow-[0_0_8px_currentColor]" />
-                <span className="absolute size-4 rounded-full border border-current/30" />
-              </span>
-              <span className="mobile-wordmark">
-                <span className="text-ink">auto</span>
-                <span className="text-gradient">News</span>
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <NotificationCenter onOpenItem={handleSelect} />
-              <ThemeToggle compact />
-              <UserMenu compact />
-            </div>
-          </div>
-          <nav
-            className="mt-2 grid grid-cols-[minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.5fr)] gap-1"
-            aria-label="主导航"
-          >
-            <button
-              type="button"
-              className={mobileTabCls(view === "all")}
-              onClick={() => handleViewChange("all")}
-            >
-              全部
-            </button>
-            <button
-              type="button"
-              className={mobileTabCls(view === "starred")}
-              onClick={() => handleViewChange("starred")}
-            >
-              收藏 {favorites.size > 0 ? favorites.size : ""}
-            </button>
-            <label className="min-w-0">
-              <span className="sr-only">选择领域</span>
-              <select
-                aria-label="选择领域"
-                value={view === "domain" ? (domainId ?? "") : ""}
-                onChange={(event) => {
-                  if (event.target.value) handleDomainSelect(event.target.value);
-                }}
-                className={`h-10 w-full min-w-0 rounded-[10px] border-0 px-2 text-sm font-medium outline-none ring-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-                  view === "domain" ? "bg-brand-soft text-brand-ink" : "bg-transparent text-ink-2"
-                }`}
-              >
-                <option value="">领域</option>
-                {TOPICS.map((topic) => (
-                  <option key={topic.id} value={topic.id}>
-                    {topic.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </nav>
-        </header>
-
-        {/* 桌面端指挥台状态栏：运行状态灯 + 当前视图 + 日期/监测概览，右侧通知/主题/账号。 */}
-        <motion.header
-          initial={{ opacity: 0, y: -8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
-          className="command-bar panel-glass relative z-30 hidden h-[62px] shrink-0 items-center gap-3 rounded-[20px] px-4 xl:flex"
-        >
-          <span className="relative grid size-9 shrink-0 place-items-center rounded-[12px] border border-brand/35 bg-brand/10 text-brand">
-            <span aria-hidden="true" className="absolute size-5 rounded-full border border-current/25" />
-            <span aria-hidden="true" className="size-1.5 rounded-full bg-current shadow-[0_0_12px_currentColor] animate-blink" />
-          </span>
-          <div className="min-w-0">
-            <p className="font-data text-[9px] uppercase tracking-[0.24em] text-brand/75">
-              Live Intelligence Feed
-            </p>
-            <div className="mt-0.5 flex min-w-0 items-baseline gap-2.5">
-              <h1 className="truncate text-sm font-semibold text-ink">{viewTitle}</h1>
-              <span className="hidden shrink-0 font-data text-[10px] text-ink-3 xl:inline">
-                {todayLabel}
-              </span>
-            </div>
-          </div>
-          <div className="ml-3 hidden items-center gap-2 xl:flex">
-            <span className="telemetry-chip">
-              <span className="font-data text-[9px] uppercase tracking-[0.16em] text-ink-3">Page Nodes</span>
-              <strong className="font-data text-[11px] font-medium text-brand-ink">{visibleSignals.length}</strong>
-            </span>
-            <span className="telemetry-chip">
-              <span className="font-data text-[9px] uppercase tracking-[0.16em] text-ink-3">Channels</span>
-              <strong className="font-data text-[11px] font-medium text-accent">{TOPICS.length}</strong>
-            </span>
-          </div>
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            <NotificationCenter onOpenItem={handleSelect} />
-            <ThemeToggle />
-            <UserMenu compact />
-          </div>
-        </motion.header>
-
-        <main className="min-h-0 min-w-0 md:flex-1 md:overflow-hidden">{content}</main>
-      </div>
       <SourceRequestDialog open={sourceDialogOpen} onClose={() => setSourceDialogOpen(false)} />
+
+      <footer className="relative z-10 mx-auto max-w-[720px] px-4 pb-10 text-center text-[11px] text-ink-3">
+        <span className="font-data uppercase tracking-[0.18em]">
+          {TOPICS.length} channels · ⌘K 搜索 · J/K 切换 · O 打开原文
+        </span>
+      </footer>
     </div>
   );
-}
-
-/** 移动端 tabs：激活项 brand-soft 底 + brand-ink 字。 */
-function mobileTabCls(active: boolean) {
-  return `min-h-10 rounded-[10px] px-3 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-    active ? "bg-brand-soft text-brand-ink" : "text-ink-2 hover:bg-surface-2"
-  }`;
 }
