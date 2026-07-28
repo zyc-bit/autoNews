@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from autonews.enrich import extract_main_text
+from autonews.enrich import _MainTextParser, extract_main_text
 from autonews.fetchers import fetch_hf_daily_papers
 from autonews.models import SourceRecord
 from autonews.scoring import score_and_dedupe
@@ -32,6 +32,35 @@ def test_extract_main_text_prefers_article_and_drops_noise():
     assert "实验设置" in text
     assert "var a" not in text
     assert "版权所有" not in text or "首页 登录 注册" not in text
+
+
+def test_extract_main_text_bounds_many_unclosed_tags():
+    malformed = ("<article><script>ignored</script>unfinished " * 40_000) + "tail"
+
+    text = extract_main_text(malformed)
+
+    assert len(text) <= 8000
+    assert "ignored" not in text
+
+
+def test_extract_main_text_does_not_materialize_nested_regions_repeatedly():
+    parser = _MainTextParser()
+    nested = 200
+    parser.feed(
+        "prefix"
+        + "<article>" * nested
+        + ("正文 " * 20_000)
+        + "</article>" * nested
+        + "suffix"
+    )
+    parser.close()
+    text = parser.region()
+
+    # Only the longest region of each kind is retained; the same body must not
+    # be copied once per nested article element.
+    assert len(parser.article_regions) == 1
+    assert len(parser.article_regions[0]) < 150_000
+    assert "正文" in text
 
 
 @pytest.mark.asyncio

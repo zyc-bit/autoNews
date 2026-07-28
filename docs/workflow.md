@@ -58,6 +58,8 @@ flowchart TD
     LDB -->|"失败"| FAIL(["持久化失败状态 / 非零退出"])
 ```
 
+用户提交的非受信 URL 会逐跳校验公网地址，并在连接时固定到已校验 IP 以防 DNS rebinding。这类请求与全文抓取会绕过 `AUTO_NEWS_HTTP_PROXY` 直连；公共 `sources.yaml` 配置源仍可正常使用代理。
+
 ---
 
 ## ② 六阶段多智能体管线
@@ -148,7 +150,7 @@ flowchart LR
 ## ④ 反馈闭环（个人画像 + 信源健康摘要）
 
 网页端反馈（👍/👎/点击/收藏）经 FastAPI 写入本地业务库，驱动两层进化：
-**个人画像**（EMA topic 权重，即时生效）与**信源健康摘要**（每日 run 聚合全员反馈生成，随当日报告 metadata 持久化，仅供开发者参考，不自动回流打分）。
+**个人画像**（EMA topic 权重；写入后参加下一次完整个人版生成，legacy/未物化路径即时重排）与**信源健康摘要**（每日 run 聚合全员反馈生成，随当日报告 metadata 持久化，仅供开发者参考，不自动回流打分）。撤销或互换赞踩会按仍然存在的反馈重放 EMA，避免不可逆回滚残留。
 
 ```mermaid
 %%{init: {'theme':'default'}}%%
@@ -157,7 +159,15 @@ flowchart TD
     API --> FB[("feedback / favorites / comments")]
     API --> EMA["personalize.apply_feedback<br/>按条目 topic_ids 归因<br/>EMA: w ← 0.8·w + 0.2·signal<br/>like=+1.0 · click=+0.3 · dislike=−1.0"]
     EMA --> W[("user_topic_weights")]
-    W --> PERSONAL["GET /api/signals?sort=personal<br/>0.6·全局分 + 0.4·画像分<br/>冷启动收缩 (10·全局+n·混合)/(10+n)"]
+    W --> PERSONAL["每日完整个人版<br/>0.6·全局分 + 0.4·画像分<br/>明确订阅证据参与冷启动"]
+
+    SUB["具体源订阅<br/>canonical_sources + user_sources"] --> UNION["全员 URL 并集<br/>公平轮询 + 全局预算<br/>每源只抓一次"]
+    QUERY["会议/期刊/自然语言方向<br/>user_interest_subscriptions"] --> QUNION["query_hash 去重 + 全局预算<br/>公共池始终本地匹配<br/>+ 学术 API / 通用 Web Search"]
+    UNION --> PERSONAL
+    QUNION --> PERSONAL
+    PERSONAL --> ABUDGET["全员唯一非公共条目<br/>公平轮询 + analyst 总预算"]
+    ABUDGET -->|"预算内：analyst 中文摘要"| UE[("user_editions / user_edition_items<br/>完整个人 30 条")]
+    ABUDGET -->|"预算外：保留原始候选"| UE
 
     RUN["每日 run"] --> GA["build_source_health_digest<br/>按 source 聚合全员 like/dislike<br/>Wilson 下界 + 降权/好评提示<br/>≥3 个用户且 ≥10 条才给提示"]
     FB --> GA
@@ -184,4 +194,19 @@ flowchart TD
 | `AUTO_NEWS_HTTP_PROXY` | 启用被墙的境外源 |
 | `AUTO_NEWS_LOCAL_WEB_DB` | 本地业务库路径(默认 `.runtime/autonews_web.sqlite3`) |
 | `AUTO_NEWS_WEB_EXPLORE_SLOTS` | 每日探索位条数(默认 2,0 关闭;仅 AI 管线路径生效) |
+| `AUTO_NEWS_PERSONAL_SOURCES_PER_USER` | 每人最多生效的具体个人源(默认 10) |
+| `AUTO_NEWS_PERSONAL_DAILY_LIMIT` | 完整个人日报目标条数(默认 30) |
+| `AUTO_NEWS_PERSONAL_CORE_SLOTS` | 公共重要内容保底位(默认 8) |
+| `AUTO_NEWS_PERSONAL_EXPLICIT_SLOTS` | 具体源/保存检索保留位(默认 9) |
+| `AUTO_NEWS_PERSONAL_EXPLORE_SLOTS` | 个人版探索位(默认 3) |
+| `AUTO_NEWS_PERSONAL_QUERY_LIMIT` | 每个唯一检索、每个 provider 的回收上限(默认 10) |
+| `AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY` | 去重后的外部保存检索并发上限(默认 4，provider 自身节流仍生效) |
+| `AUTO_NEWS_PERSONAL_QUERIES_PER_USER` | 每位用户参与当次并集的保存检索上限(默认 10) |
+| `AUTO_NEWS_PERSONAL_GLOBAL_SOURCE_LIMIT` | 每次 run 的全员去重个人源抓取预算(默认 500，0 关闭) |
+| `AUTO_NEWS_PERSONAL_GLOBAL_QUERY_LIMIT` | 每次 run 的全员去重外部检索预算(默认 200，0 关闭；仍做本地匹配) |
+| `AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT` | 每次 run 的全员唯一非公共条目 analyst 总预算(默认 500，0 跳过 AI；原始条目仍入个人版) |
+| `AUTO_NEWS_GENERAL_SEARCH_PROVIDER` | 普通方向外部检索器：`auto/brave/openai/gdelt/off` |
+| `BRAVE_SEARCH_API_KEY` | Brave News Search 密钥；`auto` 模式优先使用 |
+| `OPENAI_WEB_SEARCH_API_KEY` | 独立的官方 OpenAI hosted web search 密钥 |
+| `OPENAI_WEB_SEARCH_MODEL` | OpenAI Web Search 模型(默认 `gpt-5.6-luna`) |
 | `AUTO_NEWS_WEB_STATIC_DIR` | FastAPI 托管的前端静态产物目录(默认 `web/out`) |

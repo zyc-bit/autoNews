@@ -6,7 +6,11 @@ import httpx
 import pytest
 
 from autonews import fetchers
-from autonews.fetchers import parse_anthropic_news_records, parse_html_news_records
+from autonews.fetchers import (
+    _record_from_feed_entry,
+    parse_anthropic_news_records,
+    parse_html_news_records,
+)
 
 
 def test_parse_anthropic_news_records():
@@ -70,6 +74,69 @@ def test_parse_html_news_records_requires_same_site_and_date():
     assert records[0].url == "https://example.com/news/esm-update"
     assert records[0].source_type == "html_news"
     assert records[0].published_at == datetime(2026, 7, 8, tzinfo=UTC)
+
+
+def test_parse_html_news_records_rejects_navigation_and_future_dates():
+    html = """
+    <main>
+      <article>
+        <a href="/privacy-policy">Read our detailed privacy policy information</a>
+        <time>2026-07-20</time>
+      </article>
+      <article>
+        <a href="/news/not-really-news">This innocent looking link has a future timestamp</a>
+        <time>2099-01-01</time>
+      </article>
+    </main>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Example",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert records == []
+
+
+def test_parse_html_news_records_bounds_many_unclosed_anchors():
+    malformed = ("<a href='/news/unclosed'>unfinished headline " * 30_000) + (
+        "2026-07-20"
+    )
+
+    records = parse_html_news_records(
+        malformed,
+        source_name="Malformed",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert len(records) <= fetchers.MAX_HTML_PARSE_ANCHORS
+
+
+def test_rss_entry_retained_fields_are_bounded():
+    entry = {
+        "id": "raw-" + "i" * 10_000,
+        "link": "https://example.com/" + "u" * 10_000,
+        "title": "t" * 10_000,
+        "authors": [{"name": "a" * 1_000} for _ in range(100)],
+        "arxiv_doi": "10.1000/" + "d" * 10_000,
+    }
+
+    record = _record_from_feed_entry(
+        entry,
+        "Untrusted feed",
+        "rss",
+        source_url="https://feed.example/rss",
+    )
+
+    assert len(record.title) == fetchers.TITLE_CHAR_CAP
+    assert len(record.url) == fetchers.ARTICLE_URL_CHAR_CAP
+    assert len(record.authors) == fetchers.AUTHOR_COUNT_CAP
+    assert all(len(author) == fetchers.AUTHOR_CHAR_CAP for author in record.authors)
+    assert len(record.doi or "") == fetchers.IDENTIFIER_CHAR_CAP
+    assert len(record.metadata["raw_id"]) == fetchers.IDENTIFIER_CHAR_CAP
 
 
 @pytest.mark.asyncio

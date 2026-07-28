@@ -23,12 +23,19 @@ export function useSignalDetails(userKey: string | null): SignalDetails {
   const [cache, setCache] = useState<Map<string, Item>>(new Map());
   const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
   const [errors, setErrors] = useState<Map<string, string>>(new Map());
-  // 请求去重用 ref：并发展开多条时，state 的异步更新不足以拦住重复请求。
-  const inflight = useRef<Set<string>>(new Set());
+  // 请求去重用 token：账号切换后旧请求的 finally 不能误删新身份同 id
+  // 的 inflight 标记。
+  const inflight = useRef<Map<string, symbol>>(new Map());
+  const activeUserKey = useRef(userKey);
+  // Render-time assignment closes the small window before the account-change
+  // effect runs; late A responses are dropped as soon as B is rendered.
+  activeUserKey.current = userKey;
 
   const fetchDetail = useCallback((id: string) => {
     if (inflight.current.has(id)) return;
-    inflight.current.add(id);
+    const requestUserKey = userKey;
+    const token = Symbol(id);
+    inflight.current.set(id, token);
     setLoadingIds((prev) => new Set(prev).add(id));
     setErrors((prev) => {
       if (!prev.has(id)) return prev;
@@ -41,22 +48,26 @@ export function useSignalDetails(userKey: string | null): SignalDetails {
         if (!item) {
           throw new DataQueryError("该信号不存在或已被删除", "database", "NOT_FOUND");
         }
+        if (activeUserKey.current !== requestUserKey) return;
         setCache((prev) => new Map(prev).set(id, item));
       })
       .catch((cause) => {
+        if (activeUserKey.current !== requestUserKey) return;
         setErrors((prev) =>
           new Map(prev).set(id, queryErrorMessage(normalizeQueryError(cause, "加载信号详情"))),
         );
       })
       .finally(() => {
+        if (inflight.current.get(id) !== token) return;
         inflight.current.delete(id);
+        if (activeUserKey.current !== requestUserKey) return;
         setLoadingIds((prev) => {
           const next = new Set(prev);
           next.delete(id);
           return next;
         });
       });
-  }, []);
+  }, [userKey]);
 
   // 账号切换：缓存里的个人字段全部过期，清空等待重新展开。
   const prevUserKey = useRef<string | null | undefined>(undefined);

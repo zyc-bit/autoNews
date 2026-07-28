@@ -47,13 +47,25 @@ async def apply_feedback(
     signal: str,
     *,
     on: bool = True,
+    recompute: bool = False,
 ) -> None:
-    """Attribute one feedback event to the item's topics via EMA.
+    """Update the affected profile, optionally replaying surviving feedback.
 
-    ``on=False`` rolls a prior event back by feeding the negated signal value
-    through the same EMA and decrementing the evidence count (floor 0).
+    ``on=False`` is not an algebraically reversible EMA operation: applying
+    the opposite signal would leave a residual bias. Replaying the user's
+    current rows also handles like/dislike replacement and deleted items
+    consistently. Web/API callers pass ``recompute=True`` after mutating the
+    feedback table. The default incremental mode remains for older internal
+    callers that use this helper as a pure EMA primitive.
     """
 
+    if recompute:
+        await localdb.rebuild_user_topic_weights(
+            db_path,
+            user_id,
+            ema_lambda=EMA_LAMBDA,
+        )
+        return
     signal_value = SIGNAL_VALUES[signal]
     topic_ids = await localdb.get_item_topic_ids(db_path, item_id)
     for topic_id in topic_ids:
@@ -221,7 +233,9 @@ async def maybe_update_profiles(settings: AppSettings, db_path: Path) -> None:
             db_path, threshold=PROFILE_FEEDBACK_THRESHOLD
         )
     except Exception as exc:  # noqa: BLE001 - 维护任务不许中断主流程
-        logger.warning("profile refresh skipped, web db unavailable: %s", exc)
+        logger.warning(
+            "profile refresh skipped, web db unavailable: %s", type(exc).__name__
+        )
         return
     for user in pending:
         try:
@@ -256,4 +270,8 @@ async def maybe_update_profiles(settings: AppSettings, db_path: Path) -> None:
                 user["feedback_count"],
             )
         except Exception as exc:  # noqa: BLE001 - 单用户失败不影响其他用户
-            logger.warning("profile refresh failed for user %s: %s", user["id"], exc)
+            logger.warning(
+                "profile refresh failed for user %s: %s",
+                user["id"],
+                type(exc).__name__,
+            )

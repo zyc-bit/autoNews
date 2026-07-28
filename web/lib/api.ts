@@ -59,7 +59,7 @@ export type ApiUserStats = { feedbackCount: number; favoriteCount: number };
 export type ApiMeResponse = { user: ApiUser; stats: ApiUserStats };
 
 export type ApiBriefLatest = {
-  reportDate: string;
+  reportDate: string | null;
   runId: string;
   generatedAt: string;
   briefZh: string | null;
@@ -90,8 +90,12 @@ export type ApiSignalSummary = {
   commentCount: number;
   myFeedback: string[];
   isFavorite: boolean;
-  /** 该条目来自本人订阅源（仅 sort=personal 列表里可能出现）。 */
+  /** 该条目来自本人具体源或保存检索。 */
   personal: boolean;
+  /** 完整个人日报中的入选桶。 */
+  personalOrigin?: "core" | "profile" | "source" | "interest" | "explore" | null;
+  /** 可解释的订阅/检索命中原因。 */
+  personalizationReasons?: string[];
 };
 
 export type ApiComment = {
@@ -164,7 +168,7 @@ export type ApiSourceRequest = {
   resolvedAt: string | null;
 };
 
-/** 已入本人信息源的订阅条目（只影响本人的「为我推荐」）。 */
+/** 已入本人信息源的订阅条目（只影响本人的「我的专属内容」）。 */
 export type ApiUserSource = {
   id: number;
   name: string;
@@ -174,6 +178,28 @@ export type ApiUserSource = {
   status: "active" | "failed" | "expired" | "removed";
   expiresAt: string | null;
   createdAt: string;
+};
+
+/** 用户用自然语言建立的持续检索订阅。 */
+export type ApiInterestSubscription = {
+  id: number;
+  kind: "conference" | "topic" | "other";
+  name: string;
+  rawText: string;
+  query: {
+    query?: string;
+    include_terms?: string[];
+    exclude_terms?: string[];
+    entities?: string[];
+    venue?: string[];
+    [key: string]: unknown;
+  };
+  topicIds: string[];
+  status: "active" | "failed" | "expired" | "removed";
+  weight: number | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 };
 
 // ---------- 端点 ----------
@@ -287,4 +313,14 @@ export function listMySources(): Promise<{ sources: ApiUserSource[] }> {
 /** 移除我的某个订阅源；不存在抛 ApiError(404)。需登录。 */
 export function deleteMySource(id: number): Promise<{ ok: boolean }> {
   return request("DELETE", `/api/sources/mine/${id}`);
+}
+
+/** 我的自然语言持续检索。需登录。 */
+export function listMyInterests(): Promise<{ interests: ApiInterestSubscription[] }> {
+  return request("GET", "/api/interests/mine");
+}
+
+/** 移除一个持续检索。需登录。 */
+export function deleteMyInterest(id: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/interests/mine/${id}`);
 }

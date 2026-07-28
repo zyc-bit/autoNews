@@ -3,18 +3,21 @@
 // 信息源订阅弹窗（mission-control 玻璃质感），含两个视图：
 //   · 提交请求：引导式表单（类型 → 名称/链接 → 补充说明 → 关注时长），提交后后端 agent
 //     即时分析，回复气泡原地展示（resolved 成功 / pending 处理中 / rejected 警示）。
-//   · 我的订阅：个人订阅源列表（状态 chip + 两步确认移除）+ 订阅请求记录。
-// 订阅只影响本人的「为我推荐」，不影响全局日报与其他用户。
+//   · 我的订阅：具体 URL 源、持续检索（均可移除）和订阅请求记录。
+// 订阅只影响本人的「我的专属内容」，不影响全局日报与其他用户。
 // 由首页「＋ 添加信息源」唤起；需登录（未登录由调用方先走 requestLogin()，401 兜底再引导一次）。
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
+  deleteMyInterest,
   deleteMySource,
   isApiError,
+  listMyInterests,
   listMySourceRequests,
   listMySources,
   postSourceRequest,
+  type ApiInterestSubscription,
   type ApiSourceRequest,
   type ApiUserSource,
 } from "@/lib/api";
@@ -39,8 +42,8 @@ const KIND_OPTIONS: {
     value: "wechat",
     label: "公众号",
     placeholder: "如：新智元",
-    hint: "填公众号名称即可；需经 RSS 桥接接入，可能延迟生效",
-    showUrl: false,
+    hint: "填名称即可记录；如已有 RSS 桥接地址，可立即校验生效",
+    showUrl: true,
   },
   {
     value: "site",
@@ -53,14 +56,14 @@ const KIND_OPTIONS: {
     value: "conference",
     label: "会议·期刊",
     placeholder: "如：NeurIPS 2026",
-    hint: "临时关注某会议/期刊方向，通过提升相关主题权重生效",
+    hint: "识别会议/期刊与年份，建立每日持续检索",
     showUrl: false,
   },
   {
     value: "other",
     label: "其他方向",
     placeholder: "如：AI Agent 产品动态",
-    hint: "描述你想关注的信息源或方向",
+    hint: "用自然语描述想看与不想看的内容，系统会建立保存检索",
     showUrl: false,
   },
 ];
@@ -114,10 +117,10 @@ const SOURCE_STATUS: Record<ApiUserSource["status"], { label: string; tone: Chip
   removed: { label: "已移除", tone: "neutral" },
 };
 
-/** 订阅请求状态徽章：pending=处理中 / resolved=已接入 / rejected=未接入。 */
+/** 订阅请求状态徽章：pending=处理中 / resolved=已生效 / rejected=未接入。 */
 const REQUEST_STATUS: Record<ApiSourceRequest["status"], { label: string; tone: ChipTone }> = {
   pending: { label: "处理中", tone: "gold" },
-  resolved: { label: "已接入", tone: "success" },
+  resolved: { label: "已生效", tone: "success" },
   rejected: { label: "未接入", tone: "danger" },
 };
 
@@ -165,7 +168,9 @@ export default function SourceRequestDialog({
   open: boolean;
   onClose: () => void;
 }) {
-  const { requestLogin } = useUser();
+  const { user, requestLogin } = useUser();
+  const activeUserId = useRef(user?.id ?? null);
+  activeUserId.current = user?.id ?? null;
   const [view, setView] = useState<DialogView>("form");
   const [kind, setKind] = useState<SourceKind>("wechat");
   const [name, setName] = useState("");
@@ -178,6 +183,7 @@ export default function SourceRequestDialog({
   const nameRef = useRef<HTMLInputElement>(null);
   // 「我的订阅」视图：个人订阅源 + 订阅请求记录（进入视图时才拉取，与表单互不阻塞）。
   const [sources, setSources] = useState<ApiUserSource[] | null>(null);
+  const [interests, setInterests] = useState<ApiInterestSubscription[] | null>(null);
   const [requests, setRequests] = useState<ApiSourceRequest[] | null>(null);
   const [subsLoading, setSubsLoading] = useState(false);
   const [subsError, setSubsError] = useState<string | null>(null);
@@ -185,6 +191,8 @@ export default function SourceRequestDialog({
   // 移除两步确认：先点「移除」进入确认态，再点「确认移除」才真正删除。
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
   const [removingId, setRemovingId] = useState<number | null>(null);
+  const [confirmingInterestId, setConfirmingInterestId] = useState<number | null>(null);
+  const [removingInterestId, setRemovingInterestId] = useState<number | null>(null);
 
   // 每次打开重置表单与视图，并聚焦名称输入框。
   useEffect(() => {
@@ -199,6 +207,7 @@ export default function SourceRequestDialog({
     setError(null);
     setResult(null);
     setConfirmingId(null);
+    setConfirmingInterestId(null);
     // 等弹窗渲染完再聚焦。
     const t = window.setTimeout(() => nameRef.current?.focus(), 0);
     return () => window.clearTimeout(t);
@@ -217,25 +226,54 @@ export default function SourceRequestDialog({
   useEffect(() => {
     if (!open || view !== "manage") return;
     let active = true;
+    const requestUserId = user?.id;
+    setSources(null);
+    setInterests(null);
+    setRequests(null);
+    if (!requestUserId) {
+      setSources(null);
+      setInterests(null);
+      setRequests(null);
+      setSubsLoading(false);
+      return () => {
+        active = false;
+      };
+    }
     setSubsLoading(true);
     setSubsError(null);
-    Promise.all([listMySources(), listMySourceRequests()])
-      .then(([sourcesData, requestsData]) => {
-        if (!active) return;
+    Promise.all([listMySources(), listMyInterests(), listMySourceRequests()])
+      .then(([sourcesData, interestsData, requestsData]) => {
+        if (!active || activeUserId.current !== requestUserId) return;
         setSources(sourcesData.sources);
+        setInterests(interestsData.interests);
         setRequests(requestsData.requests);
       })
       .catch((cause) => {
-        if (!active) return;
+        if (!active || activeUserId.current !== requestUserId) return;
         setSubsError(isApiError(cause) ? cause.message : "加载订阅信息失败");
       })
       .finally(() => {
-        if (active) setSubsLoading(false);
+        if (active && activeUserId.current === requestUserId) setSubsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [open, view, subsRetry]);
+  }, [open, view, subsRetry, user?.id]);
+
+  // A nickname switch invalidates any result or in-flight action belonging to
+  // the previous account before the new management request resolves.
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+    setSubmitting(false);
+    setRemovingId(null);
+    setRemovingInterestId(null);
+    setConfirmingId(null);
+    setConfirmingInterestId(null);
+    setSources(null);
+    setInterests(null);
+    setRequests(null);
+  }, [user?.id]);
 
   if (!open) return null;
 
@@ -249,6 +287,7 @@ export default function SourceRequestDialog({
     }
     setSubmitting(true);
     setError(null);
+    const requestUserId = activeUserId.current;
     try {
       const data = await postSourceRequest({
         kind,
@@ -257,8 +296,9 @@ export default function SourceRequestDialog({
         note: note.trim() ? note.trim() : undefined,
         duration,
       });
-      setResult(data.request);
+      if (activeUserId.current === requestUserId) setResult(data.request);
     } catch (cause) {
+      if (activeUserId.current !== requestUserId) return;
       if (isApiError(cause, 401)) {
         // 会话过期等场景兜底：引导重新登录，表单内容保留。
         setError("登录已失效，请重新登录后再提交");
@@ -273,19 +313,36 @@ export default function SourceRequestDialog({
         );
       }
     } finally {
-      setSubmitting(false);
+      if (activeUserId.current === requestUserId) setSubmitting(false);
     }
   };
 
   const removeSource = (id: number) => {
+    const requestUserId = activeUserId.current;
     setRemovingId(id);
     deleteMySource(id)
       .catch(() => {
         // 404（已被移除）等失败统一靠重新拉取对齐服务端状态
       })
       .finally(() => {
+        if (activeUserId.current !== requestUserId) return;
         setRemovingId(null);
         setConfirmingId(null);
+        setSubsRetry((v) => v + 1);
+      });
+  };
+
+  const removeInterest = (id: number) => {
+    const requestUserId = activeUserId.current;
+    setRemovingInterestId(id);
+    deleteMyInterest(id)
+      .catch(() => {
+        // 服务端为最终状态，失败后重新拉取即可。
+      })
+      .finally(() => {
+        if (activeUserId.current !== requestUserId) return;
+        setRemovingInterestId(null);
+        setConfirmingInterestId(null);
         setSubsRetry((v) => v + 1);
       });
   };
@@ -321,7 +378,7 @@ export default function SourceRequestDialog({
               订阅信息源
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-ink-3">
-              订阅后的内容只出现在你的「为我推荐」，不影响全局日报。
+              订阅后的内容只出现在你的「我的专属内容」，不影响全局日报。
             </p>
           </div>
           <button
@@ -380,13 +437,13 @@ export default function SourceRequestDialog({
                 message={`加载订阅信息失败：${subsError}`}
                 onRetry={() => setSubsRetry((v) => v + 1)}
               />
-            ) : sources !== null && requests !== null ? (
+            ) : sources !== null && interests !== null && requests !== null ? (
               <>
                 {/* 个人订阅源：状态 chip + 两步确认移除 */}
                 <div className="flex items-baseline justify-between gap-2">
                   <h3 className={SECTION_KICKER}>个人订阅源</h3>
                   <span className="font-data text-[11px] text-ink-3">
-                    只影响你的「为我推荐」
+                    只影响你的「我的专属内容」
                   </span>
                 </div>
                 {(() => {
@@ -441,6 +498,94 @@ export default function SourceRequestDialog({
                               >
                                 移除
                               </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  );
+                })()}
+
+                {/* 自然语言保存检索：与具体 URL 源分开管理 */}
+                <div className="mt-5 flex items-baseline justify-between gap-2 border-t border-line/70 pt-4">
+                  <h3 className={SECTION_KICKER}>持续检索</h3>
+                  <span className="font-data text-[11px] text-ink-3">
+                    每日匹配新内容
+                  </span>
+                </div>
+                {(() => {
+                  const visible = interests.filter((interest) => interest.status !== "removed");
+                  return visible.length === 0 ? (
+                    <p className="mt-3 rounded-card border border-dashed border-line-2/60 px-4 py-4 text-center text-[13px] leading-relaxed text-ink-3">
+                      还没有会议、期刊或自然语言检索订阅。
+                    </p>
+                  ) : (
+                    <ul className="mt-3 space-y-2">
+                      {visible.map((interest) => {
+                        const meta = SOURCE_STATUS[interest.status];
+                        const includes = interest.query.include_terms ?? [];
+                        const excludes = interest.query.exclude_terms ?? [];
+                        return (
+                          <li
+                            key={interest.id}
+                            className="rounded-card border border-line/60 bg-surface/60 px-3 py-2.5"
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-sm text-ink">
+                                  {interest.name}
+                                </span>
+                                <span className="mt-0.5 block truncate text-[11px] text-ink-3">
+                                  {interest.query.query ?? interest.rawText}
+                                </span>
+                              </span>
+                              <StatusChip tone={meta.tone} label={meta.label} />
+                              {confirmingInterestId === interest.id ? (
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={removingInterestId === interest.id}
+                                    onClick={() => removeInterest(interest.id)}
+                                    className={`rounded-chip border border-danger/40 bg-danger/10 px-2.5 py-1 text-xs font-medium text-danger disabled:opacity-50 ${FOCUS_RING}`}
+                                  >
+                                    {removingInterestId === interest.id ? "移除中…" : "确认移除"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmingInterestId(null)}
+                                    className={`rounded-chip px-2 py-1 text-xs text-ink-3 ${FOCUS_RING}`}
+                                  >
+                                    取消
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmingInterestId(interest.id)}
+                                  className={`shrink-0 rounded-chip border border-line/70 px-2.5 py-1 text-xs text-ink-3 hover:border-danger/40 hover:text-danger ${FOCUS_RING}`}
+                                >
+                                  移除
+                                </button>
+                              )}
+                            </div>
+                            {(includes.length > 0 || excludes.length > 0 || interest.expiresAt) && (
+                              <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+                                {includes.slice(0, 4).map((term) => (
+                                  <span key={`in-${term}`} className="rounded-chip bg-brand/10 px-2 py-px text-brand">
+                                    + {term}
+                                  </span>
+                                ))}
+                                {excludes.slice(0, 4).map((term) => (
+                                  <span key={`out-${term}`} className="rounded-chip bg-danger/10 px-2 py-px text-danger">
+                                    − {term}
+                                  </span>
+                                ))}
+                                {interest.expiresAt && (
+                                  <span className="rounded-chip bg-surface-2 px-2 py-px text-ink-3">
+                                    {formatDateTime(interest.expiresAt)} 到期
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </li>
                         );
@@ -505,7 +650,7 @@ export default function SourceRequestDialog({
                 tone={REQUEST_STATUS[result.status].tone}
                 label={
                   result.status === "resolved"
-                    ? "已接入"
+                    ? "已生效"
                     : result.status === "pending"
                       ? "已收到，处理中"
                       : "暂时无法接入"
@@ -591,7 +736,7 @@ export default function SourceRequestDialog({
               <p className="mt-1.5 text-xs leading-relaxed text-ink-3">{option.hint}</p>
             </div>
 
-            {/* 链接：仅网站·博客类型显示（可选） */}
+            {/* 链接：网站·博客与公众号桥接均可填写。 */}
             {option.showUrl && (
               <div>
                 <label htmlFor="source-url" className="text-xs font-medium text-ink-2">

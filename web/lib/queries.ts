@@ -111,6 +111,8 @@ function mapSummary(d: ApiSignalSummary): ItemSummary {
     my_feedback: (d.myFeedback ?? []).filter(isFeedbackSignal),
     is_favorite: Boolean(d.isFavorite),
     personal: Boolean(d.personal),
+    personal_origin: d.personalOrigin ?? null,
+    personalization_reasons: d.personalizationReasons ?? [],
   };
 }
 

@@ -115,14 +115,17 @@ export function UserProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (nickname: string) => {
+      const switchingUser = user !== null;
       const data = await api.login(nickname);
       const epoch = ++authEpoch.current;
       setUser(data.user);
       setFeedbackOverlay(new Map()); // 反馈覆盖层属于旧身份，作废
+      setFavorites(new Set()); // 不让新身份短暂看到旧身份的星标
       setFavoritesLoaded(false);
 
       // 迁移桥：旧 localStorage 收藏一次性合并上传，成功后删除本地键。
-      const legacy = readLegacyStarred();
+      // 切换已有账号时不迁移，避免共享终端把 A 的旧本地收藏写进 B。
+      const legacy = switchingUser ? [] : readLegacyStarred();
       if (legacy.length > 0) {
         const results = await Promise.allSettled(legacy.map((id) => api.setFavorite(id, true)));
         if (results.every((r) => r.status === "fulfilled")) {
@@ -135,7 +138,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
       }
       await refreshFavorites(epoch);
     },
-    [refreshFavorites],
+    [refreshFavorites, user],
   );
 
   const requestLogin = useCallback(() => setLoginOpen(true), []);
@@ -146,6 +149,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
         requestLogin();
         return;
       }
+      const epoch = authEpoch.current;
       const on = !favorites.has(itemId);
       setFavorites((prev) => {
         const next = new Set(prev);
@@ -154,6 +158,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
         return next;
       });
       api.setFavorite(itemId, on).catch(() => {
+        if (epoch !== authEpoch.current) return;
         // 回滚乐观更新
         setFavorites((prev) => {
           const next = new Set(prev);
@@ -185,6 +190,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
         requestLogin();
         return;
       }
+      const epoch = authEpoch.current;
       const prev =
         feedbackOverlay.get(item.id) ?? {
           my: item.my_feedback,
@@ -213,6 +219,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
       api
         .postFeedback(item.id, signal, on)
         .then((res) => {
+          if (epoch !== authEpoch.current) return;
           // my_feedback 以服务端为准（互斥切换的最终结果）；计数保留乐观值
           // （响应不含计数，避免为此再拉一次详情）。
           setFeedbackOverlay((map) =>
@@ -224,6 +231,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
           );
         })
         .catch((cause) => {
+          if (epoch !== authEpoch.current) return;
           if (api.isApiError(cause, 401)) requestLogin();
           setFeedbackOverlay((map) => new Map(map).set(item.id, prev));
         });

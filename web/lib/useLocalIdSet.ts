@@ -22,21 +22,22 @@ function load(key: string): Set<string> {
  */
 export function useLocalIdSet(key: string, cap = 5000) {
   const [ids, setIds] = useState<Set<string>>(() => new Set());
-  const [loaded, setLoaded] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
   useEffect(() => {
+    setLoadedKey(null);
     setIds(load(key));
-    setLoaded(true);
+    setLoadedKey(key);
   }, [key]);
 
   useEffect(() => {
-    if (!loaded) return;
+    if (loadedKey !== key) return;
     try {
       window.localStorage.setItem(key, JSON.stringify([...ids].slice(-cap)));
     } catch {
       // 隐私模式等场景下写入失败可忽略
     }
-  }, [ids, key, cap, loaded]);
+  }, [ids, key, cap, loadedKey]);
 
   const add = useCallback((id: string) => {
     setIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
@@ -51,5 +52,6 @@ export function useLocalIdSet(key: string, cap = 5000) {
     });
   }, []);
 
-  return { ids, add, toggle };
+  // During a key transition never render the previous identity's set.
+  return { ids: loadedKey === key ? ids : new Set<string>(), add, toggle };
 }

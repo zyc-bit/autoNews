@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from typing import TypeVar
 
 from autonews import localdb
 from autonews.exceptions import (
@@ -17,15 +18,37 @@ from autonews.exceptions import (
     LocalDbError,
     PublicationGateError,
 )
-from autonews.fetchers import FetchResult, fetch_all_sources
+from autonews.fetchers import (
+    FetchResult,
+    canonicalize_source_url,
+    fetch_academic_query,
+    fetch_all_sources,
+    fetch_configured_sources,
+    fetch_general_query,
+)
+from autonews.interests import (
+    InterestSpec,
+    build_search_query,
+    is_excluded,
+    match_interest,
+    normalize_interest_payload,
+)
 from autonews.lark_sink import save_run_lark
 from autonews.lark_wiki_sink import save_run_lark_wiki
 from autonews.localdb import save_run_localdb
 from autonews.models import CandidateItem, NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.openai_agents import OpenAINewsOrchestrator
+from autonews.personal_editions import EditionCandidate, select_personal_edition
 from autonews.personalize import build_source_health_digest, maybe_update_profiles
 from autonews.render import render_report, rerender_run
-from autonews.scoring import arxiv_soft_cap_count, is_arxiv_source, score_and_dedupe
+from autonews.scoring import (
+    arxiv_soft_cap_count,
+    dedupe_source_records,
+    is_arxiv_source,
+    score_and_dedupe,
+    score_explicit_record,
+    score_explicit_records,
+)
 from autonews.settings import AppSettings
 from autonews.sources import RssSource, SourcesConfig
 from autonews.storage import (
@@ -41,6 +64,8 @@ from autonews.timeutils import parse_duration
 from autonews.topics import TopicsConfig
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 def sample_records(now: datetime | None = None) -> list[SourceRecord]:
@@ -156,20 +181,148 @@ def pick_explore_items(
     return picks
 
 
-async def _run_personal_sources(
+def fit_explore_within_limit(
+    selected: list[CandidateItem],
+    explore_items: list[CandidateItem],
+    *,
+    limit: int,
+) -> list[CandidateItem]:
+    """Reserve exploration slots inside the edition limit, never beyond it."""
+
+    budget = max(0, limit)
+    explores = explore_items[:budget]
+    keep_selected = max(0, budget - len(explores))
+    return [*selected[:keep_selected], *explores]
+
+
+def _interest_spec_from_row(row: dict[str, object]) -> InterestSpec:
+    payload = dict(row.get("query") or {})
+    stored_topics = [str(value) for value in (row.get("topic_ids") or []) if value]
+    if stored_topics and not payload.get("topic_ids"):
+        payload["topic_ids"] = stored_topics
+    if not payload.get("query"):
+        payload["query"] = str(row.get("raw_text") or row.get("name") or "")
+    return normalize_interest_payload(payload)
+
+
+def _record_source_key(record: SourceRecord) -> str | None:
+    value = record.metadata.get("canonical_source_url")
+    return canonicalize_source_url(value) if isinstance(value, str) and value else None
+
+
+def _namespace_private_candidate(item: CandidateItem, source_key: str) -> CandidateItem:
+    """Keep untrusted source variants isolated from other private feeds.
+
+    Two private feeds can publish the same URL/title while carrying different
+    summaries or access-controlled details.  Candidate IDs are persisted in a
+    shared ``items`` table, so using the ordinary URL/title hash would let the
+    first variant win the row and be reused for another user's edition.  Scope
+    the ID to the canonical feed identity; subscribers to the *same* feed still
+    share one analyzed item, while distinct private feeds remain separate.
+    """
+
+    namespace = stable_hash(f"private-source:{source_key}", length=12)
+    if item.private_scope == namespace:
+        # ``score_explicit_record`` already applies this scope to the identity
+        # and candidate id. Avoid growing a second prefix on that normal path.
+        return item
+    return item.model_copy(
+        update={
+            "id": f"private-{namespace}-{item.id}",
+            "private_scope": namespace,
+        }
+    )
+
+
+def _scope_private_source_record(
+    record: SourceRecord, source_key: str
+) -> SourceRecord:
+    """Attach the same non-serialised identity scope before record de-duplication."""
+
+    namespace = stable_hash(f"private-source:{source_key}", length=12)
+    metadata = dict(record.metadata)
+    metadata["private_scope"] = namespace
+    return record.model_copy(deep=True, update={"metadata": metadata})
+
+
+def _fair_unique_union(
+    entries_by_user: dict[int, list[tuple[str, _T]]],
+    *,
+    limit: int,
+    rotation_seed: str,
+) -> dict[str, _T]:
+    """Select a bounded unique union with at most one new key per user/round.
+
+    Both the starting user and each user's starting entry rotate between report
+    dates, so neither later users nor a user's second/third subscription can be
+    permanently starved. Duplicate keys never consume another slot and are
+    still fanned out through the full subscription maps retained by the caller.
+    """
+
+    if limit <= 0:
+        return {}
+    user_ids = sorted(user_id for user_id, entries in entries_by_user.items() if entries)
+    if not user_ids:
+        return {}
+    # Daily runs use a calendar ordinal, giving a true round-robin start across
+    # consecutive dates instead of a hash that could repeatedly pick the same
+    # user. Keep a deterministic hash fallback for non-date callers/tests.
+    seed_date = rotation_seed.rsplit(":", 1)[-1]
+    try:
+        rotation_value = date.fromisoformat(seed_date).toordinal()
+    except ValueError:
+        rotation_value = int(stable_hash(rotation_seed)[:8], 16)
+    offset = rotation_value % len(user_ids)
+    user_ids = [*user_ids[offset:], *user_ids[:offset]]
+    rotated_entries: dict[int, list[tuple[str, _T]]] = {}
+    for user_id in user_ids:
+        entries = entries_by_user[user_id]
+        entry_offset = rotation_value % len(entries)
+        rotated_entries[user_id] = [
+            *entries[entry_offset:],
+            *entries[:entry_offset],
+        ]
+    positions = {user_id: 0 for user_id in user_ids}
+    selected: dict[str, _T] = {}
+    while len(selected) < limit:
+        progressed = False
+        for user_id in user_ids:
+            entries = rotated_entries[user_id]
+            while positions[user_id] < len(entries):
+                key, value = entries[positions[user_id]]
+                positions[user_id] += 1
+                if not key or key in selected:
+                    continue
+                selected[key] = value
+                progressed = True
+                break
+            if len(selected) >= limit:
+                break
+        if not progressed:
+            break
+    return selected
+
+
+async def _run_personal_editions(
     settings: AppSettings,
     topics: TopicsConfig,
     *,
     seen_keys: set[str],
-    global_item_ids: set[str],
+    public_records: list[SourceRecord],
+    public_candidates: list[CandidateItem],
+    global_items: list[CandidateItem],
+    public_source_urls: set[str],
     since_delta: timedelta,
     report_date_str: str,
+    base_run_id: str | None = None,
+    run_ai: bool,
     on_progress: Callable[[str], None] | None = None,
 ) -> None:
-    """为每位有 active 个人源的用户抓取并生成「为我推荐」个人条目。
+    """Materialize one complete, independently selected edition per user.
 
-    个人条目只写入 user_edition_items（该用户个人视图），绝不进入全局日报；
-    任何环节失败仅记日志继续，整个通道绝不向外抛异常。
+    Personal URLs are fetched once for their global canonical union. Equivalent
+    saved searches are also executed once and then fanned out to subscribers.
+    Failures remain isolated from the shared publication.
     """
 
     def _progress(message: str) -> None:
@@ -180,81 +333,377 @@ async def _run_personal_sources(
         db = settings.local_web_db_path
         now_iso = utc_now().isoformat()
         await localdb.mark_user_sources_expired(db, now_iso=now_iso)
-        rows = await localdb.list_active_user_sources(db, now_iso=now_iso)
-        if not rows:
+        await localdb.mark_interest_subscriptions_expired(db, now_iso=now_iso)
+        users = await localdb.list_users(db)
+        if not users:
             return
-        by_user: dict[int, list[dict[str, object]]] = {}
-        for row in rows:
-            by_user.setdefault(row["user_id"], []).append(row)
 
+        # Explicit URL subscriptions: one fetch task per canonical URL, no
+        # matter how many users subscribe to it. Shared configured URLs reuse
+        # the records already collected by the global pass.
+        source_rows = await localdb.list_active_user_sources(db, now_iso=now_iso)
+        source_rows_by_user: dict[int, list[dict[str, object]]] = defaultdict(list)
+        source_fetch_entries: dict[int, list[tuple[str, RssSource]]] = defaultdict(list)
+        for raw_row in source_rows:
+            row = dict(raw_row)
+            user_id = int(row["user_id"])
+            if len(source_rows_by_user[user_id]) >= settings.personal_sources_per_user:
+                continue
+            key = canonicalize_source_url(
+                str(row.get("url") or row.get("canonical_url") or "")
+            )
+            if not key:
+                continue
+            source_rows_by_user[user_id].append(row)
+            if key not in public_source_urls:
+                source_fetch_entries[user_id].append(
+                    (
+                        key,
+                        RssSource(
+                            # Feed identity stays in per-user provenance only. A
+                            # shared article may arrive through different private
+                            # feeds, so even a feed hostname would leak across users.
+                            name="Personal source",
+                            # Canonical identity and fetch URL are deliberately
+                            # separate; some servers distinguish /feed from /feed/.
+                            url=str(row.get("url") or key),
+                            source_type=str(row.get("source_type") or "rss"),
+                            language=str(row.get("language") or "en"),
+                            weight=row.get("weight"),
+                            untrusted=True,
+                        ),
+                    )
+                )
+
+        unique_sources = _fair_unique_union(
+            source_fetch_entries,
+            limit=settings.personal_global_source_limit,
+            rotation_seed=f"source:{report_date_str}",
+        )
+
+        personal_fetch = FetchResult()
+        if unique_sources:
+            try:
+                personal_fetch = await fetch_configured_sources(
+                    list(unique_sources.values()),
+                    since_delta=since_delta,
+                    per_rss_limit=max(10, settings.personal_daily_limit),
+                    # User-submitted URLs use direct egress so the validated
+                    # public IP can be pinned to the actual TCP connection.
+                    proxy=None,
+                    timeout=settings.fetch_timeout,
+                    use_environment_proxy=False,
+                )
+            except Exception as exc:  # noqa: BLE001 - shared report must survive
+                logger.warning(
+                    "personal source union fetch failed: %s", type(exc).__name__
+                )
+
+        records_by_source: dict[str, list[SourceRecord]] = defaultdict(list)
+        for record in [*public_records, *personal_fetch.records]:
+            key = _record_source_key(record)
+            if key:
+                records_by_source[key].append(record)
+
+        # Persistent natural-language subscriptions. General directions are
+        # matched against the changing source union; academic/venue plans also
+        # issue one de-duplicated query to each supported scholarly API.
+        interest_rows = await localdb.list_active_interest_subscriptions(
+            db, now_iso=now_iso
+        )
+        interests_by_user: dict[int, list[tuple[dict[str, object], InterestSpec]]] = (
+            defaultdict(list)
+        )
+        interest_fetch_entries: dict[
+            int, list[tuple[str, InterestSpec]]
+        ] = defaultdict(list)
+        for raw_row in interest_rows:
+            row = dict(raw_row)
+            spec = _interest_spec_from_row(row)
+            if not (spec.query or spec.include_terms or spec.topic_ids or spec.venue):
+                continue
+            user_id = int(row["user_id"])
+            if (
+                len(interests_by_user[user_id])
+                >= settings.personal_queries_per_user
+            ):
+                continue
+            query_hash = str(row.get("query_hash") or spec.query_hash)
+            interests_by_user[user_id].append((row, spec))
+            interest_fetch_entries[user_id].append((query_hash, spec))
+
+        unique_interests = _fair_unique_union(
+            interest_fetch_entries,
+            limit=settings.personal_global_query_limit,
+            rotation_seed=f"query:{report_date_str}",
+        )
+
+        query_semaphore = asyncio.Semaphore(settings.personal_query_concurrency)
+
+        async def fetch_saved_query(
+            query_hash: str, spec: InterestSpec
+        ) -> tuple[str, list[SourceRecord]]:
+            is_academic = spec.academic is True or bool(spec.venue)
+            query = build_search_query(spec, include_exclusions=is_academic)
+            if not query:
+                return query_hash, []
+            async with query_semaphore:
+                try:
+                    if is_academic:
+                        result = await fetch_academic_query(
+                            query,
+                            since_delta=since_delta,
+                            per_source_limit=settings.personal_query_limit,
+                            proxy=settings.http_proxy,
+                            contact_email=settings.contact_email,
+                            semantic_scholar_api_key=settings.semantic_scholar_api_key,
+                            timeout=settings.fetch_timeout,
+                        )
+                    else:
+                        web_search_key = settings.openai_web_search_api_key
+                        if web_search_key is None and settings.openai_base_url is None:
+                            web_search_key = settings.openai_api_key
+                        result = await fetch_general_query(
+                            query,
+                            since_delta=since_delta,
+                            per_source_limit=settings.personal_query_limit,
+                            provider=settings.general_search_provider,
+                            brave_api_key=settings.brave_search_api_key,
+                            openai_api_key=web_search_key,
+                            openai_model=settings.openai_web_search_model,
+                            proxy=settings.http_proxy,
+                            timeout=settings.fetch_timeout,
+                        )
+                    return query_hash, result.records
+                except Exception as exc:  # noqa: BLE001 - isolate each query
+                    logger.warning(
+                        "personal query %s failed: %s", query_hash, type(exc).__name__
+                    )
+                    return query_hash, []
+
+        query_records = dict(
+            await asyncio.gather(
+                *(
+                    fetch_saved_query(query_hash, spec)
+                    for query_hash, spec in unique_interests.items()
+                )
+            )
+        )
+
+        global_ids = {item.id for item in global_items}
+        selections: dict[int, list] = {}
+        extras_by_id: dict[str, CandidateItem] = {}
+        extras_by_user: dict[int, list[tuple[str, CandidateItem]]] = defaultdict(list)
+        for user in users:
+            user_id = int(user["id"])
+            try:
+                own_source_records: list[SourceRecord] = []
+                explicit_candidates: list[EditionCandidate] = []
+                for row in source_rows_by_user.get(user_id, []):
+                    key = canonicalize_source_url(
+                        str(row.get("url") or row.get("canonical_url") or "")
+                    )
+                    source_records = records_by_source.get(key, [])
+                    if key not in public_source_urls:
+                        source_records = [
+                            _scope_private_source_record(record, key)
+                            for record in source_records
+                        ]
+                    own_source_records.extend(source_records)
+                    source_name = str(row.get("name") or key)
+                    # 同一文章可能由多个源收录。逐订阅建立 provenance，避免
+                    # 全局按文章 URL 反查时把另一位用户的源名称串进推荐理由。
+                    for item in score_explicit_records(
+                        source_records, topics.topics, seen_keys
+                    ):
+                        # Configured public sources share the global identity;
+                        # only user-supplied sources need the private scope.
+                        if key not in public_source_urls:
+                            item = _namespace_private_candidate(item, key)
+                        explicit_candidates.append(
+                            EditionCandidate(
+                                item=item,
+                                origin="source",
+                                explicit_score=1.0,
+                                reasons=[f"来自你订阅的信息源：{source_name}"],
+                                subscription_key=f"source:{key}",
+                            )
+                        )
+
+                for row, spec in interests_by_user.get(user_id, []):
+                    query_hash = str(row.get("query_hash") or spec.query_hash)
+
+                    def add_interest_record(
+                        record: SourceRecord, *, provider_evidence: bool
+                    ) -> None:
+                        match = match_interest(spec, record, explicit_subscription=True)
+                        if match.excluded or match.filter_mismatch:
+                            return
+                        if match.score <= 0 and not provider_evidence:
+                            return
+                        match_score = max(match.score, 0.45 if provider_evidence else 0.0)
+                        match_reasons = list(match.reasons)
+                        if provider_evidence and match.score <= 0:
+                            match_reasons.append("外部检索服务判定相关")
+                        explicit_candidates.append(
+                            EditionCandidate(
+                                item=score_explicit_record(record, topics.topics, seen_keys),
+                                origin="interest",
+                                explicit_score=match_score,
+                                reasons=[
+                                    f"命中你的保存检索："
+                                    f"{row.get('name') or spec.query}",
+                                    *match_reasons,
+                                ],
+                                subscription_key=f"interest:{query_hash}",
+                            )
+                        )
+
+                    for record in dedupe_source_records(
+                        [*public_records, *own_source_records]
+                    ):
+                        add_interest_record(record, provider_evidence=False)
+                    # Results returned specifically for this saved query are
+                    # bounded provider evidence even when a terse title omits
+                    # the user's literal keywords. Hard negative and structured
+                    # mismatch filters above still take precedence.
+                    for record in dedupe_source_records(
+                        query_records.get(query_hash, [])
+                    ):
+                        add_interest_record(record, provider_evidence=True)
+                    # Candidate objects may already contain richer analyst/editor
+                    # output than the corresponding raw records, so merge them too.
+                    for item in public_candidates:
+                        match = match_interest(spec, item, explicit_subscription=True)
+                        if match.excluded or match.filter_mismatch or match.score <= 0:
+                            continue
+                        explicit_candidates.append(
+                            EditionCandidate(
+                                item=item,
+                                origin="interest",
+                                explicit_score=match.score,
+                                reasons=[
+                                    f"命中你的保存检索："
+                                    f"{row.get('name') or spec.query}",
+                                    *match.reasons,
+                                ],
+                                subscription_key=f"interest:{query_hash}",
+                            )
+                        )
+
+                weights = {
+                    weight_row["topic_id"]: weight_row["weight"]
+                    for weight_row in await localdb.list_user_topic_weights(db, user_id)
+                }
+                feedback_count = await localdb.count_user_feedback(db, user_id)
+                explicit_evidence = await localdb.count_explicit_interest_evidence(
+                    db, user_id, now_iso=now_iso
+                )
+                user_specs = [
+                    spec for _, spec in interests_by_user.get(user_id, [])
+                ]
+
+                def allowed(item: CandidateItem) -> bool:
+                    # Explicit "不要/排除" clauses are hard constraints for
+                    # the whole personal edition, not merely for query results.
+                    return not any(is_excluded(spec, item) for spec in user_specs)
+
+                selected = select_personal_edition(
+                    global_items=[item for item in global_items if allowed(item)],
+                    public_candidates=[
+                        item for item in public_candidates if allowed(item)
+                    ],
+                    explicit_candidates=[
+                        candidate
+                        for candidate in explicit_candidates
+                        if allowed(candidate.item)
+                    ],
+                    topic_weights=weights,
+                    feedback_count=feedback_count,
+                    explicit_evidence_count=explicit_evidence,
+                    limit=settings.personal_daily_limit,
+                    core_slots=settings.personal_core_slots,
+                    explicit_slots=settings.personal_explicit_slots,
+                    explore_slots=settings.personal_explore_slots,
+                    seed=f"{user_id}:{report_date_str}",
+                )
+                selections[user_id] = selected
+                for selected_item in selected:
+                    if selected_item.item.id not in global_ids:
+                        canonical_extra = extras_by_id.setdefault(
+                            selected_item.item.id, selected_item.item
+                        )
+                        extras_by_user[user_id].append(
+                            (selected_item.item.id, canonical_extra)
+                        )
+            except Exception as exc:  # noqa: BLE001 - one user cannot block others
+                logger.warning(
+                    "personal edition selection failed for user %s: %s",
+                    user_id,
+                    type(exc).__name__,
+                )
+
+        # Bound the all-user analyst cost independently of account count. The
+        # fair union rotates the starting user by date and de-duplicates shared
+        # items; entries outside this budget remain raw candidates below.
+        analysis_extras = _fair_unique_union(
+            extras_by_user,
+            limit=settings.personal_global_analysis_limit,
+            rotation_seed=f"analysis:{report_date_str}",
+        )
+        # Analyze each budgeted non-global selection once, then share the result
+        # among all eligible users. Personal items intentionally skip writer/reviewer.
+        if run_ai and analysis_extras:
+            try:
+                await OpenAINewsOrchestrator(settings, topics).analyze_items(
+                    list(analysis_extras.values()), on_progress=_progress
+                )
+            except Exception as exc:  # noqa: BLE001 - keep raw selected items
+                logger.warning(
+                    "personal union analyst pass failed: %s", type(exc).__name__
+                )
+        if extras_by_id:
+            await save_items(settings.database_path, list(extras_by_id.values()))
+
+        analyzed_by_id = {**{item.id: item for item in global_items}, **extras_by_id}
         processed_users = 0
         total_items = 0
-        for user_id, user_rows in by_user.items():
+        for user_id, selected in selections.items():
             try:
-                rss_sources = [
-                    RssSource(
-                        name=row["name"],
-                        url=row["url"],
-                        source_type=row["source_type"] or "rss",
-                        language=row["language"] or "en",
-                        weight=row["weight"],
-                    )
-                    for row in user_rows[: settings.personal_sources_per_user]
-                ]
-                fetch_result = await fetch_all_sources(
-                    topics.topics,
-                    rss_sources,
-                    since_delta=since_delta,
-                    per_topic_limit=max(10, settings.personal_items_per_user * 2),
-                    proxy=settings.http_proxy,
-                    contact_email=settings.contact_email,
-                    semantic_scholar_api_key=settings.semantic_scholar_api_key,
-                    timeout=settings.fetch_timeout,
-                )
-                # 用户明确订阅的源宁低勿缺：soft=True 不按 min_score 硬过滤，
-                # 只按分数取 top-N；同日全局已选条目不再重复进个人版。
-                candidates = score_and_dedupe(
-                    fetch_result.records,
-                    topics.topics,
-                    seen_keys,
-                    limit=settings.personal_items_per_user,
-                    soft=True,
-                    max_arxiv_ratio=1.0,
-                )
-                candidates = [
-                    item for item in candidates if item.id not in global_item_ids
-                ]
-                if not candidates:
-                    continue
-                try:
-                    candidates = await OpenAINewsOrchestrator(
-                        settings, topics
-                    ).analyze_items(candidates)
-                except Exception as exc:  # noqa: BLE001 - 分析失败保留未分析条目
-                    logger.warning(
-                        "personal analyze_items failed for user %s: %s", user_id, exc
+                rows = []
+                for rank, selected_item in enumerate(selected):
+                    item = analyzed_by_id.get(selected_item.item.id, selected_item.item)
+                    rows.append(
+                        localdb.item_row_from_candidate(item)
+                        | {
+                            "rank": rank,
+                            "origin": selected_item.origin,
+                            "personalization_reasons": selected_item.reasons,
+                        }
                     )
                 await localdb.replace_user_edition_items(
                     db,
                     report_date_str,
                     user_id,
-                    [
-                        localdb.item_row_from_candidate(item) | {"rank": idx}
-                        for idx, item in enumerate(candidates)
-                    ],
+                    rows,
+                    complete=True,
+                    base_run_id=base_run_id,
                 )
                 processed_users += 1
-                total_items += len(candidates)
-            except Exception as exc:  # noqa: BLE001 - 单用户失败不影响其他用户
+                total_items += len(rows)
+            except Exception as exc:  # noqa: BLE001 - persistence is per-user
                 logger.warning(
-                    "personal sources channel failed for user %s: %s", user_id, exc
+                    "personal edition write failed for user %s: %s",
+                    user_id,
+                    type(exc).__name__,
                 )
         _progress(
-            f"个人订阅源通道完成：{processed_users}/{len(by_user)} 位用户，"
-            f"共 {total_items} 条个人条目"
+            f"完整个人日报生成：{processed_users}/{len(users)} 位用户，"
+            f"共 {total_items} 条；个人源并集 {len(unique_sources)} 个，"
+            f"去重检索 {len(unique_interests)} 个"
         )
-    except Exception as exc:  # noqa: BLE001 - 个人通道绝不外抛
-        logger.warning("personal sources channel failed: %s", exc)
+    except Exception as exc:  # noqa: BLE001 - personal channel never blocks shared run
+        logger.warning("personal edition channel failed: %s", type(exc).__name__)
 
 
 async def run_news_workflow(
@@ -315,6 +764,7 @@ async def run_news_workflow(
 
     run_ai = use_ai and not dry_run
     explore_pool: list[CandidateItem] = []
+    public_candidates: list[CandidateItem] = []
     if run_ai:
         # 软预筛：保留关键词命中的边缘条目，交给 triage 智能体做语义判断。
         candidates = score_and_dedupe(
@@ -345,6 +795,7 @@ async def run_news_workflow(
         if brief_zh:
             metadata["brief_zh"] = brief_zh
         explore_pool = candidates
+        public_candidates = candidates
     else:
         # 严格路径（--no-ai / dry-run）：按 min_score 硬阈值确定最终报告。
         # 该路径保持完全确定性，不追加探索位（探索位只挂在 AI 管线路径上）。
@@ -359,15 +810,17 @@ async def run_news_workflow(
         _progress(f"筛选出 {len(items)} 条入选信号")
         metadata["items_selected"] = len(items)
         metadata["records_collected"] = len(records)
+        public_candidates = list(items)
 
     if run_ai and settings.web_explore_slots > 0:
         explore_items = pick_explore_items(
             explore_pool, items, slots=settings.web_explore_slots
         )
         if explore_items:
-            items = [*items, *explore_items]
+            items = fit_explore_within_limit(items, explore_items, limit=limit)
             metadata["explore_items"] = len(explore_items)
-            _progress(f"追加 {len(explore_items)} 条探索位条目（低于常规入选线）")
+            metadata["items_selected"] = len(items)
+            _progress(f"纳入 {len(explore_items)} 条探索位条目（日报总量不超过 {limit}）")
 
     arxiv_selected = sum(is_arxiv_source(item) for item in items)
     arxiv_target = arxiv_soft_cap_count(len(items), settings.max_arxiv_ratio)
@@ -443,19 +896,25 @@ async def run_news_workflow(
             )
     if (
         not dry_run
-        and run_ai
-        and settings.personal_items_per_user > 0
-        and settings.personal_sources_per_user > 0
+        and run.metadata.get("localdb") == "synced"
+        and settings.personal_daily_limit > 0
     ):
-        # 个人订阅源通道：为每位用户生成「为我推荐」条目，只进个人视图；
-        # 任何失败都在内部吞掉，不影响全局日报与其余 sink。
-        await _run_personal_sources(
+        # 为所有用户物化完整个人日报：公共抓取结果直接复用，个人 URL
+        # 与保存检索分别求并集去重后 fan-out；失败不影响全局日报。
+        await _run_personal_editions(
             settings,
             topics,
             seen_keys=seen_keys,
-            global_item_ids={item.id for item in items},
+            public_records=records,
+            public_candidates=public_candidates,
+            global_items=items,
+            public_source_urls={
+                canonicalize_source_url(source.url) for source in sources.active
+            },
             since_delta=since_delta,
             report_date_str=report_date(run),
+            base_run_id=run.id,
+            run_ai=run_ai,
             on_progress=_progress,
         )
     if not dry_run and settings.lark_wiki_enabled:
@@ -553,9 +1012,9 @@ async def run_news_workflow(
         run = write_run_files(run, settings.output_dir)
         await save_run(settings.database_path, run)
 
-    if not dry_run:
+    if not dry_run and run_ai:
         # 反馈闭环维护：按需用 LLM 刷新用户画像文本。后台批处理，
-        # 失败仅记日志不阻断。
+        # 失败仅记日志不阻断；--no-ai 同样不会外发反馈标题。
         await maybe_update_profiles(settings, settings.local_web_db_path)
 
     if len(sync_errors) == 1:

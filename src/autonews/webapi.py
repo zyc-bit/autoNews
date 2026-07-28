@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from autonews import localdb, personalize, source_agent
+from autonews import localdb, nickname_policy, personalize, source_agent
 from autonews.settings import AppSettings, load_project_settings
 
 logger = logging.getLogger(__name__)
@@ -144,6 +144,8 @@ def _signal_summary(item: dict[str, Any], stats: dict[str, Any]) -> dict[str, An
         "isFavorite": stats["is_favorite"],
         # 是否来自用户个人订阅源；全局条目没有该键，自然为 False
         "personal": bool(item.get("personal", False)),
+        "personalOrigin": item.get("origin"),
+        "personalizationReasons": item.get("personalization_reasons") or [],
     }
 
 
@@ -197,6 +199,22 @@ def _user_source_payload(row: dict[str, Any]) -> dict[str, Any]:
         "status": row["status"],
         "expiresAt": row["expires_at"],
         "createdAt": row["created_at"],
+    }
+
+
+def _interest_subscription_payload(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "name": row["name"],
+        "rawText": row["raw_text"],
+        "query": row["query"],
+        "topicIds": row["topic_ids"],
+        "status": row["status"],
+        "weight": row["weight"],
+        "expiresAt": row["expires_at"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
     }
 
 
@@ -272,13 +290,40 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="item not found")
         return item
 
+    async def require_visible_item(
+        db_path: Path, item_id: str, user: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Require public-edition membership or this user's own membership."""
+
+        item = await require_item(db_path, item_id)
+        if await localdb.get_latest_edition_membership(db_path, item_id) is not None:
+            return item
+        if user is not None and await localdb.get_latest_user_edition_membership(
+            db_path, user["id"], item_id
+        ) is not None:
+            return item
+        # Do not reveal whether a private item exists.
+        raise HTTPException(status_code=404, detail="item not found")
+
     # ------------------------------------------------------------------
     # Identity
     # ------------------------------------------------------------------
 
     @app.post("/api/users")
-    async def create_or_login(payload: CreateUserRequest, response: Response) -> dict:
+    async def create_or_login(
+        payload: CreateUserRequest, response: Response, request: Request
+    ) -> dict:
         """Register on first use; the same nickname always logs back in."""
+
+        try:
+            nickname_policy.ensure_nickname_allowed(payload.nickname)
+        except nickname_policy.NicknamePolicyError:
+            client_host = request.client.host if request.client else "unknown"
+            logger.warning("blocked reserved nickname attempt from %s", client_host)
+            raise HTTPException(
+                status_code=403,
+                detail=nickname_policy.NICKNAME_UNAVAILABLE_MESSAGE,
+            ) from None
 
         db_path = await ensure_db()
         user = await localdb.get_user_by_nickname(db_path, payload.nickname)
@@ -351,45 +396,91 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def _personal_page(
         db_path: Path, user: dict[str, Any], decoded: dict[str, Any] | None, limit: int
     ) -> tuple[list[dict[str, Any]], str | None]:
-        # 个人排序只重排最新一版日报；翻完之后按全局序继续更早的版本。
+        def decorate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            for row in rows:
+                row["personal"] = row.get("origin") in {"source", "interest"}
+                row["explore"] = bool(row.get("explore")) or (
+                    row.get("origin") == "explore"
+                )
+            return rows
+
+        async def effective_page(
+            after: tuple[str, int, str] | None,
+        ) -> tuple[list[dict[str, Any]], str | None]:
+            rows = await localdb.list_effective_user_feed_page(
+                db_path, user["id"], after=after, limit=limit + 1
+            )
+            page = decorate(rows[:limit])
+            if len(rows) > limit and page:
+                last = page[-1]
+                return page, _encode_cursor(
+                    {"u": [last["report_date"], last["rank"], last["id"]]}
+                )
+            return page, None
+
         if decoded is not None and "g" in decoded:
             return await _global_page(db_path, decoded, limit)
+        if decoded is not None and "u" in decoded:
+            key = decoded.get("u")
+            if not (isinstance(key, list) and len(key) == 3):
+                raise HTTPException(status_code=400, detail="invalid cursor")
+            after = (str(key[0]), int(key[1]), str(key[2]))
+            return await effective_page(after)
         offset = 0
         if decoded is not None:
             position = decoded.get("p")
             if not isinstance(position, int) or position < 0:
                 raise HTTPException(status_code=400, detail="invalid cursor")
             offset = position
-        report_date, items = await localdb.list_latest_edition_items(db_path)
+        report_date, global_items = await localdb.list_latest_edition_items(db_path)
         if report_date is None:
             return [], None
-        # 合并该用户当日个人订阅源产出的条目：已存在于全局列表的只打标，否则追加
-        for item in items:
-            item["personal"] = False
-        by_id = {item["id"]: item for item in items}
-        for item in await localdb.list_user_edition_items(
+        personal_items = await localdb.list_user_edition_items(
             db_path, report_date, user["id"]
-        ):
-            existing = by_id.get(item["id"])
-            if existing is not None:
-                existing["personal"] = True
+        )
+        if await localdb.is_complete_user_edition(db_path, report_date, user["id"]):
+            # 新版逐日物化；按个人 edition 历史翻页，而非翻完今天后
+            # 回到昨日的公共版。
+            return await effective_page(None)
+        else:
+            # 兼容历史数据：旧版 user_edition_items 只存最多 3 条个人补充。
+            for item in global_items:
+                item["personal"] = False
+            by_id = {item["id"]: item for item in global_items}
+            for item in personal_items:
+                existing = by_id.get(item["id"])
+                if existing is not None:
+                    existing["personal"] = True
+                else:
+                    item["personal"] = True
+                    by_id[item["id"]] = item
+                    global_items.append(item)
+            weights = {
+                row["topic_id"]: row["weight"]
+                for row in await localdb.list_user_topic_weights(db_path, user["id"])
+            }
+            feedback_count = await localdb.count_user_feedback(db_path, user["id"])
+            explicit_count = await localdb.count_explicit_interest_evidence(
+                db_path, user["id"]
+            )
+            if not personal_items and feedback_count == 0 and explicit_count == 0:
+                # 当天日报生成后才注册的用户尚无物化个人版；首次访问仍应与
+                # 公共版完全同序，直到下一次生成或用户表达了偏好。
+                ranked = global_items
             else:
-                item["personal"] = True
-                by_id[item["id"]] = item
-                items.append(item)
-        combined = items
-        weights = {
-            row["topic_id"]: row["weight"]
-            for row in await localdb.list_user_topic_weights(db_path, user["id"])
-        }
-        n_user = await localdb.count_user_feedback(db_path, user["id"])
-        ranked = personalize.rank_items_for_user(combined, weights, n_user)
+                ranked = personalize.rank_items_for_user(
+                    global_items, weights, feedback_count + explicit_count * 3
+                )
         page = ranked[offset : offset + limit]
+        if not page:
+            # An empty latest run (or a legacy offset at its end) must not cut
+            # off older effective history. Continue strictly before this date.
+            return await effective_page((report_date, 2**31 - 1, ""))
         next_cursor = None
         if offset + limit < len(ranked):
             next_cursor = _encode_cursor({"p": offset + limit})
         elif page:
-            next_cursor = _encode_cursor({"g": [report_date, 2**31 - 1, ""]})
+            next_cursor = _encode_cursor({"u": [report_date, 2**31 - 1, ""]})
         return page, next_cursor
 
     @app.get("/api/signals")
@@ -422,9 +513,32 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @app.get("/api/signals/{item_id}")
     async def signal_detail(item_id: str, request: Request) -> dict:
         db_path = await ensure_db()
-        item = await require_item(db_path, item_id)
         user = await current_user(request)
+        item = await require_visible_item(db_path, item_id, user)
         membership = await localdb.get_latest_edition_membership(db_path, item_id)
+        user_membership = (
+            await localdb.get_latest_user_edition_membership(
+                db_path, user["id"], item_id
+            )
+            if user
+            else None
+        )
+        if user_membership is not None and (
+            membership is None
+            or user_membership["report_date"] >= membership["report_date"]
+        ):
+            membership = user_membership
+            item["origin"] = user_membership["origin"]
+            item["personalization_reasons"] = user_membership[
+                "personalization_reasons"
+            ]
+            item["personal"] = user_membership["origin"] in {
+                "source",
+                "interest",
+            }
+            item["explore"] = bool(item.get("explore")) or (
+                user_membership["origin"] == "explore"
+            )
         item["report_date"] = membership["report_date"] if membership else None
         item["rank"] = membership["rank"] if membership else None
         stats = (
@@ -458,30 +572,21 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def submit_feedback(payload: FeedbackRequest, request: Request) -> dict:
         db_path = await ensure_db()
         user = await require_user(request)
-        await require_item(db_path, payload.item_id)
-        if payload.on:
-            # like/dislike 互斥：先撤掉反向信号（含画像回滚）再写入新信号。
-            opposite = "dislike" if payload.signal == "like" else "like"
-            if await localdb.remove_feedback(
-                db_path, user["id"], payload.item_id, opposite
-            ):
-                await personalize.apply_feedback(
-                    db_path, user["id"], payload.item_id, opposite, on=False
-                )
-            if await localdb.add_feedback(
-                db_path, user["id"], payload.item_id, payload.signal
-            ):
-                await personalize.apply_feedback(
-                    db_path, user["id"], payload.item_id, payload.signal, on=True
-                )
-        elif await localdb.remove_feedback(
-            db_path, user["id"], payload.item_id, payload.signal
-        ):
-            await personalize.apply_feedback(
-                db_path, user["id"], payload.item_id, payload.signal, on=False
-            )
-        my_feedback = await localdb.list_user_item_feedback(
-            db_path, user["id"], payload.item_id
+        await require_visible_item(db_path, payload.item_id, user)
+        my_feedback = await localdb.set_user_feedback(
+            db_path,
+            user["id"],
+            payload.item_id,
+            payload.signal,
+            on=payload.on,
+        )
+        await personalize.apply_feedback(
+            db_path,
+            user["id"],
+            payload.item_id,
+            payload.signal,
+            on=payload.on,
+            recompute=True,
         )
         return {"ok": True, "myFeedback": my_feedback}
 
@@ -489,11 +594,16 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def submit_click(payload: ClickRequest, request: Request) -> dict:
         db_path = await ensure_db()
         user = await require_user(request)
-        await require_item(db_path, payload.item_id)
+        await require_visible_item(db_path, payload.item_id, user)
         # click 是弱信号，同一用户同一条目只计一次（UNIQUE 幂等）。
         if await localdb.add_feedback(db_path, user["id"], payload.item_id, "click"):
             await personalize.apply_feedback(
-                db_path, user["id"], payload.item_id, "click", on=True
+                db_path,
+                user["id"],
+                payload.item_id,
+                "click",
+                on=True,
+                recompute=True,
             )
         return {"ok": True}
 
@@ -513,7 +623,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def set_favorite(payload: FavoriteRequest, request: Request) -> dict:
         db_path = await ensure_db()
         user = await require_user(request)
-        await require_item(db_path, payload.item_id)
+        await require_visible_item(db_path, payload.item_id, user)
         is_favorite = await localdb.set_favorite(
             db_path, user["id"], payload.item_id, on=payload.on
         )
@@ -521,9 +631,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.get("/api/comments")
     async def list_item_comments(
+        request: Request,
         item_id: str = Query(alias="itemId", min_length=1),
     ) -> dict:
         db_path = await ensure_db()
+        await require_visible_item(db_path, item_id, await current_user(request))
         comments = await localdb.list_comments(db_path, item_id)
         return {"comments": [_comment_payload(comment) for comment in comments]}
 
@@ -531,7 +643,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def create_comment(payload: CommentRequest, request: Request) -> dict:
         db_path = await ensure_db()
         user = await require_user(request)
-        await require_item(db_path, payload.item_id)
+        await require_visible_item(db_path, payload.item_id, user)
         parent = None
         if payload.parent_id is not None:
             parent = await localdb.get_comment(db_path, payload.parent_id)
@@ -626,7 +738,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     ) -> dict:
         db_path = await ensure_db()
         user = await require_user(request)
-        # agent 同步完成 LLM 分析 + URL 校验 + 落库，最坏约 80s，内网可接受
+        # agent 同步完成 LLM 分析 + URL 校验 + 落库；两阶段各有 60s 上限。
         row = await source_agent.handle_source_request(
             app.state.settings, db_path, user_id=user["id"], **payload.model_dump()
         )
@@ -653,6 +765,28 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         removed = await localdb.remove_user_source(db_path, user["id"], source_id)
         if not removed:
             raise HTTPException(status_code=404, detail="source not found")
+        return {"ok": True}
+
+    @app.get("/api/interests/mine")
+    async def list_my_interest_subscriptions(request: Request) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        rows = await localdb.list_user_interest_subscriptions(db_path, user["id"])
+        return {
+            "interests": [_interest_subscription_payload(row) for row in rows]
+        }
+
+    @app.delete("/api/interests/mine/{subscription_id}")
+    async def delete_my_interest_subscription(
+        subscription_id: int, request: Request
+    ) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        removed = await localdb.remove_user_interest_subscription(
+            db_path, user["id"], subscription_id
+        )
+        if not removed:
+            raise HTTPException(status_code=404, detail="interest not found")
         return {"ok": True}
 
     # ------------------------------------------------------------------

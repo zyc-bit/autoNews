@@ -68,8 +68,12 @@ export type Item = {
   comment_count: number;
   my_feedback: FeedbackSignal[];
   is_favorite: boolean;
-  /** 该条目来自本人订阅源（仅 sort=personal 里可能出现），UI 显示「我的订阅」角标。 */
+  /** 该条目来自本人亲自填写的订阅源/保存检索，UI 显示「我的订阅」/「我的检索」角标。 */
   personal: boolean;
+  /** 当日个人版的入选桶，全局/历史条目可为 null；profile 桶显示「为我推荐」角标，core 无角标。 */
+  personal_origin: "core" | "profile" | "source" | "interest" | "explore" | null;
+  /** 明确订阅或保存检索的命中理由。 */
+  personalization_reasons: string[];
   /** 仅详情接口返回；列表态为 undefined。 */
   comments?: ItemComment[];
 };
@@ -102,6 +106,8 @@ export type ItemSummary = Pick<
   | "my_feedback"
   | "is_favorite"
   | "personal"
+  | "personal_origin"
+  | "personalization_reasons"
 >;
 
 /** 详情视图：列表已有的轻量字段 + 按需加载的全字段（未加载完成时缺省）。 */

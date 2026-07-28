@@ -20,6 +20,8 @@ from autonews.exceptions import ConfigError, MissingOpenAIConfig
 ENV_PERMISSION_POLICIES = {"off", "warn", "strict"}
 SENSITIVE_ENV_KEYS = {
     "OPENAI_API_KEY",
+    "OPENAI_WEB_SEARCH_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
 }
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,12 @@ class AppSettings(BaseSettings):
     http_proxy: str | None = None
     contact_email: str | None = None
     semantic_scholar_api_key: str | None = None
+    general_search_provider: Literal["auto", "brave", "openai", "gdelt", "off"] = (
+        "auto"
+    )
+    brave_search_api_key: str | None = None
+    openai_web_search_api_key: str | None = None
+    openai_web_search_model: str = "gpt-5.6-luna"
     env_permission_policy: str = "warn"
     output_dir: Path = Field(default=Path("reports"))
     runtime_dir: Path = Field(default=Path(".runtime"))
@@ -51,8 +59,33 @@ class AppSettings(BaseSettings):
     web_explore_slots: int = Field(default=2, ge=0, le=20)
     # 个人订阅源通道：每位用户每日最多抓取的个人信息源数（0 关闭个人通道）。
     personal_sources_per_user: int = Field(default=10, ge=0)
-    # 个人订阅源通道：每位用户每日「为我推荐」个人条目数（0 关闭个人通道）。
+    # 旧版个人源补充上限；保留该配置键用于向后兼容，新版的完整个人
+    # 日报由下方 daily/core/explicit/explore 配额共同控制。
     personal_items_per_user: int = Field(default=3, ge=0)
+    # 「我的专属内容」每日完整版本的目标条数。候选不足时可少于该值。
+    personal_daily_limit: int = Field(default=30, ge=1, le=100)
+    # 全员共享的当日重要内容保底位。
+    personal_core_slots: int = Field(default=8, ge=0, le=100)
+    # 用户明确订阅的信息源或自然语言检索命中保留位。
+    personal_explicit_slots: int = Field(default=9, ge=0, le=100)
+    # 个人日报探索位，用于避免反馈闭环过快收敛。
+    personal_explore_slots: int = Field(default=3, ge=0, le=100)
+    # 每个唯一自然语言检索计划的学术 API 回收上限。
+    personal_query_limit: int = Field(default=10, ge=1, le=100)
+    # 去重后的保存检索对外请求并发上限。各 provider 内部更严格的节流
+    # （例如 GDELT 的串行锁）仍会继续生效。
+    personal_query_concurrency: int = Field(default=4, ge=1, le=32)
+    # 每位用户最多参与当次并集检索的有效保存检索数，防止单用户耗尽配额。
+    personal_queries_per_user: int = Field(default=10, ge=0, le=100)
+    # 单次 run 最多对外抓取的全员唯一个人源数。0 关闭个人源外部抓取，
+    # 但仍保留订阅关系并复用公共源已抓到的内容。
+    personal_global_source_limit: int = Field(default=500, ge=0)
+    # 单次 run 最多执行的全员唯一外部检索数。0 关闭外部检索，保存检索
+    # 仍会匹配公共池和已抓取的共享候选。
+    personal_global_query_limit: int = Field(default=200, ge=0)
+    # 单次 run 最多送入 analyst 的全员唯一非公共条目数。预算只约束 AI
+    # 分析成本；未分到预算的原始条目仍会进入对应用户的个人日报并落库。
+    personal_global_analysis_limit: int = Field(default=500, ge=0)
     lark_base_token: str | None = None
     lark_table_id: str | None = None
     lark_wiki_parent_url: str | None = None
@@ -288,6 +321,16 @@ def load_project_settings(
             or None
         ),
         semantic_scholar_api_key=raw_env.get("SEMANTIC_SCHOLAR_API_KEY") or None,
+        general_search_provider=(
+            raw_env.get("AUTO_NEWS_GENERAL_SEARCH_PROVIDER") or "auto"
+        ).strip().lower(),
+        brave_search_api_key=raw_env.get("BRAVE_SEARCH_API_KEY") or None,
+        openai_web_search_api_key=(
+            raw_env.get("OPENAI_WEB_SEARCH_API_KEY") or None
+        ),
+        openai_web_search_model=(
+            raw_env.get("OPENAI_WEB_SEARCH_MODEL") or "gpt-5.6-luna"
+        ),
         env_permission_policy=permission_policy,
         output_dir=Path(raw_env.get("AUTO_NEWS_OUTPUT_DIR") or "reports"),
         runtime_dir=Path(raw_env.get("AUTO_NEWS_RUNTIME_DIR") or ".runtime"),
@@ -306,6 +349,36 @@ def load_project_settings(
         ),
         personal_items_per_user=int(
             raw_env.get("AUTO_NEWS_PERSONAL_ITEMS_PER_USER") or 3
+        ),
+        personal_daily_limit=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_DAILY_LIMIT") or 30
+        ),
+        personal_core_slots=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_CORE_SLOTS") or 8
+        ),
+        personal_explicit_slots=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_EXPLICIT_SLOTS") or 9
+        ),
+        personal_explore_slots=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_EXPLORE_SLOTS") or 3
+        ),
+        personal_query_limit=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_QUERY_LIMIT") or 10
+        ),
+        personal_query_concurrency=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY") or 4
+        ),
+        personal_queries_per_user=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_QUERIES_PER_USER") or 10
+        ),
+        personal_global_source_limit=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_GLOBAL_SOURCE_LIMIT") or 500
+        ),
+        personal_global_query_limit=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_GLOBAL_QUERY_LIMIT") or 200
+        ),
+        personal_global_analysis_limit=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT") or 500
         ),
         lark_base_token=lark_base_token,
         lark_table_id=lark_table_id,

@@ -266,7 +266,7 @@ export default function ProfilePage() {
               登录后查看你的个人画像
             </p>
             <p className="relative mt-1.5 max-w-sm text-sm leading-relaxed text-ink-3">
-              你的 👍/👎、点击与收藏会汇集成画像，驱动「为我推荐」排序。
+              你的 👍/👎、点击与收藏会汇集成画像，驱动「我的专属内容」排序。
             </p>
             <button
               type="button"
@@ -312,7 +312,7 @@ export default function ProfilePage() {
                   我的画像
                 </h1>
                 <p className="mt-1 truncate text-[13px] text-ink-2">
-                  {profile.nickname} · 你的反馈正在塑造「为我推荐」
+                  {profile.nickname} · 你的反馈正在塑造「我的专属内容」
                 </p>
               </div>
             </motion.header>

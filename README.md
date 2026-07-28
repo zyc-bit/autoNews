@@ -51,6 +51,8 @@ quality setting rather than changing the provider's current default. Use
 
 Web 服务由 FastAPI 提供（`uvicorn autonews.webapi:app`，`0.0.0.0:8000`）：`/api/*` 输出日报/条目/登录/反馈/收藏/评论/画像 JSON（昵称登录、cookie 记住身份），其余路径托管 `web/out` 的 Next.js 静态产物（SPA fallback，`/_next/` 长缓存；目录可用 `AUTO_NEWS_WEB_STATIC_DIR` 覆盖）。同事们直接访问 `http://<内网 IP>:8000`。
 
+> 当前昵称免密登录只适用于受信内网，不是安全身份边界，禁止直接暴露到公网。若要面向不互信用户部署，应先接入企业 SSO/OIDC，并由服务端把认证主体映射到 `user_id`。
+
 ```bash
 # 构建前端静态产物（Node 环境准备好之后，在 web/ 下执行一次）
 cd web && npm ci && npm run build && cd ..
@@ -62,9 +64,13 @@ scripts/run_web.sh
 # @reboot /home/autonews/autonews/scripts/run_web.sh
 ```
 
-反馈闭环：用户的 👍/👎/点击写入 `feedback` 表后按条目 topic 做 EMA 归因（`user_topic_weights`，λ=0.2，like=+1.0 / click=+0.3 / dislike=−1.0），网页端「为我推荐」按 `0.6·全局分 + 0.4·画像分` 重排最新日报（冷启动按反馈数向全局分收缩）；每日 run 聚合全员 like/dislike 生成信源健康摘要（随当日报告 metadata 的 `source_health` 字段持久化，含 Wilson 下界与降权提示，仅供开发者参考，不再自动回流打分），开发者据此人工调整 sources.yaml 的 weight；并为积累 ≥20 条新反馈的用户生成 LLM 画像文本。每日报告末尾还会随机追加 `AUTO_NEWS_WEB_EXPLORE_SLOTS` 条「探索」条目（低于常规入选线，防止反馈收敛死，0 关闭）。
+反馈闭环：用户的 👍/👎/点击写入 `feedback` 表后按条目 topic 做 EMA 归因（`user_topic_weights`，λ=0.2，like=+1.0 / click=+0.3 / dislike=−1.0）；撤销或切换赞踩时按仍然存在的反馈重放，避免 EMA 残留偏差。权重参加下一次个人日报生成；尚无当日物化个人版的兼容路径会即时重排。每日 run 用 `0.6·全局分 + 0.4·画像分` 作为个人候选的基础分，再叠加明确订阅与保存检索信号，为每位用户物化完整的当日个人版。冷启动用户的明确订阅一旦命中便立即生效，无需先产生点击；订阅暂时零命中时仍保持公共版原顺序。自然语言中的「不要/排除」条件是整份个人日报的硬过滤。当前行为学习只归因到带 `topic_ids` 的条目；taxonomy 外个人条目的赞踩尚不形成 source/query 级权重。每日还会聚合全员 like/dislike 生成只供开发者参考的 `source_health`，并为积累 ≥20 条新反馈的用户生成可解释画像文本。
 
-用户主动订阅：网页端「＋ 添加信息源」是引导式表单（公众号 / 网站·博客 / 会议·期刊 / 其他方向，可选长期或临时 7 天），后端 agent 即时分析并回复用户——网站类链接立即校验可达性后激活，公众号类需 RSS 桥接待接入（pending），会议/方向类则一次性提升该用户相关主题权重。个人信息源只影响本人的「为我推荐」（带「我的订阅」角标），不进全局日报：每日 run 为每个用户抓取其个人源（仅 AI 管线、非 dry-run），上限由 `AUTO_NEWS_PERSONAL_SOURCES_PER_USER`（默认 10）与 `AUTO_NEWS_PERSONAL_ITEMS_PER_USER`（默认 3）控制，个人条目走 analyst 中文摘要但不进 writer 深度解读。定位上，全局日报是开发者维护的基线（初始状态），个人反馈与个人订阅都只作用于个人视图。
+用户主动订阅：网页端「＋ 添加信息源」支持公众号、网站·博客、会议·期刊和其他方向，可选长期或临时 7 天。网站会自动发现 HTML 里的 RSS/Atom `alternate` 并验证可解析性；没有 feed 时，只有能实际抽取到带日期文章的静态页才生效。用户 URL 在首次校验与每日抓取时都会限制为公网 HTTP(S)，逐跳检查重定向并限制响应大小。为防 DNS rebinding，这类非受信 URL 与全文抓取会绕过 `AUTO_NEWS_HTTP_PROXY` 直连，并把连接固定到已校验的公网 IP；公共配置源仍可正常使用代理。公众号可直接填 RSS 桥接地址，只填名称时保持 pending。会议/期刊/其他方向会被保存为结构化持续检索（含中英文检索词、正词、负词、实体、会议、语言与内容类型）：学术/会议查询 arXiv、OpenAlex 和 Semantic Scholar，普通方向通过可配置的 Brave/OpenAI Web Search 检索，未配置密钥时降级到 GDELT；使用 Brave 时需选择允许保存结果的 API 方案。
+
+隐私边界：持续检索词会发送给所配置的学术/通用搜索服务；启用 AI 时，入选的个人源正文会发送给项目的 OpenAI-compatible analyst，画像刷新还会发送最近反馈条目的标题与主题。敏感部署应先取得用户同意：`AUTO_NEWS_GENERAL_SEARCH_PROVIDER=off` 可关闭普通方向的外部搜索，`AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT=0` 可关闭个人额外条目的 AI 分析，`--no-ai` 会跳过 AI 管线与画像 LLM 刷新；学术持续检索仍会调用学术 API，需移除相应订阅或在网络策略中禁用。
+
+抓取与分发：`canonical_sources` 对公共源与所有用户个人源做全局 URL 去重，同一源多人订阅仍只抓取一次；相同的结构化检索也按 `query_hash` 每日只执行一次。每用户上限之外，还有每次 run 的全员去重外部预算（默认个人源 500、检索 200），按用户轮询分配，避免总成本随账号数无界增长；这是一套轮询/最终覆盖机制，不承诺所有超预算订阅在同一轮都发起外部请求。去重检索按 `AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY` 受控并发执行（默认 4），单项失败隔离为空结果，GDELT 等 provider 自身更严格的锁与节流仍生效。未分到外部预算的保存检索仍会匹配已抓取的公共/共享候选。抓取结果跨 provider 去重后，再通过用户订阅关系 fan-out；个人条目必须属于公共日报或当前用户的个人日报才能读取，私有源候选的存储身份、源别名和推荐理由也按来源/用户关系隔离。全员唯一非公共条目的 analyst 另有默认 500 条总预算（`AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT`），同样按用户轮询分配；预算外条目不调用 AI，但仍以原始候选正常落库并进入个人版。默认个人版目标最多 30 条：8 条公共核心、9 条明确订阅/保存检索、3 条探索，余额由公共候选按画像填充；候选不足时不以低质量内容硬凑数量。明确订阅位在不同源/检索之间轮询，避免单一高频源垄断。历史翻页继续读取各日个人版。预算内个人条目只跑 analyst 中文摘要，不进 writer 深度解读。
 
 ### 飞书多维表格（可选）
 
@@ -123,7 +129,7 @@ uv run autonews sync-lark-wiki --date 2026-07-10
 
 ## 信息源
 
-源在 `config/sources.yaml`，字段 `source_type` / `language` / `weight` / `enabled`：学术论文（arXiv RSS+API、OpenAlex、Semantic Scholar、Hugging Face Daily Papers）、实验室官方博客、科学新闻、英文行业观察、中文科技媒体，以及**微信公众号（经 RSS 桥接）**。被墙的境外源默认 `enabled: false`，配置 `AUTO_NEWS_HTTP_PROXY` 后可让信源抓取与原文 enrichment 共用代理。公众号接入见 **[docs/wechat-sources.md](docs/wechat-sources.md)**。
+源在 `config/sources.yaml`，字段 `source_type` / `language` / `weight` / `enabled`：学术论文（arXiv RSS+API、OpenAlex、Semantic Scholar、Hugging Face Daily Papers）、实验室官方博客、科学新闻、英文行业观察、中文科技媒体，以及**微信公众号（经 RSS 桥接）**。被墙的境外公共源默认 `enabled: false`，配置 `AUTO_NEWS_HTTP_PROXY` 后公共配置源可使用代理；用户提交的 URL 与全文提取为防 DNS rebinding 会直连并固定已校验的公网地址。公众号接入见 **[docs/wechat-sources.md](docs/wechat-sources.md)**。
 
 ## Usage
 

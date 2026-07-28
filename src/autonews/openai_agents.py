@@ -286,7 +286,7 @@ class OpenAINewsOrchestrator:
             logger.warning("agent %s timed out after %.0f seconds", name, effective_timeout)
             return None
         except Exception as exc:  # noqa: BLE001 - 单智能体失败不应中断整轮
-            logger.warning("agent %s failed: %s", name, exc)
+            logger.warning("agent %s failed: %s", name, type(exc).__name__)
             return None
         parsed = _coerce_structured_output(result)
         if parsed is None:

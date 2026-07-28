@@ -20,6 +20,9 @@ class RssSource(BaseModel):
     language: str = "en"
     weight: float | None = None
     enabled: bool = True
+    # Runtime-only trust marker. Sources loaded from the operator-owned config
+    # keep the default; user-submitted URLs are checked before every request.
+    untrusted: bool = False
 
 
 class SourcesConfig(BaseModel):

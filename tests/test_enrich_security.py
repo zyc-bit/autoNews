@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 import httpx
@@ -38,6 +39,30 @@ async def test_enrichment_rejects_hostname_resolving_to_private_ip(monkeypatch):
 
     with pytest.raises(ValueError, match="non-public address"):
         await _validate_public_http_url("https://internal.example/article")
+
+
+@pytest.mark.asyncio
+async def test_enrichment_dns_validation_has_deadline(monkeypatch):
+    async def slow_resolve(hostname: str, port: int) -> set[str]:
+        await asyncio.sleep(0.05)
+        return {"93.184.216.34"}
+
+    monkeypatch.setattr(enrich, "_resolve_host_addresses", slow_resolve)
+    monkeypatch.setattr(enrich, "ENRICH_DNS_TIMEOUT", 0.001)
+
+    with pytest.raises(ValueError, match="resolution exceeded"):
+        await _validate_public_http_url("https://slow.example/article")
+
+
+@pytest.mark.asyncio
+async def test_enrichment_rejects_dns_address_fanout(monkeypatch):
+    async def too_many_addresses(hostname: str, port: int) -> set[str]:
+        return {f"93.184.216.{index}" for index in range(1, 10)}
+
+    monkeypatch.setattr(enrich, "_resolve_host_addresses", too_many_addresses)
+
+    with pytest.raises(ValueError, match="too many addresses"):
+        await _validate_public_http_url("https://fanout.example/article")
 
 
 @pytest.mark.asyncio
@@ -93,7 +118,7 @@ async def test_enrichment_streams_only_up_to_byte_cap():
 
 
 @pytest.mark.asyncio
-async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
+async def test_enrich_items_bypasses_proxy_for_dns_pinning(monkeypatch):
     seen: dict[str, str | float | None] = {}
 
     class FakeClientContext:
@@ -111,7 +136,6 @@ async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
     async def fake_fetch_fulltext(client, item, *, byte_cap):
         return ""
 
-    monkeypatch.setattr(enrich, "http_proxy_from_env", lambda: "http://proxy:8080")
     monkeypatch.setattr(enrich, "make_client", fake_make_client)
     monkeypatch.setattr(enrich, "fetch_fulltext", fake_fetch_fulltext)
     item = CandidateItem(
@@ -122,9 +146,9 @@ async def test_enrich_items_uses_configured_environment_proxy(monkeypatch):
         published_at=datetime.now(UTC),
     )
 
-    await enrich_items([item])
+    await enrich_items([item], proxy="http://proxy:8080")
 
-    assert seen["proxy"] == "http://proxy:8080"
+    assert seen["proxy"] is None
     assert seen["timeout"] == 60.0
 
 

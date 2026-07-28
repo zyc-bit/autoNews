@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from difflib import SequenceMatcher
 from math import ceil
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from autonews.models import CandidateItem, ScoreBreakdown, SourceRecord, stable_hash
 from autonews.topics import TopicConfig
@@ -18,6 +18,42 @@ def normalize_title(title: str) -> str:
     normalized = unicodedata.normalize("NFKC", title).casefold()
     normalized = re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE)
     return re.sub(r"\s+", " ", normalized.replace("_", " ")).strip()
+
+
+def fuzzy_title_pairs(
+    normalized_titles: list[str],
+    *,
+    threshold: float = 0.92,
+    candidates_per_block: int = 24,
+):
+    """Yield bounded likely-fuzzy pairs instead of comparing every title.
+
+    A high SequenceMatcher ratio requires similar length and normally shares a
+    stable prefix or suffix. Two small rolling blocks keep work O(n*k), even
+    for adversarial same-prefix titles, while exact titles/DOI/URL remain
+    handled by identity keys.
+    """
+
+    blocks: dict[str, deque[int]] = defaultdict(
+        lambda: deque(maxlen=max(1, candidates_per_block))
+    )
+    for index, title in enumerate(normalized_titles):
+        if not title:
+            continue
+        compact = title.replace(" ", "")
+        keys = {f"p:{compact[:12]}", f"s:{compact[-12:]}"}
+        candidates: set[int] = set()
+        for key in keys:
+            candidates.update(blocks[key])
+        for previous in sorted(candidates):
+            other = normalized_titles[previous]
+            shorter, longer = sorted((len(title), len(other)))
+            if not longer or shorter / longer < 0.85:
+                continue
+            if SequenceMatcher(None, title, other).ratio() >= threshold:
+                yield index, previous
+        for key in keys:
+            blocks[key].append(index)
 
 
 def _normalize_doi(value: str) -> str:
@@ -38,25 +74,32 @@ def _normalize_url(value: str) -> str:
     if not parsed.scheme or not parsed.hostname:
         return value.strip().rstrip("/")
     host = parsed.hostname.casefold()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     try:
         port = parsed.port
     except ValueError:
         return value.strip().rstrip("/")
+    port_suffix = ""
     if port and not (
         (parsed.scheme.casefold() == "http" and port == 80)
         or (parsed.scheme.casefold() == "https" and port == 443)
     ):
-        host = f"{host}:{port}"
-    query = urlencode(
-        sorted(
-            (key, item)
-            for key, item in parse_qsl(parsed.query, keep_blank_values=True)
-            if not key.casefold().startswith("utm_")
-            and key.casefold() not in {"fbclid", "gclid"}
+        port_suffix = f":{port}"
+    userinfo = parsed.netloc.rsplit("@", 1)[0] + "@" if "@" in parsed.netloc else ""
+    # Article URLs from private feeds are security identities, not merely SEO
+    # canonical hints. Preserve credentials, query ordering/encoding and a
+    # non-root trailing slash; only normalize scheme/host/default port/fragment.
+    path = parsed.path or "/"
+    return urlunsplit(
+        (
+            parsed.scheme.casefold(),
+            f"{userinfo}{host}{port_suffix}",
+            path,
+            parsed.query,
+            "",
         )
     )
-    path = parsed.path.rstrip("/") or "/"
-    return urlunsplit((parsed.scheme.casefold(), host, path, query, ""))
 
 
 def item_keys_from_record(record: SourceRecord) -> list[str]:
@@ -73,6 +116,42 @@ def item_keys_from_record(record: SourceRecord) -> list[str]:
     return keys
 
 
+def _scope_identity_keys(keys: list[str], scope: str | None) -> list[str]:
+    """Namespace every identity emitted by an untrusted source feed.
+
+    Even a legitimate DOI/arXiv record can carry feed-specific summaries or
+    access-controlled annotations.  Cross-scope merging would let the first
+    private representation win a shared item row, so public and private copies
+    stay distinct unless a later trusted ingestion explicitly reconciles them.
+    """
+
+    if not scope:
+        return keys
+    return [f"private:{scope}:{key}" for key in keys]
+
+
+def _item_keys_from_record_scoped(record: SourceRecord) -> list[str]:
+    scope_text = _record_private_scope(record)
+    return _scope_identity_keys(item_keys_from_record(record), scope_text)
+
+
+def _record_private_scope(record: SourceRecord) -> str | None:
+    value = record.metadata.get("private_scope")
+    return str(value).strip() if isinstance(value, str) and value.strip() else None
+
+
+def _candidate_id(
+    keys: set[str],
+    fallback: str,
+    *,
+    private_scope: str | None,
+) -> str:
+    """Build a stable item id without crossing a private-source boundary."""
+
+    digest = stable_hash("|".join(sorted(keys)) or fallback)
+    return f"private-{private_scope}-{digest}" if private_scope else digest
+
+
 def item_keys_from_candidate(candidate: CandidateItem) -> list[str]:
     proxy = SourceRecord(
         id=candidate.id,
@@ -86,7 +165,101 @@ def item_keys_from_candidate(candidate: CandidateItem) -> list[str]:
         doi=candidate.doi,
         arxiv_id=candidate.arxiv_id,
     )
-    return item_keys_from_record(proxy)
+    return _scope_identity_keys(
+        item_keys_from_record(proxy),
+        candidate.private_scope,
+    )
+
+
+def dedupe_source_records(records: list[SourceRecord]) -> list[SourceRecord]:
+    """Merge cross-provider variants before user-interest matching.
+
+    Scholarly providers often assign different record ids and landing URLs to
+    the same paper. DOI/arXiv ids, normalized URLs, exact/fuzzy titles, and the
+    richest available metadata are combined into one SourceRecord.
+    """
+
+    def richness(record: SourceRecord) -> tuple[int, int, int, float]:
+        metadata = record.metadata
+        return (
+            int(bool(record.doi)) + int(bool(record.arxiv_id)),
+            int(bool(metadata.get("venue"))) + int(bool(metadata.get("year"))),
+            len(record.summary or ""),
+            record.published_at.timestamp(),
+        )
+
+    def merge(primary: SourceRecord, secondary: SourceRecord) -> SourceRecord:
+        if richness(secondary) > richness(primary):
+            primary, secondary = secondary, primary
+        metadata = dict(primary.metadata)
+        for key, value in secondary.metadata.items():
+            if key not in metadata or metadata[key] in (None, "", [], {}):
+                metadata[key] = value
+        return primary.model_copy(
+            deep=True,
+            update={
+                "summary": max((primary.summary, secondary.summary), key=len),
+                "authors": list(dict.fromkeys([*primary.authors, *secondary.authors])),
+                "doi": primary.doi or secondary.doi,
+                "arxiv_id": primary.arxiv_id or secondary.arxiv_id,
+                "metadata": metadata,
+            },
+        )
+
+    # A record can bridge two groups (for example, one provider knows only the
+    # DOI, another only the arXiv id, and a third knows both).  Assigning each
+    # key to a single mutable group misses that transitive relationship.  Build
+    # connected components first, then merge every record in each component.
+    parent = list(range(len(records)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root == right_root:
+            return
+        # Keep the earliest record as the component root so output ordering is
+        # deterministic and compatible with the previous first-seen behavior.
+        if left_root < right_root:
+            parent[right_root] = left_root
+        else:
+            parent[left_root] = right_root
+
+    key_owner: dict[str, int] = {}
+    normalized_titles: list[str] = []
+    scope_groups: dict[str | None, list[int]] = defaultdict(list)
+    for index, record in enumerate(records):
+        for key in _item_keys_from_record_scoped(record):
+            owner = key_owner.setdefault(key, index)
+            union(index, owner)
+
+        normalized_titles.append(normalize_title(record.title))
+        scope_groups[_record_private_scope(record)].append(index)
+
+    # Fuzzy title equality is not a safe bridge between a private tenant feed
+    # and the public pool. Compare only within the same privacy scope; exact
+    # identities above are scoped by the same rule.
+    for indexes in scope_groups.values():
+        scoped_titles = [normalized_titles[index] for index in indexes]
+        for local_index, local_previous in fuzzy_title_pairs(scoped_titles):
+            union(indexes[local_index], indexes[local_previous])
+
+    components: dict[int, list[SourceRecord]] = {}
+    for index, record in enumerate(records):
+        components.setdefault(find(index), []).append(record)
+
+    groups: list[SourceRecord] = []
+    for component in components.values():
+        combined = component[0].model_copy(deep=True)
+        for record in component[1:]:
+            combined = merge(combined, record)
+        groups.append(combined)
+    return groups
 
 
 def _keyword_hits(text: str, keywords: list[str]) -> int:
@@ -152,7 +325,7 @@ def score_record(
     if not matched_topics:
         return None
 
-    keys = set(item_keys_from_record(record))
+    keys = set(_item_keys_from_record_scoped(record))
     seen = bool(keys.intersection(seen_keys))
     relevance = max(relevances)
     novelty = 0.25 if seen else 1.0
@@ -177,8 +350,9 @@ def score_record(
     if not record.doi and not record.arxiv_id:
         risk_flags.append("No DOI/arXiv id detected.")
 
+    private_scope = _record_private_scope(record)
     return CandidateItem(
-        id=stable_hash("|".join(sorted(keys)) or record.id),
+        id=_candidate_id(keys, record.id, private_scope=private_scope),
         title=record.title,
         summary=record.summary,
         url=record.url,
@@ -199,44 +373,175 @@ def score_record(
         ),
         reasons=reasons,
         risk_flags=risk_flags,
+        private_scope=private_scope,
     )
 
 
-def _same_title(left: CandidateItem, right: CandidateItem) -> bool:
-    left_title = normalize_title(left.title)
-    right_title = normalize_title(right.title)
-    if not left_title or not right_title:
-        return False
-    return SequenceMatcher(None, left_title, right_title).ratio() >= 0.92
+def score_explicit_record(
+    record: SourceRecord,
+    topics: list[TopicConfig],
+    seen_keys: set[str],
+) -> CandidateItem:
+    """Score a record from an explicitly subscribed source or saved search.
+
+    Explicit subscriptions may extend beyond the shared topic taxonomy.  A
+    normal topic match keeps the standard score; otherwise a conservative
+    candidate is retained instead of silently dropping requested content.
+    """
+
+    matched = score_record(record, topics, seen_keys, soft=True)
+    if matched is not None:
+        matched.reasons = sorted({*matched.reasons, "explicit subscription"})
+        return matched
+
+    keys = set(_item_keys_from_record_scoped(record))
+    seen = bool(keys.intersection(seen_keys))
+    novelty = 0.25 if seen else 1.0
+    raw_weight = record.metadata.get("source_weight")
+    source_weight = float(raw_weight) if isinstance(raw_weight, (int, float)) else 0.9
+    credibility = min(1.0, max(0.0, source_weight / 1.2))
+    relevance = 0.5
+    impact = 0.5
+    total = round(
+        relevance * 0.38 + novelty * 0.22 + credibility * 0.20 + impact * 0.20,
+        4,
+    )
+    risk_flags = ["Outside shared topic taxonomy; retained for explicit subscription."]
+    if seen:
+        risk_flags.append("Previously seen; likely update or duplicate.")
+    if not record.doi and not record.arxiv_id:
+        risk_flags.append("No DOI/arXiv id detected.")
+    private_scope = _record_private_scope(record)
+    return CandidateItem(
+        id=_candidate_id(keys, record.id, private_scope=private_scope),
+        title=record.title,
+        summary=record.summary,
+        url=record.url,
+        source=record.source,
+        source_type=record.source_type,
+        published_at=record.published_at,
+        authors=record.authors,
+        doi=record.doi,
+        arxiv_id=record.arxiv_id,
+        topic_ids=[],
+        evidence_urls=[record.url],
+        score=ScoreBreakdown(
+            relevance=relevance,
+            novelty=novelty,
+            credibility=round(credibility, 4),
+            impact=impact,
+            total=total,
+        ),
+        reasons=["explicit subscription", "outside shared topic taxonomy"],
+        risk_flags=risk_flags,
+        private_scope=private_scope,
+    )
+
+
+def score_explicit_records(
+    records: list[SourceRecord],
+    topics: list[TopicConfig],
+    seen_keys: set[str],
+    *,
+    limit: int | None = None,
+) -> list[CandidateItem]:
+    """Score and de-duplicate an explicit-source/query record collection."""
+
+    ranked = dedupe_candidates(
+        [score_explicit_record(record, topics, seen_keys) for record in records]
+    )
+    return ranked if limit is None else ranked[: max(0, limit)]
 
 
 def dedupe_candidates(candidates: list[CandidateItem]) -> list[CandidateItem]:
-    by_key: dict[str, CandidateItem] = {}
-    key_to_group: dict[str, str] = {}
+    """De-duplicate candidates with exact identities and bounded fuzzy matching.
 
-    for candidate in sorted(candidates, key=lambda item: item.score.total, reverse=True):
-        keys = item_keys_from_candidate(candidate)
-        group_key = next((key_to_group[key] for key in keys if key in key_to_group), None)
-        if group_key is None:
-            for existing_key, existing in by_key.items():
-                if _same_title(existing, candidate):
-                    group_key = existing_key
-                    break
-        if group_key is None:
-            group_key = keys[0] if keys else candidate.id
-            by_key[group_key] = candidate
+    The old implementation compared every new title with every existing group
+    representative.  ``SequenceMatcher`` is relatively expensive, so a large
+    provider response could make the synchronous scoring path quadratic.  Build
+    connected components once instead: exact identities are indexed in O(n),
+    while :func:`fuzzy_title_pairs` limits fuzzy comparisons to a small number
+    of prefix/suffix neighbours.  Keeping the input sorted by score preserves
+    the previous highest-score representative and stable output order.
+    """
+
+    if not candidates:
+        return []
+
+    ranked = sorted(candidates, key=lambda item: item.score.total, reverse=True)
+    parent = list(range(len(ranked)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root == right_root:
+            return
+        # The first (highest-scoring) occurrence remains the component root.
+        if left_root < right_root:
+            parent[right_root] = left_root
         else:
-            existing = by_key[group_key]
-            existing.topic_ids = sorted(set(existing.topic_ids).union(candidate.topic_ids))
-            existing.evidence_urls = sorted(set(existing.evidence_urls).union(candidate.evidence_urls))
-            existing.reasons = sorted(set(existing.reasons).union(candidate.reasons))
-            existing.risk_flags = sorted(set(existing.risk_flags).union(candidate.risk_flags))
-            if candidate.score.total > existing.score.total:
-                by_key[group_key] = candidate
-        for key in keys:
-            key_to_group[key] = group_key
+            parent[left_root] = right_root
 
-    return sorted(by_key.values(), key=lambda item: item.score.total, reverse=True)
+    identity_owner: dict[str, int] = {}
+    normalized_titles: list[str] = []
+    scope_groups: dict[str | None, list[int]] = defaultdict(list)
+    for index, candidate in enumerate(ranked):
+        keys = item_keys_from_candidate(candidate)
+        # ``CandidateItem.id`` is the only identity available for malformed
+        # records that carry no URL/title/DOI/arXiv key; retain the old fallback
+        # behaviour without making IDs override richer identities.
+        if not keys:
+            keys = [
+                (
+                    f"id:private:{candidate.private_scope}:{candidate.id}"
+                    if candidate.private_scope
+                    else f"id:{candidate.id}"
+                )
+            ]
+        for key in keys:
+            owner = identity_owner.setdefault(key, index)
+            union(index, owner)
+        normalized_titles.append(normalize_title(candidate.title))
+        scope_groups[candidate.private_scope].append(index)
+
+    for indexes in scope_groups.values():
+        scoped_titles = [normalized_titles[index] for index in indexes]
+        for local_index, local_previous in fuzzy_title_pairs(scoped_titles):
+            union(indexes[local_index], indexes[local_previous])
+
+    components: dict[int, list[CandidateItem]] = {}
+    for index, candidate in enumerate(ranked):
+        components.setdefault(find(index), []).append(candidate)
+
+    merged: list[CandidateItem] = []
+    for component in components.values():
+        # Components are encountered in ranked order, so the first item is the
+        # same representative the previous implementation would normally keep.
+        primary = component[0]
+        topic_ids: set[str] = set()
+        evidence_urls: set[str] = set()
+        reasons: set[str] = set()
+        risk_flags: set[str] = set()
+        for candidate in component:
+            topic_ids.update(candidate.topic_ids)
+            evidence_urls.update(candidate.evidence_urls)
+            reasons.update(candidate.reasons)
+            risk_flags.update(candidate.risk_flags)
+            if candidate.score.total > primary.score.total:
+                primary = candidate
+        primary.topic_ids = sorted(topic_ids)
+        primary.evidence_urls = sorted(evidence_urls)
+        primary.reasons = sorted(reasons)
+        primary.risk_flags = sorted(risk_flags)
+        merged.append(primary)
+
+    return merged
 
 
 def is_arxiv_source(item: CandidateItem) -> bool:

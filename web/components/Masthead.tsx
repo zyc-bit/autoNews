@@ -33,7 +33,7 @@ export default function Masthead({
   const progress = useSpring(scrollYProgress, { stiffness: 180, damping: 32, restDelta: 0.001 });
 
   const navItemClass = (active: boolean) =>
-    `relative shrink-0 whitespace-nowrap px-3 py-2 text-[12.5px] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brand ${
+    `relative shrink-0 whitespace-nowrap px-4 py-2.5 text-[17px] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brand ${
       active ? "font-semibold text-brand-ink" : "text-ink-2 hover:text-ink"
     }`;
 

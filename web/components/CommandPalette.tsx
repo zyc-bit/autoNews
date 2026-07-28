@@ -124,7 +124,7 @@ export default function CommandPalette({
       {
         id: "sort:personal",
         group: "排序",
-        label: "为我推荐",
+        label: "我的专属内容",
         hint: "按个人画像重排（需登录）",
         active: sortMode === "personal",
         run: () => onSortChange("personal"),

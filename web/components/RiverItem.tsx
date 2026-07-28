@@ -71,9 +71,9 @@ export default function RiverItem({
     if (!expanded) return;
     const node = ref.current;
     if (!node) return;
-    // 104 ≈ 吸顶报头（刊头行 + 栏目导航 + 进度线）的高度。
+    // 115 ≈ 吸顶报头（刊头行 + 栏目导航 + 进度线）的高度。
     const top = node.getBoundingClientRect().top;
-    if (top < 104 || top > window.innerHeight - 120) {
+    if (top < 115 || top > window.innerHeight - 120) {
       node.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
     }
   }, [expanded, reduceMotion]);
@@ -88,7 +88,7 @@ export default function RiverItem({
       data-expanded={expanded}
       data-hot={hot}
       data-river-item={item.id}
-      className="river-item scroll-mt-[108px] px-0 py-4"
+      className="river-item scroll-mt-[120px] px-0 py-4"
     >
       <div className="flex items-center gap-1.5 text-xs text-ink-3">
         <span
@@ -107,9 +107,25 @@ export default function RiverItem({
         {item.personal && (
           <span
             className="shrink-0 rounded-chip bg-brand/10 px-1.5 py-px text-[10px] font-medium text-brand"
-            title="来自你订阅的信息源，只影响你的「为我推荐」"
+            title={
+              item.personalization_reasons.length > 0
+                ? item.personalization_reasons.join("；")
+                : "来自你的明确订阅，只影响你的「我的专属内容」"
+            }
           >
-            我的订阅
+            {item.personal_origin === "interest" ? "我的检索" : "我的订阅"}
+          </span>
+        )}
+        {!item.personal && item.personal_origin === "profile" && (
+          <span
+            className="shrink-0 rounded-chip border border-brand/30 px-1.5 py-px text-[10px] font-medium text-brand"
+            title={
+              item.personalization_reasons.length > 0
+                ? item.personalization_reasons.join("；")
+                : "根据你的画像与反馈为你推荐"
+            }
+          >
+            为我推荐
           </span>
         )}
         <span className="ml-auto shrink-0 truncate pl-2 text-[12px]">

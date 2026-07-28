@@ -192,7 +192,12 @@ export default function AskAssistant() {
             "relative grid size-14 shrink-0 place-items-center rounded-full border border-brand/35 bg-surface shadow-[0_10px_30px_-12px_rgb(0_0_0/0.7),0_0_26px_-8px_color-mix(in_srgb,var(--brand)_55%,transparent)] transition-all duration-200 hover:border-brand/70 hover:glow-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:size-[74px]"
           }
         >
-          <WhaleIcon className="size-7 sm:size-10" />
+          <img
+            src="/deepseek-whale-carrying-lobster-v2.png"
+            alt=""
+            aria-hidden="true"
+            className="size-12 object-contain sm:size-[66px]"
+          />
           {!open && (
             <span
               aria-hidden="true"

@@ -84,6 +84,10 @@ class CandidateItem(BaseModel):
     analysis_confidence: str | None = None
     # 探索位：低于常规入选阈值、为防反馈收敛而随机追加的条目。
     explore: bool = False
+    # In-memory namespace for records fetched from an untrusted per-user feed.
+    # It is intentionally excluded from model dumps: it is an authorization
+    # boundary, not user-facing content or persisted metadata.
+    private_scope: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class ReportPaths(BaseModel):

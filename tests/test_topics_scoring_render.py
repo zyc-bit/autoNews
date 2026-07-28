@@ -12,6 +12,7 @@ from autonews.scoring import (
     is_arxiv_source,
     normalize_title,
     score_and_dedupe,
+    score_explicit_record,
     select_source_diverse_items,
 )
 from autonews.topics import TopicConfig, build_topic_query, load_topics
@@ -335,7 +336,7 @@ def test_unicode_titles_and_ascii_keyword_boundaries():
     assert score_and_dedupe([record], [topic], set(), limit=10) == []
 
 
-def test_identity_keys_canonicalize_doi_arxiv_and_tracking_urls():
+def test_identity_keys_canonicalize_doi_arxiv_but_preserve_exact_urls():
     now = utc_now()
     left = SourceRecord(
         id="left",
@@ -356,7 +357,39 @@ def test_identity_keys_canonicalize_doi_arxiv_and_tracking_urls():
         arxiv_id="2607.12345",
     )
 
-    assert item_keys_from_record(left) == item_keys_from_record(right)
+    left_keys = item_keys_from_record(left)
+    right_keys = item_keys_from_record(right)
+    assert left_keys[0:2] == right_keys[0:2]
+    assert next(key for key in left_keys if key.startswith("url:")) != next(
+        key for key in right_keys if key.startswith("url:")
+    )
+
+
+def test_private_article_identity_preserves_slash_query_order_and_credentials():
+    now = utc_now()
+    variants = [
+        "https://tenant.example/article",
+        "https://tenant.example/article/",
+        "https://tenant.example/article?a=1&b=2",
+        "https://tenant.example/article?b=2&a=1",
+        "https://alice:secret@tenant.example/article",
+    ]
+    ids = {
+        score_explicit_record(
+            SourceRecord(
+                id=str(index),
+                title="Shared generic headline",
+                url=url,
+                source="Personal source",
+                published_at=now,
+            ),
+            [],
+            set(),
+        ).id
+        for index, url in enumerate(variants)
+    }
+
+    assert len(ids) == len(variants)
 
 
 def _ranked_item(index: int, source_type: str) -> CandidateItem:

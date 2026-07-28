@@ -6,7 +6,7 @@
 // - 未登录点铃铛唤起昵称登录框；会话失效（401）后面板内给出重新登录引导。
 // 数据走 lib/api 直调：需要 isApiError 精确识别 401（queries 层会把状态码归并成文案）。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, type Variants } from "framer-motion";
 import * as api from "@/lib/api";
 import { relativeTime } from "@/lib/format";
@@ -60,33 +60,55 @@ export default function NotificationCenter({
   const [error, setError] = useState<string | null>(null);
   // 会话失效（401）：面板内显示重新登录引导，身份恢复后自动复位。
   const [needLogin, setNeedLogin] = useState(false);
+  const activeUserId = useRef(user?.id ?? null);
+  activeUserId.current = user?.id ?? null;
+  const refreshEpoch = useRef(0);
 
   // silent=true 为轮询/后台刷新：不动 loading 与错误态，失败保持现状下轮再试。
   const refresh = useCallback(async (silent = false) => {
+    const requestUserId = activeUserId.current;
+    if (!requestUserId) return;
+    const epoch = ++refreshEpoch.current;
     if (!silent) setLoading(true);
     try {
       const data = await api.listNotifications();
+      if (activeUserId.current !== requestUserId || refreshEpoch.current !== epoch) return;
       setNotifications(data.notifications);
       setUnreadCount(data.unreadCount);
       setNeedLogin(false);
       setError(null);
     } catch (cause) {
+      if (activeUserId.current !== requestUserId || refreshEpoch.current !== epoch) return;
       if (api.isApiError(cause, 401)) setNeedLogin(true);
       else if (!silent) setError(api.isApiError(cause) ? cause.message : "加载通知失败，请稍后重试");
     } finally {
-      if (!silent) setLoading(false);
+      if (
+        !silent &&
+        activeUserId.current === requestUserId &&
+        refreshEpoch.current === epoch
+      ) {
+        setLoading(false);
+      }
     }
   }, []);
 
   // 登录后轮询（含首次立即拉取）；退出登录清空本地状态并收起面板。
   useEffect(() => {
     if (!user) {
+      refreshEpoch.current += 1;
       setNotifications(null);
       setUnreadCount(0);
+      setLoading(false);
       setNeedLogin(false);
       setOpen(false);
       return;
     }
+    refreshEpoch.current += 1;
+    setNotifications(null);
+    setUnreadCount(0);
+    setLoading(false);
+    setNeedLogin(false);
+    setError(null);
     void refresh(true);
     const timer = window.setInterval(() => void refresh(true), POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);

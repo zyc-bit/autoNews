@@ -4,7 +4,7 @@
 // 并标注「回复 @昵称」）。挂载时按 itemId 实时拉取（详情缓存可能陈旧），发表/回复
 // 成功后静默整树刷新。需登录才能提交；未登录点「回复」或「发表」时唤起昵称登录框。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, type Variants } from "framer-motion";
 import * as api from "@/lib/api";
 import { relativeTime } from "@/lib/format";
@@ -81,6 +81,9 @@ function Avatar({ nickname, small = false }: { nickname: string; small?: boolean
 
 export default function CommentsSection({ itemId }: { itemId: string }) {
   const { user, requestLogin } = useUser();
+  const activeIdentity = useRef(`${user?.id ?? "anonymous"}:${itemId}`);
+  activeIdentity.current = `${user?.id ?? "anonymous"}:${itemId}`;
+  const loadEpoch = useRef(0);
   const [comments, setComments] = useState<ItemComment[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
@@ -95,27 +98,41 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
 
   useEffect(() => {
     let active = true;
+    const identity = activeIdentity.current;
+    const epoch = ++loadEpoch.current;
     setComments(null);
     setLoadError(null);
+    setPosting(false);
+    setReplyPosting(false);
+    setPostError(null);
+    setReplyError(null);
     setReplyTarget(null);
     api
       .listComments(itemId)
       .then((data) => {
-        if (active) setComments(data.comments.map(mapComment));
+        if (active && activeIdentity.current === identity && loadEpoch.current === epoch) {
+          setComments(data.comments.map(mapComment));
+        }
       })
       .catch((cause) => {
-        if (active) setLoadError(api.isApiError(cause) ? cause.message : "加载评论失败");
+        if (active && activeIdentity.current === identity && loadEpoch.current === epoch) {
+          setLoadError(api.isApiError(cause) ? cause.message : "加载评论失败");
+        }
       });
     return () => {
       active = false;
     };
-  }, [itemId, retry]);
+  }, [itemId, retry, user?.id]);
 
   // 发表/回复成功后整树静默刷新（保留当前列表，不清空重排）。
   const refresh = async () => {
+    const identity = activeIdentity.current;
+    const epoch = loadEpoch.current;
     try {
       const data = await api.listComments(itemId);
-      setComments(data.comments.map(mapComment));
+      if (activeIdentity.current === identity && loadEpoch.current === epoch) {
+        setComments(data.comments.map(mapComment));
+      }
     } catch {
       // 刷新失败保持现状，下次操作时再试
     }
@@ -130,11 +147,14 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
     }
     setPosting(true);
     setPostError(null);
+    const identity = activeIdentity.current;
     try {
       await api.postComment(itemId, text);
+      if (activeIdentity.current !== identity) return;
       setBody("");
       await refresh();
     } catch (cause) {
+      if (activeIdentity.current !== identity) return;
       if (api.isApiError(cause, 401)) {
         requestLogin();
         setPostError("登录已失效，请重新登录后再试");
@@ -142,7 +162,7 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
         setPostError(api.isApiError(cause) ? cause.message : "发表评论失败，请稍后重试");
       }
     } finally {
-      setPosting(false);
+      if (activeIdentity.current === identity) setPosting(false);
     }
   };
 
@@ -165,12 +185,15 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
     }
     setReplyPosting(true);
     setReplyError(null);
+    const identity = activeIdentity.current;
     try {
       await api.postComment(itemId, text, replyTarget.id);
+      if (activeIdentity.current !== identity) return;
       setReplyBody("");
       setReplyTarget(null);
       await refresh();
     } catch (cause) {
+      if (activeIdentity.current !== identity) return;
       if (api.isApiError(cause, 401)) {
         requestLogin();
         setReplyError("登录已失效，请重新登录后再试");
@@ -178,7 +201,7 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
         setReplyError(api.isApiError(cause) ? cause.message : "回复失败，请稍后重试");
       }
     } finally {
-      setReplyPosting(false);
+      if (activeIdentity.current === identity) setReplyPosting(false);
     }
   };
 

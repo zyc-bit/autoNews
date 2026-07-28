@@ -34,7 +34,7 @@
   --cat-industry: #0d9488;
   --cat-neutral: #64748b;
 
-  /* 品牌渐变：青 → 紫，只用于 logo、「为我推荐」、快报头图条等关键品牌时刻，禁止滥用 */
+  /* 品牌渐变：青 → 紫，只用于 logo、「我的专属内容」、快报头图条等关键品牌时刻，禁止滥用 */
   --gradient-brand: linear-gradient(135deg, var(--brand), var(--accent));
 
   /* 圆角 */

@@ -13,12 +13,14 @@ import ipaddress
 import logging
 import re
 import socket
-from urllib.parse import urljoin, urlsplit
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 import httpx
 
-from autonews.fetchers import http_proxy_from_env, make_client
+from autonews.fetchers import make_client
 from autonews.models import CandidateItem
+from autonews.url_safety import UnsafeUrlError, get_public_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -31,31 +33,170 @@ FULLTEXT_BYTE_CAP = 1_000_000
 MAX_REDIRECTS = 5
 ENRICH_CONCURRENCY = 6
 HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
-REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+ENRICH_DNS_TIMEOUT = 5.0
+MAX_ENRICH_ADDRESSES = 8
 
-_DROP_BLOCKS = re.compile(
-    r"<(script|style|noscript|svg|head|nav|header|footer|form|aside)[^>]*>.*?</\1>",
-    flags=re.I | re.S,
-)
-_COMMENTS = re.compile(r"<!--.*?-->", flags=re.S)
-_BLOCK_BOUNDARY = re.compile(
-    r"</?(p|div|section|article|main|br|li|ul|ol|h[1-6]|tr|blockquote|figcaption)[^>]*>",
-    flags=re.I,
-)
-_TAG = re.compile(r"<[^>]+>")
 _WS_RUNS = re.compile(r"[ \t\f\v]+")
 _BLANKS = re.compile(r"\n\s*\n\s*\n+")
+MAX_EXTRACT_HTML_CHARS = 2_000_000
+MAX_EXTRACT_TAGS = 50_000
+# Malformed pages can nest thousands of ``article``/``main`` elements.  Keeping
+# every active region would append the same text to every parent and can turn a
+# bounded response into quadratic memory.  A shallow set of regions is enough
+# for the conservative article-preference heuristic below.
+MAX_ACTIVE_REGIONS = 8
 
 
-def _region(html_text: str) -> str:
-    """优先取 <article>/<main> 主体，否则退回 <body>，再否则全文。"""
+class _MainTextParser(HTMLParser):
+    """Bounded linear text extractor; malformed HTML cannot trigger regex blowups."""
 
-    for tag in ("article", "main"):
-        match = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", html_text, flags=re.I | re.S)
-        if match and len(match.group(1)) > 400:
-            return match.group(1)
-    body = re.search(r"<body[^>]*>(.*?)</body>", html_text, flags=re.I | re.S)
-    return body.group(1) if body else html_text
+    _DROP_TAGS = {
+        "aside",
+        "footer",
+        "form",
+        "head",
+        "header",
+        "nav",
+        "noscript",
+        "script",
+        "style",
+        "svg",
+    }
+    _BOUNDARIES = {
+        "article",
+        "blockquote",
+        "br",
+        "div",
+        "figcaption",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "li",
+        "main",
+        "ol",
+        "p",
+        "section",
+        "tr",
+        "ul",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.all_parts: list[str] = []
+        self.body_parts: list[str] = []
+        # Only the longest completed region of each kind is retained.  The
+        # previous implementation kept every region and joined all of them at
+        # the end; nested markup could therefore materialize the same document
+        # text thousands of times.
+        self.article_regions: list[str] = []
+        self.main_regions: list[str] = []
+        self._active_regions: list[tuple[str, list[str]]] = []
+        # Region tags beyond MAX_ACTIVE_REGIONS are tracked separately so
+        # their closing tags cannot accidentally close the last retained
+        # region and truncate the useful text.
+        self._skipped_regions: list[str] = []
+        self._drop_stack: list[str] = []
+        self._body_depth = 0
+        self._tags = 0
+        self.stopped = False
+
+    def _append(self, value: str) -> None:
+        if self.stopped or self._drop_stack or not value:
+            return
+        self.all_parts.append(value)
+        if self._body_depth:
+            self.body_parts.append(value)
+        for _, parts in self._active_regions:
+            parts.append(value)
+
+    def _remember_region(self, kind: str, parts: list[str]) -> None:
+        value = "".join(parts)
+        bucket = self.article_regions if kind == "article" else self.main_regions
+        if not bucket or len(value) > len(bucket[0]):
+            bucket[:] = [value]
+
+    def _finish_regions_from(self, index: int) -> None:
+        """Finalize active regions at/after ``index`` before removing them."""
+
+        for kind, parts in self._active_regions[index:]:
+            self._remember_region(kind, parts)
+        del self._active_regions[index:]
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        del attrs
+        if self.stopped:
+            return
+        self._tags += 1
+        if self._tags > MAX_EXTRACT_TAGS:
+            self.stopped = True
+            return
+        lowered = tag.casefold()
+        if lowered in self._DROP_TAGS:
+            self._drop_stack.append(lowered)
+            return
+        if self._drop_stack:
+            return
+        if lowered == "body":
+            self._body_depth += 1
+        if lowered in {"article", "main"}:
+            if len(self._active_regions) < MAX_ACTIVE_REGIONS:
+                parts: list[str] = []
+                self._active_regions.append((lowered, parts))
+            else:
+                self._skipped_regions.append(lowered)
+        if lowered in self._BOUNDARIES:
+            self._append("\n")
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        lowered = tag.casefold()
+        if self._drop_stack:
+            for index in range(len(self._drop_stack) - 1, -1, -1):
+                if self._drop_stack[index] == lowered:
+                    del self._drop_stack[index:]
+                    break
+            return
+        if lowered in self._BOUNDARIES:
+            self._append("\n")
+        if lowered in {"article", "main"}:
+            for index in range(len(self._skipped_regions) - 1, -1, -1):
+                if self._skipped_regions[index] == lowered:
+                    del self._skipped_regions[index:]
+                    return
+            for index in range(len(self._active_regions) - 1, -1, -1):
+                if self._active_regions[index][0] == lowered:
+                    self._finish_regions_from(index)
+                    break
+        if lowered == "body" and self._body_depth:
+            self._body_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        self._append(data)
+
+    def region(self) -> str:
+        # Malformed HTML may leave regions open when the parser reaches EOF or
+        # its tag budget.  Finalize them once, still retaining only the longest
+        # region of each kind.
+        if self._active_regions:
+            self._finish_regions_from(0)
+        self._skipped_regions.clear()
+        for regions in (self.article_regions, self.main_regions):
+            substantial = [value for value in regions if len(value.strip()) > 400]
+            if substantial:
+                return max(substantial, key=len)
+        if self.body_parts:
+            return "".join(self.body_parts)
+        return "".join(self.all_parts)
 
 
 def extract_main_text(html_text: str, *, char_cap: int = FULLTEXT_CHAR_CAP) -> str:
@@ -63,12 +204,13 @@ def extract_main_text(html_text: str, *, char_cap: int = FULLTEXT_CHAR_CAP) -> s
 
     if not html_text:
         return ""
-    region = _region(html_text)
-    region = _COMMENTS.sub(" ", region)
-    region = _DROP_BLOCKS.sub(" ", region)
-    region = _BLOCK_BOUNDARY.sub("\n", region)
-    text = _TAG.sub(" ", region)
-    text = html.unescape(text)
+    parser = _MainTextParser()
+    try:
+        parser.feed(html_text[:MAX_EXTRACT_HTML_CHARS])
+        parser.close()
+    except (ValueError, RecursionError):
+        return ""
+    text = html.unescape(parser.region())
     text = _WS_RUNS.sub(" ", text)
     lines = [line.strip() for line in text.split("\n")]
     # 丢掉过短的噪声行（导航/按钮/版权），保留成段的正文。
@@ -94,7 +236,12 @@ async def _resolve_host_addresses(hostname: str, port: int) -> set[str]:
         )
     except socket.gaierror as exc:
         raise ValueError(f"cannot resolve enrichment host {hostname!r}: {exc}") from exc
-    return {record[4][0].split("%", 1)[0] for record in records}
+    addresses: set[str] = set()
+    for record in records:
+        addresses.add(record[4][0].split("%", 1)[0])
+        if len(addresses) > MAX_ENRICH_ADDRESSES:
+            raise ValueError("enrichment host returned too many addresses")
+    return addresses
 
 
 async def _validate_public_http_url(url: str) -> None:
@@ -110,7 +257,13 @@ async def _validate_public_http_url(url: str) -> None:
     except ValueError as exc:
         raise ValueError(f"enrichment URL has an invalid port: {exc}") from exc
 
-    addresses = await _resolve_host_addresses(parsed.hostname, port)
+    try:
+        async with asyncio.timeout(ENRICH_DNS_TIMEOUT):
+            addresses = await _resolve_host_addresses(parsed.hostname, port)
+    except TimeoutError as exc:
+        raise ValueError("enrichment host resolution exceeded its deadline") from exc
+    if len(addresses) > MAX_ENRICH_ADDRESSES:
+        raise ValueError("enrichment host returned too many addresses")
     if not addresses:
         raise ValueError(f"enrichment host {parsed.hostname!r} resolved to no addresses")
     for address in addresses:
@@ -137,43 +290,36 @@ async def _fetch_text(
     if byte_cap < 1:
         raise ValueError("enrichment byte cap must be positive")
 
-    current_url = url
-    for redirect_count in range(MAX_REDIRECTS + 1):
-        await _validate_public_http_url(current_url)
-        async with client.stream("GET", current_url, follow_redirects=False) as response:
-            if response.status_code in REDIRECT_STATUS_CODES:
-                location = response.headers.get("location")
-                if not location:
-                    raise ValueError("enrichment redirect response is missing Location")
-                if redirect_count >= MAX_REDIRECTS:
-                    raise ValueError(f"enrichment request exceeded {MAX_REDIRECTS} redirects")
-                current_url = urljoin(str(response.url), location)
-                continue
+    # Keep the legacy validator for a clear enrichment-specific error, then use
+    # the shared transport guard which revalidates every redirect and pins the
+    # checked IP to the actual TCP connection (closing DNS-rebinding TOCTOU).
+    await _validate_public_http_url(url)
+    try:
+        response = await get_public_http_url(
+            client,
+            url,
+            max_redirects=MAX_REDIRECTS,
+            max_response_bytes=byte_cap,
+            truncate_response=True,
+        )
+    except UnsafeUrlError as exc:
+        raise ValueError(
+            f"enrichment URL resolves to non-public address or is unsafe: {exc}"
+        ) from exc
 
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "")
-            media_type = content_type.split(";", 1)[0].strip().lower()
-            if media_type not in HTML_CONTENT_TYPES:
-                raise ValueError(
-                    f"enrichment response is not HTML (Content-Type: {content_type or 'missing'})"
-                )
+    response.raise_for_status()
+    content_type = response.headers.get("content-type", "")
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type not in HTML_CONTENT_TYPES:
+        raise ValueError(
+            f"enrichment response is not HTML (Content-Type: {content_type or 'missing'})"
+        )
 
-            chunks: list[bytes] = []
-            remaining = byte_cap
-            async for chunk in response.aiter_bytes(chunk_size=min(65_536, byte_cap)):
-                if remaining <= 0:
-                    break
-                accepted = chunk[:remaining]
-                chunks.append(accepted)
-                remaining -= len(accepted)
-            encoding = response.charset_encoding or "utf-8"
-            content = b"".join(chunks)
-            try:
-                return content.decode(encoding, errors="replace")
-            except LookupError:
-                return content.decode("utf-8", errors="replace")
-
-    raise ValueError(f"enrichment request exceeded {MAX_REDIRECTS} redirects")
+    encoding = response.charset_encoding or "utf-8"
+    try:
+        return response.content.decode(encoding, errors="replace")
+    except LookupError:
+        return response.content.decode("utf-8", errors="replace")
 
 
 async def fetch_fulltext(
@@ -200,7 +346,12 @@ async def fetch_fulltext(
     try:
         return extract_main_text(await _fetch_text(client, target, byte_cap=byte_cap))
     except (httpx.HTTPError, ValueError) as exc:
-        logger.info("enrich failed for item %s from %s: %s", item.id, item.source, exc)
+        logger.info(
+            "enrich failed for item %s from %s: %s",
+            item.id,
+            item.source,
+            type(exc).__name__,
+        )
         return ""
 
 
@@ -221,7 +372,13 @@ async def enrich_items(
         raise ValueError("enrichment concurrency must be positive")
     if timeout <= 0:
         raise ValueError("enrichment timeout must be positive")
-    proxy = proxy if proxy is not None else http_proxy_from_env()
+    if proxy:
+        logger.info(
+            "bypassing configured proxy for guarded fulltext fetches so DNS pinning remains effective"
+        )
+    # Fulltext targets can originate in user feeds or search results. Always
+    # use direct egress so get_public_http_url can bind the checked IP to TCP.
+    proxy = None
     sem = asyncio.Semaphore(concurrency)
     results: dict[str, str] = {}
 

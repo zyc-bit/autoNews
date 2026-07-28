@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import UTC, datetime
 
@@ -7,6 +8,7 @@ import pytest
 
 from autonews import localdb
 from autonews.models import CandidateItem, NewsRun, ScoreBreakdown
+from autonews.nickname_policy import NicknamePolicyError
 
 
 def _item(item_id: str, *, topics: list[str] | None = None) -> CandidateItem:
@@ -46,6 +48,31 @@ async def test_init_web_db_idempotent(tmp_path):
     assert db.exists()
 
 
+async def test_init_web_db_is_safe_under_concurrent_cold_start(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await asyncio.gather(*(localdb.init_web_db(db) for _ in range(20)))
+    connection = sqlite3.connect(db)
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    connection.close()
+    assert {"users", "canonical_sources", "user_interest_subscriptions"} <= tables
+
+
+def test_init_web_db_lock_is_scoped_to_event_loop(tmp_path):
+    db = tmp_path / "web.sqlite3"
+
+    async def initialize_concurrently():
+        await asyncio.gather(*(localdb.init_web_db(db) for _ in range(5)))
+
+    asyncio.run(initialize_concurrently())
+    asyncio.run(initialize_concurrently())
+    assert db.exists()
+
+
 async def test_save_run_localdb_writes_then_replaces_same_date(tmp_path):
     db = tmp_path / "web.sqlite3"
     date = "2026-07-20"
@@ -78,6 +105,13 @@ async def test_users_unique_nickname_and_token(tmp_path):
         await localdb.create_user(db, "bob", token="token-1")
 
 
+async def test_create_user_rejects_reserved_nickname(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    with pytest.raises(NicknamePolicyError):
+        await localdb.create_user(db, "宇常", token="token-reserved")
+    assert not db.exists()
+
+
 async def test_feedback_unique_constraint_idempotent(tmp_path):
     db = tmp_path / "web.sqlite3"
     await localdb.init_web_db(db)
@@ -90,6 +124,20 @@ async def test_feedback_unique_constraint_idempotent(tmp_path):
     assert await localdb.remove_feedback(db, user["id"], "item-1", "like") is True
     assert await localdb.remove_feedback(db, user["id"], "item-1", "like") is False
     assert await localdb.list_user_item_feedback(db, user["id"], "item-1") == ["click"]
+
+
+async def test_like_dislike_switch_is_atomic_under_concurrency(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "atomic-feedback", token="atomic-token")
+
+    await asyncio.gather(
+        localdb.set_user_feedback(db, user["id"], "item-1", "like", on=True),
+        localdb.set_user_feedback(db, user["id"], "item-1", "dislike", on=True),
+    )
+
+    signals = await localdb.list_user_item_feedback(db, user["id"], "item-1")
+    assert len(set(signals) & {"like", "dislike"}) == 1
 
 
 async def test_edition_page_global_order_and_cursor(tmp_path):
@@ -128,6 +176,18 @@ def test_pick_explore_items_marks_and_skips_selected():
     # 候选不足时全部取走；无候选时优雅降级
     assert len(pick_explore_items(pool, selected, slots=10)) == 3
     assert pick_explore_items([], [], slots=2) == []
+
+
+def test_explore_items_are_reserved_inside_daily_limit():
+    from autonews.workflow import fit_explore_within_limit
+
+    selected = [_item(f"selected-{index}") for index in range(30)]
+    explores = [_item("explore-1"), _item("explore-2")]
+
+    result = fit_explore_within_limit(selected, explores, limit=30)
+
+    assert len(result) == 30
+    assert [item.id for item in result[-2:]] == ["explore-1", "explore-2"]
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +292,199 @@ async def test_upsert_user_source_idempotent_on_url(tmp_path):
     assert sources[0]["id"] == first["id"]
 
 
+async def test_canonical_source_is_shared_across_users(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    alice = await localdb.create_user(db, "source-alice", token="source-token-1")
+    bob = await localdb.create_user(db, "source-bob", token="source-token-2")
+
+    first = await localdb.upsert_user_source(
+        db,
+        alice["id"],
+        request_id=None,
+        name="Example Feed",
+        url=" HTTPS://Example.ORG:443/feed?token=AbC#latest ",
+        source_type="rss",
+        language="en",
+        weight=None,
+        expires_at=None,
+    )
+    second = await localdb.upsert_user_source(
+        db,
+        bob["id"],
+        request_id=None,
+        name="同一个源",
+        url="https://example.org/feed?token=AbC",
+        source_type="rss",
+        language="zh",
+        weight=2.0,
+        expires_at=None,
+    )
+
+    assert first["source_id"] == second["source_id"]
+    assert first["canonical_url"] == "https://example.org/feed?token=AbC"
+    assert second["canonical_url"] == first["canonical_url"]
+    # Identity normalization never rewrites the verified URL used for fetching.
+    assert first["url"] == "HTTPS://Example.ORG:443/feed?token=AbC#latest"
+    assert second["url"] == "https://example.org/feed?token=AbC"
+    assert first["canonical_fetch_url"].endswith("/feed?token=AbC#latest")
+    assert second["canonical_fetch_url"] == second["url"]
+    connection = sqlite3.connect(db)
+    assert connection.execute("SELECT COUNT(*) FROM canonical_sources").fetchone()[0] == 1
+    connection.close()
+
+
+async def test_legacy_user_sources_migrate_and_backfill_canonical_id(tmp_path):
+    db = tmp_path / "legacy.sqlite3"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE user_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            request_id INTEGER,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'rss',
+            language TEXT NOT NULL DEFAULT 'zh',
+            weight REAL,
+            status TEXT NOT NULL DEFAULT 'active',
+            expires_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (user_id, url)
+        );
+        INSERT INTO user_sources
+            (user_id, name, url, source_type, language, status, created_at)
+        VALUES
+            (7, 'Legacy A', 'https://EXAMPLE.org/feed#fragment', 'rss', 'en',
+             'active', '2026-07-01T00:00:00+00:00'),
+            (8, 'Legacy B', 'https://example.org/feed', 'rss', 'zh',
+             'active', '2026-07-01T00:00:00+00:00');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    await asyncio.gather(*(localdb.init_web_db(db) for _ in range(10)))
+    await localdb.init_web_db(db)
+    rows = await localdb.list_active_user_sources(
+        db, now_iso="2026-07-27T00:00:00+00:00"
+    )
+    assert len(rows) == 2
+    assert rows[0]["source_id"] == rows[1]["source_id"]
+    assert {row["canonical_url"] for row in rows} == {"https://example.org/feed"}
+    assert {row["url"] for row in rows} == {
+        "https://EXAMPLE.org/feed#fragment",
+        "https://example.org/feed",
+    }
+    assert all(row["canonical_fetch_url"] for row in rows)
+
+    connection = sqlite3.connect(db)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(user_sources)")}
+    assert "source_id" in columns
+    assert connection.execute("SELECT COUNT(*) FROM canonical_sources").fetchone()[0] == 1
+    connection.close()
+
+
+async def test_legacy_source_fold_preserves_permanent_subscription(tmp_path):
+    db = tmp_path / "legacy-permanent-source.sqlite3"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE user_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            request_id INTEGER,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'rss',
+            language TEXT NOT NULL DEFAULT 'zh',
+            weight REAL,
+            status TEXT NOT NULL DEFAULT 'active',
+            expires_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (user_id, url)
+        );
+        INSERT INTO user_sources
+            (user_id, name, url, status, expires_at, created_at)
+        VALUES
+            (9, 'Permanent', 'https://EXAMPLE.org/feed#old', 'active', NULL,
+             '2026-07-01T00:00:00+00:00'),
+            (9, 'Temporary', 'https://example.org/feed#new', 'active',
+             '2026-07-28T00:00:00+00:00', '2026-07-27T00:00:00+00:00');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    await localdb.init_web_db(db)
+    rows = await localdb.list_user_sources(db, 9)
+
+    assert len(rows) == 1
+    assert rows[0]["expires_at"] is None
+    assert rows[0]["created_at"] == "2026-07-01T00:00:00+00:00"
+
+async def test_canonical_fetch_url_migrates_from_existing_subscription(tmp_path):
+    db = tmp_path / "legacy-canonical.sqlite3"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE canonical_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            canonical_url TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'rss',
+            language TEXT NOT NULL DEFAULT 'zh',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO canonical_sources
+            (id, canonical_url, name, source_type, language, created_at, updated_at)
+        VALUES
+            (1, 'https://example.org/feed', 'Legacy', 'rss', 'en',
+             '2026-07-01T00:00:00+00:00', '2026-07-01T00:00:00+00:00');
+        CREATE TABLE user_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            source_id INTEGER,
+            request_id INTEGER,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'rss',
+            language TEXT NOT NULL DEFAULT 'zh',
+            weight REAL,
+            status TEXT NOT NULL DEFAULT 'active',
+            expires_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (user_id, url)
+        );
+        INSERT INTO user_sources
+            (user_id, source_id, name, url, source_type, language, status, created_at)
+        VALUES
+            (9, 1, 'Legacy', 'https://example.org/feed/', 'rss', 'en', 'active',
+             '2026-07-01T00:00:00+00:00'),
+            (10, 1, 'Legacy no slash', 'https://example.org/feed', 'rss', 'en',
+             'active', '2026-07-01T00:00:00+00:00');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    await localdb.init_web_db(db)
+    rows = await localdb.list_active_user_sources(
+        db, now_iso="2026-07-27T00:00:00+00:00"
+    )
+    by_url = {row["url"]: row for row in rows}
+    assert by_url["https://example.org/feed/"]["canonical_url"] == (
+        "https://example.org/feed/"
+    )
+    assert by_url["https://example.org/feed"]["canonical_url"] == (
+        "https://example.org/feed"
+    )
+    assert by_url["https://example.org/feed/"]["source_id"] != by_url[
+        "https://example.org/feed"
+    ]["source_id"]
+
+
 async def test_list_active_user_sources_filters_expired(tmp_path):
     db = tmp_path / "web.sqlite3"
     user = await localdb.create_user(db, "grace", token="token-7")
@@ -297,6 +550,226 @@ async def test_remove_user_source_isolated_by_user(tmp_path):
     assert await localdb.list_user_sources(db, alice["id"]) == []
 
 
+async def test_source_subscription_limit_is_atomic_under_concurrency(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    user = await localdb.create_user(db, "atomic-source", token="source-atomic-token")
+
+    async def add(suffix: str) -> dict:
+        return await localdb.upsert_user_source(
+            db,
+            user["id"],
+            request_id=None,
+            name=suffix,
+            url=f"https://{suffix}.example/feed.xml",
+            source_type="rss",
+            language="en",
+            weight=None,
+            expires_at=None,
+            max_active=1,
+            now_iso="2026-07-27T00:00:00+00:00",
+        )
+
+    results = await asyncio.gather(add("source-a"), add("source-b"), return_exceptions=True)
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert sum(
+        isinstance(result, localdb.SourceSubscriptionLimitError)
+        for result in results
+    ) == 1
+    active = await localdb.list_active_user_sources(
+        db, now_iso="2026-07-27T00:00:00+00:00"
+    )
+    assert len(active) == 1
+    assert active[0]["user_id"] == user["id"]
+
+
+async def test_expired_same_source_reactivation_obeys_active_limit(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    user = await localdb.create_user(db, "expired-source", token="source-expired-token")
+
+    expired = await localdb.upsert_user_source(
+        db,
+        user["id"],
+        request_id=None,
+        name="Expired source",
+        url="https://expired.example/feed.xml",
+        source_type="rss",
+        language="en",
+        weight=None,
+        expires_at="2026-07-20T00:00:00+00:00",
+    )
+    assert await localdb.mark_user_sources_expired(
+        db, now_iso="2026-07-27T00:00:00+00:00"
+    ) == 1
+    await localdb.upsert_user_source(
+        db,
+        user["id"],
+        request_id=None,
+        name="Current source",
+        url="https://current.example/feed.xml",
+        source_type="rss",
+        language="en",
+        weight=None,
+        expires_at=None,
+    )
+
+    with pytest.raises(localdb.SourceSubscriptionLimitError):
+        await localdb.upsert_user_source(
+            db,
+            user["id"],
+            request_id=99,
+            name="Expired source revival",
+            url="https://expired.example/feed.xml",
+            source_type="rss",
+            language="zh",
+            weight=2.0,
+            expires_at=None,
+            max_active=1,
+            now_iso="2026-07-27T00:00:00+00:00",
+        )
+
+    unchanged = next(
+        row
+        for row in await localdb.list_user_sources(db, user["id"])
+        if row["id"] == expired["id"]
+    )
+    assert unchanged["status"] == "expired"
+    assert unchanged["expires_at"] == "2026-07-20T00:00:00+00:00"
+    assert unchanged["name"] == "Expired source"
+
+
+async def test_interest_subscription_idempotence_expiry_and_evidence(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    user = await localdb.create_user(db, "interest-user", token="interest-token")
+    first = await localdb.upsert_user_interest_subscription(
+        db,
+        user["id"],
+        request_id=1,
+        kind="topic",
+        name="具身智能",
+        raw_text="关注具身智能，不要融资新闻",
+        query={"include": ["embodied AI"], "exclude": ["funding"]},
+        query_hash="embodied-ai-v1",
+        topic_ids=["agi_agents"],
+        weight=1.5,
+        expires_at="2026-08-03T00:00:00+00:00",
+    )
+    second = await localdb.upsert_user_interest_subscription(
+        db,
+        user["id"],
+        request_id=2,
+        kind="other",
+        name="具身智能更新",
+        raw_text="具身机器人产品更新",
+        query={"include": ["embodied robotics"]},
+        query_hash="embodied-ai-v1",
+        topic_ids=["agi_agents"],
+        weight=2.0,
+        expires_at="2026-07-28T00:00:00+00:00",
+    )
+
+    assert second["id"] == first["id"]
+    assert second["status"] == "active"
+    assert second["query"] == {"include": ["embodied robotics"]}
+    assert second["topic_ids"] == ["agi_agents"]
+    assert len(await localdb.list_user_interest_subscriptions(db, user["id"])) == 1
+    assert await localdb.count_explicit_interest_evidence(
+        db, user["id"], now_iso="2026-07-27T00:00:00+00:00"
+    ) == 1
+
+    assert await localdb.mark_user_interest_subscriptions_expired(
+        db, now_iso="2026-07-28T00:00:00+00:00"
+    ) == 1
+    assert await localdb.mark_user_interest_subscriptions_expired(
+        db, now_iso="2026-07-28T00:00:00+00:00"
+    ) == 0
+    assert await localdb.list_active_user_interest_subscriptions(
+        db, now_iso="2026-07-28T00:00:00+00:00"
+    ) == []
+    assert (await localdb.list_user_interest_subscriptions(db, user["id"]))[0][
+        "status"
+    ] == "expired"
+
+
+async def test_interest_subscription_limit_is_atomic_under_concurrency(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    user = await localdb.create_user(db, "atomic-interest", token="atomic-token")
+
+    async def add(query_hash: str) -> dict:
+        return await localdb.upsert_user_interest_subscription(
+            db,
+            user["id"],
+            request_id=None,
+            kind="other",
+            name=query_hash,
+            raw_text=query_hash,
+            query={"query": query_hash},
+            query_hash=query_hash,
+            topic_ids=[],
+            weight=1.0,
+            expires_at=None,
+            max_active=1,
+            now_iso="2026-07-27T00:00:00+00:00",
+        )
+
+    results = await asyncio.gather(add("query-a"), add("query-b"), return_exceptions=True)
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert sum(
+        isinstance(result, localdb.InterestSubscriptionLimitError)
+        for result in results
+    ) == 1
+    active = await localdb.list_active_user_interest_subscriptions(
+        db, user_id=user["id"], now_iso="2026-07-27T00:00:00+00:00"
+    )
+    assert len(active) == 1
+
+
+async def test_expired_same_hash_reactivation_obeys_active_limit(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    user = await localdb.create_user(db, "expired-interest", token="expired-token")
+
+    async def upsert(query_hash: str, *, expires_at: str | None = None) -> dict:
+        return await localdb.upsert_user_interest_subscription(
+            db,
+            user["id"],
+            request_id=None,
+            kind="other",
+            name=query_hash,
+            raw_text=query_hash,
+            query={"query": query_hash},
+            query_hash=query_hash,
+            topic_ids=[],
+            weight=1.0,
+            expires_at=expires_at,
+        )
+
+    expired = await upsert("expired-query", expires_at="2026-07-20T00:00:00+00:00")
+    await upsert("current-query")
+    with pytest.raises(localdb.InterestSubscriptionLimitError):
+        await localdb.upsert_user_interest_subscription(
+            db,
+            user["id"],
+            request_id=None,
+            kind="other",
+            name="expired-query-revival",
+            raw_text="expired-query-revival",
+            query={"query": "expired-query-revival"},
+            query_hash="expired-query",
+            topic_ids=[],
+            weight=1.0,
+            expires_at=None,
+            max_active=1,
+            now_iso="2026-07-27T00:00:00+00:00",
+        )
+
+    unchanged = next(
+        row
+        for row in await localdb.list_user_interest_subscriptions(db, user["id"])
+        if row["id"] == expired["id"]
+    )
+    assert unchanged["expires_at"] == "2026-07-20T00:00:00+00:00"
+    assert unchanged["name"] == "expired-query"
+
+
 async def test_replace_and_list_user_edition_items(tmp_path):
     db = tmp_path / "web.sqlite3"
     date = "2026-07-24"
@@ -325,6 +798,118 @@ async def test_replace_and_list_user_edition_items(tmp_path):
     assert [row["id"] for row in await localdb.list_user_edition_items(db, date, bob["id"])] == ["v1"]
     # 个人版条目也 upsert 进了全局 items 表
     assert (await localdb.get_item(db, "u3"))["title_zh"] == "标题 u3"
+
+
+async def test_complete_user_edition_status_origin_and_reasons(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    user = await localdb.create_user(db, "edition-user", token="edition-token")
+    date = "2026-07-27"
+    row = localdb.item_row_from_candidate(_item("ranked"))
+    row.update(
+        rank=0,
+        origin="interest",
+        reasons_match=["命中你关注的具身智能", "来自个人检索订阅"],
+    )
+
+    await localdb.replace_user_edition_items(
+        db, date, user["id"], [row], complete=True
+    )
+    items = await localdb.list_user_edition_items(db, date, user["id"])
+    assert items[0]["origin"] == "interest"
+    assert items[0]["personalization_reasons"] == [
+        "命中你关注的具身智能",
+        "来自个人检索订阅",
+    ]
+    # CandidateItem 自身的 reasons 字段没有被映射表的理由覆盖。
+    assert items[0]["reasons"] == []
+
+    status = await localdb.get_user_edition_status(db, date, user["id"])
+    assert status is not None
+    assert status["is_complete"] is True
+    assert status["item_count"] == 1
+    assert await localdb.is_complete_user_edition(db, date, user["id"]) is True
+
+    # 默认参数仍表示旧版“额外条目”，并清除先前的完整标记。
+    await localdb.replace_user_edition_items(db, date, user["id"], [row])
+    assert await localdb.is_complete_user_edition(db, date, user["id"]) is False
+
+
+async def test_effective_user_feed_falls_back_on_missing_personal_date(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    for date, item_id in (
+        ("2026-07-18", "public-18"),
+        ("2026-07-19", "public-19"),
+        ("2026-07-20", "public-20"),
+    ):
+        await localdb.save_run_localdb(db, date, _run(f"run-{date}", [_item(item_id)]))
+    user = await localdb.create_user(db, "effective-feed", token="effective-token")
+    for date, item_id in (
+        ("2026-07-18", "personal-18"),
+        ("2026-07-20", "personal-20"),
+    ):
+        row = localdb.item_row_from_candidate(_item(item_id))
+        row.update(rank=0, origin="interest", personalization_reasons=[date])
+        await localdb.replace_user_edition_items(
+            db, date, user["id"], [row], complete=True
+        )
+
+    first = await localdb.list_effective_user_feed_page(
+        db, user["id"], after=None, limit=2
+    )
+    assert [(row["report_date"], row["id"]) for row in first] == [
+        ("2026-07-20", "personal-20"),
+        ("2026-07-19", "public-19"),
+    ]
+    assert first[0]["origin"] == "interest"
+    assert first[1]["origin"] is None
+    last = first[-1]
+    second = await localdb.list_effective_user_feed_page(
+        db,
+        user["id"],
+        after=(last["report_date"], last["rank"], last["id"]),
+        limit=2,
+    )
+    assert [(row["report_date"], row["id"]) for row in second] == [
+        ("2026-07-18", "personal-18")
+    ]
+
+
+async def test_user_edition_does_not_overwrite_shared_item(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    date = "2026-07-27"
+    shared = _item("shared")
+    await localdb.save_run_localdb(db, date, _run("global-run", [shared]))
+    user = await localdb.create_user(db, "shared-user", token="shared-token")
+
+    personal_row = localdb.item_row_from_candidate(shared)
+    personal_row.update(rank=0, title="用户候选中的临时标题", origin="profile")
+    await localdb.replace_user_edition_items(
+        db, date, user["id"], [personal_row], complete=True
+    )
+
+    assert (await localdb.get_item(db, "shared"))["title"] == "Paper shared"
+    _, global_items = await localdb.list_latest_edition_items(db)
+    assert global_items[0]["title"] == "Paper shared"
+    user_items = await localdb.list_user_edition_items(db, date, user["id"])
+    assert user_items[0]["title"] == "Paper shared"
+
+
+async def test_replacing_global_run_invalidates_complete_user_editions(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    date = "2026-07-27"
+    await localdb.save_run_localdb(db, date, _run("global-v1", [_item("v1")]))
+    user = await localdb.create_user(db, "rerun-user", token="rerun-token")
+    row = localdb.item_row_from_candidate(_item("personal-v1"))
+    row["rank"] = 0
+    await localdb.replace_user_edition_items(
+        db, date, user["id"], [row], complete=True
+    )
+    assert await localdb.is_complete_user_edition(db, date, user["id"]) is True
+
+    await localdb.save_run_localdb(db, date, _run("global-v2", [_item("v2")]))
+    status = await localdb.get_user_edition_status(db, date, user["id"])
+    assert status is None
+    assert await localdb.list_user_edition_items(db, date, user["id"]) == []
 
 
 # ---------------------------------------------------------------------------

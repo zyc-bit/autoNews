@@ -50,12 +50,15 @@ export function useSignalRiver(
   const [error, setError] = useState<DataQueryError | null>(null);
   // 参数变化后旧请求的迟到响应必须丢弃，否则会把上一个身份/领域的条目追加进来。
   const requestId = useRef(0);
+  const activeUserKey = useRef(userKey);
+  activeUserKey.current = userKey;
   const cursor = useRef<string | null>(null);
   const seen = useRef<Set<string>>(new Set());
 
   const fetchFrom = useCallback(
     (mode: "reset" | "more") => {
       const id = ++requestId.current;
+      const requestUserKey = userKey;
       if (mode === "reset") {
         cursor.current = null;
         seen.current = new Set();
@@ -73,7 +76,7 @@ export function useSignalRiver(
 
       const step = (from: string | null, pagesLeft: number): Promise<void> =>
         listSignalsPage(from, { sort }).then(({ items: page, nextCursor, hasMore: more }) => {
-          if (id !== requestId.current) return;
+          if (id !== requestId.current || activeUserKey.current !== requestUserKey) return;
           const fresh: ItemSummary[] = [];
           for (const item of page) {
             if (topicId && !item.topic_ids?.includes(topicId)) continue;
@@ -96,16 +99,16 @@ export function useSignalRiver(
 
       step(mode === "reset" ? null : cursor.current, MAX_PAGES)
         .catch((cause) => {
-          if (id !== requestId.current) return;
+          if (id !== requestId.current || activeUserKey.current !== requestUserKey) return;
           setError(normalizeQueryError(cause, "加载信号列表"));
         })
         .finally(() => {
-          if (id !== requestId.current) return;
+          if (id !== requestId.current || activeUserKey.current !== requestUserKey) return;
           setLoading(false);
           setLoadingMore(false);
         });
     },
-    [sort, topicId],
+    [sort, topicId, userKey],
   );
 
   useEffect(() => {

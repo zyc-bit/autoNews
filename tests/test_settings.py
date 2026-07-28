@@ -140,6 +140,62 @@ def test_timeout_defaults_are_relaxed(project_root):
     assert settings.agent_max_tokens == 16_000
     assert settings.agent_reasoning_effort is None
     assert settings.lark_timeout == 300
+    assert settings.personal_daily_limit == 30
+    assert settings.personal_core_slots == 8
+    assert settings.personal_explicit_slots == 9
+    assert settings.personal_explore_slots == 3
+    assert settings.personal_query_limit == 10
+    assert settings.personal_query_concurrency == 4
+    assert settings.personal_queries_per_user == 10
+    assert settings.personal_global_source_limit == 500
+    assert settings.personal_global_query_limit == 200
+    assert settings.personal_global_analysis_limit == 500
+    assert settings.general_search_provider == "auto"
+    assert settings.openai_web_search_model == "gpt-5.6-luna"
+
+
+def test_personal_edition_quota_settings(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_PERSONAL_DAILY_LIMIT=24\n"
+        "AUTO_NEWS_PERSONAL_CORE_SLOTS=6\n"
+        "AUTO_NEWS_PERSONAL_EXPLICIT_SLOTS=10\n"
+        "AUTO_NEWS_PERSONAL_EXPLORE_SLOTS=2\n"
+        "AUTO_NEWS_PERSONAL_QUERY_LIMIT=15\n"
+        "AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY=3\n"
+        "AUTO_NEWS_PERSONAL_QUERIES_PER_USER=7\n"
+        "AUTO_NEWS_PERSONAL_GLOBAL_SOURCE_LIMIT=42\n"
+        "AUTO_NEWS_PERSONAL_GLOBAL_QUERY_LIMIT=0\n"
+        "AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT=17\n"
+        "AUTO_NEWS_GENERAL_SEARCH_PROVIDER=brave\n"
+        "BRAVE_SEARCH_API_KEY=brave-key\n",
+        encoding="utf-8",
+    )
+
+    settings = load_project_settings(project_root, require_openai_key=False)
+
+    assert settings.personal_daily_limit == 24
+    assert settings.personal_core_slots == 6
+    assert settings.personal_explicit_slots == 10
+    assert settings.personal_explore_slots == 2
+    assert settings.personal_query_limit == 15
+    assert settings.personal_query_concurrency == 3
+    assert settings.personal_queries_per_user == 7
+    assert settings.personal_global_source_limit == 42
+    assert settings.personal_global_query_limit == 0
+    assert settings.personal_global_analysis_limit == 17
+    assert settings.general_search_provider == "brave"
+    assert settings.brave_search_api_key == "brave-key"
+
+
+@pytest.mark.parametrize("value", [0, 33])
+def test_personal_query_concurrency_is_range_checked(project_root, value):
+    (project_root / ".env").write_text(
+        f"AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY={value}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_project_settings(project_root, require_openai_key=False)
 
 
 def test_lark_base_settings_enable_sync(project_root):

@@ -90,6 +90,27 @@ async def test_rollback_floor_at_zero_evidence(tmp_path):
     assert row["n"] == 0  # n 下限为 0，不回退成负数
 
 
+async def test_recompute_feedback_profile_uses_surviving_rows(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    item = _item("p1", ["ai4s"])
+    await _seed_items(db, [item])
+    user = await localdb.create_user(db, "recompute", token="recompute-token")
+
+    await localdb.add_feedback(db, user["id"], "p1", "like")
+    await personalize.apply_feedback(
+        db, user["id"], "p1", "like", recompute=True
+    )
+    assert (await _topic_weight(db, user["id"], "ai4s"))["weight"] == pytest.approx(0.2)
+
+    await localdb.set_user_feedback(db, user["id"], "p1", "dislike", on=True)
+    await personalize.apply_feedback(
+        db, user["id"], "p1", "dislike", recompute=True
+    )
+    row = await _topic_weight(db, user["id"], "ai4s")
+    assert row["weight"] == pytest.approx(-0.2)
+    assert row["n"] == 1
+
+
 def test_personal_score_shrinkage():
     weights = {"ai4s": 1.0}
     # n_user=0 时即全局分

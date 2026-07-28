@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 
 import httpx
@@ -111,6 +112,33 @@ async def test_register_validates_nickname(client):
     ).status_code == 422
 
 
+@pytest.mark.parametrize(
+    "nickname",
+    ["张宇常", "zhangyuchang", "ZHANG-YU-CHANG", "宇常", "张雨常", "yu常"],
+)
+async def test_register_rejects_reserved_nickname_variants(client, nickname):
+    response = await client.post("/api/users", json={"nickname": nickname})
+    assert response.status_code == 403
+    assert response.json() == {"detail": "该昵称不可用"}
+    assert "autonews_token" not in response.cookies
+
+
+async def test_reserved_nickname_cannot_log_in_even_if_a_legacy_row_exists(client, settings):
+    # Simulate a row from before the policy was introduced.  The policy must
+    # run before the idempotent nickname lookup, so this row cannot be reused.
+    await localdb.init_web_db(settings.local_web_db_path)
+    with sqlite3.connect(settings.local_web_db_path) as db:
+        db.execute(
+            "INSERT INTO users (nickname, token, created_at) VALUES (?, ?, ?)",
+            ("张宇常", "legacy-token", "2026-07-20T00:00:00+00:00"),
+        )
+        db.commit()
+
+    response = await client.post("/api/users", json={"nickname": "张宇常"})
+    assert response.status_code == 403
+    assert response.json() == {"detail": "该昵称不可用"}
+
+
 async def test_me_and_profile_require_auth(client):
     for path in ("/api/me", "/api/profile/me"):
         response = await client.get(path)
@@ -149,8 +177,8 @@ async def test_feedback_mutual_exclusion_and_profile_update(client, settings):
 
     profile = (await client.get("/api/profile/me")).json()
     weights = {row["topicId"]: row for row in profile["topicWeights"]}
-    # like 回滚后 w=-0.04/n=0，再加 dislike：0.8*(-0.04)+0.2*(-1) = -0.232
-    assert weights["ai4s"]["weight"] == pytest.approx(-0.232)
+    # 画像按仍然存在的 feedback 重放：like 已被替换，只有一次 dislike。
+    assert weights["ai4s"]["weight"] == pytest.approx(-0.2)
     assert weights["ai4s"]["n"] == 1
     stats = profile["stats"]
     assert stats["likeCount"] == 0
@@ -292,6 +320,26 @@ async def test_signals_personal_fallback_when_anonymous(client, settings):
     ]
 
 
+async def test_new_user_after_daily_run_keeps_exact_public_order(client, settings):
+    await _seed_run(
+        settings.local_web_db_path,
+        "2026-07-20",
+        [
+            _item("editor-first", total=0.2),
+            _item("editor-second", total=0.9),
+        ],
+        "run-before-registration",
+    )
+    await client.post("/api/users", json={"nickname": "cold-start-user"})
+
+    global_page = await client.get("/api/signals", params={"sort": "global"})
+    personal = await client.get("/api/signals", params={"sort": "personal"})
+
+    assert [row["id"] for row in personal.json()["items"]] == [
+        row["id"] for row in global_page.json()["items"]
+    ] == ["editor-first", "editor-second"]
+
+
 async def test_signals_personal_reranks_latest_edition(client, settings):
     db_path = settings.local_web_db_path
     # 旧版：5 条 agi 条目供用户点赞积累画像权重
@@ -416,6 +464,8 @@ async def test_source_endpoints_require_auth(client):
     assert (await client.get("/api/source-requests/mine")).status_code == 401
     assert (await client.get("/api/sources/mine")).status_code == 401
     assert (await client.delete("/api/sources/mine/1")).status_code == 401
+    assert (await client.get("/api/interests/mine")).status_code == 401
+    assert (await client.delete("/api/interests/mine/1")).status_code == 401
 
 
 async def test_source_request_validates_input(client):
@@ -602,6 +652,56 @@ async def test_sources_mine_list_and_delete(client, settings):
     assert (await client.get("/api/sources/mine")).json() == {"sources": []}
 
 
+async def test_interests_mine_list_and_delete_is_user_scoped(client, settings):
+    db_path = settings.local_web_db_path
+    alice = await localdb.create_user(
+        db_path, "interest-alice", token=localdb.new_user_token()
+    )
+    bob = await localdb.create_user(
+        db_path, "interest-bob", token=localdb.new_user_token()
+    )
+    mine = await localdb.upsert_user_interest_subscription(
+        db_path,
+        alice["id"],
+        request_id=None,
+        kind="other",
+        name="AI Agent 产品",
+        raw_text="关注 AI Agent 产品，不要融资",
+        query={"query": "AI Agent 产品", "exclude_terms": ["融资"]},
+        query_hash="agent-product",
+        topic_ids=["agi"],
+        weight=1.0,
+        expires_at=None,
+    )
+    other = await localdb.upsert_user_interest_subscription(
+        db_path,
+        bob["id"],
+        request_id=None,
+        kind="conference",
+        name="NeurIPS 2026",
+        raw_text="NeurIPS 2026",
+        query={"query": "NeurIPS 2026", "venue": ["NeurIPS 2026"]},
+        query_hash="neurips-2026",
+        topic_ids=[],
+        weight=1.0,
+        expires_at=None,
+    )
+
+    await client.post("/api/users", json={"nickname": "interest-alice"})
+    response = await client.get("/api/interests/mine")
+    assert response.status_code == 200
+    interests = response.json()["interests"]
+    assert [row["id"] for row in interests] == [mine["id"]]
+    assert interests[0]["query"]["exclude_terms"] == ["融资"]
+    assert interests[0]["topicIds"] == ["agi"]
+
+    assert (await client.delete(f"/api/interests/mine/{other['id']}")).status_code == 404
+    assert (await client.delete(f"/api/interests/mine/{mine['id']}")).json() == {
+        "ok": True
+    }
+    assert (await client.get("/api/interests/mine")).json() == {"interests": []}
+
+
 async def test_personal_signals_merge_user_edition_items(client, settings):
     db_path = settings.local_web_db_path
     await _seed_run(db_path, "2026-07-20", [_item("p1"), _item("p2")], "run-1")
@@ -629,6 +729,154 @@ async def test_personal_signals_merge_user_edition_items(client, settings):
     g_items = global_page.json()["items"]
     assert [item["id"] for item in g_items] == ["p1", "p2"]
     assert all(item["personal"] is False for item in g_items)
+
+
+async def test_complete_personal_edition_is_exact_and_explainable(
+    client, settings, make_client
+):
+    db_path = settings.local_web_db_path
+    await _seed_run(
+        db_path,
+        "2026-07-20",
+        [_item("p1"), _item("p2"), _item("p3")],
+        "run-complete",
+    )
+    alice = await localdb.create_user(
+        db_path, "complete-alice", token=localdb.new_user_token()
+    )
+    rows = []
+    for rank, (item, origin, reasons) in enumerate(
+        [
+            (_item("p2"), "interest", ["命中你的保存检索：AI Agent"]),
+            (_item("u1"), "source", ["来自你订阅的信息源：Example"]),
+        ]
+    ):
+        row = localdb.item_row_from_candidate(item)
+        row.update(rank=rank, origin=origin, personalization_reasons=reasons)
+        rows.append(row)
+    await localdb.replace_user_edition_items(
+        db_path, "2026-07-20", alice["id"], rows, complete=True
+    )
+
+    await client.post("/api/users", json={"nickname": "complete-alice"})
+    response = await client.get("/api/signals", params={"sort": "personal"})
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == ["p2", "u1"]
+    assert all(item["personal"] is True for item in items)
+    assert [item["personalOrigin"] for item in items] == ["interest", "source"]
+    assert items[0]["personalizationReasons"] == [
+        "命中你的保存检索：AI Agent"
+    ]
+    # p1/p3 没有入选该用户的完整版，不得被全局列表重新追加。
+    assert "p1" not in {item["id"] for item in items}
+    assert "p3" not in {item["id"] for item in items}
+
+    detail = await client.get("/api/signals/u1")
+    assert detail.status_code == 200
+    assert detail.json()["personal"] is True
+    assert detail.json()["personalOrigin"] == "source"
+    assert detail.json()["personalizationReasons"] == [
+        "来自你订阅的信息源：Example"
+    ]
+    assert detail.json()["reportDate"] == "2026-07-20"
+    assert (
+        await client.post("/api/favorites", json={"itemId": "u1", "on": True})
+    ).status_code == 200
+    favorite = (await client.get("/api/favorites")).json()["items"][0]
+    assert favorite["id"] == "u1"
+    assert favorite["personal"] is True
+    assert favorite["personalOrigin"] == "source"
+    assert favorite["reportDate"] == "2026-07-20"
+
+    anonymous = await make_client()
+    bob_client = await make_client()
+    await bob_client.post("/api/users", json={"nickname": "private-edition-bob"})
+    assert (await anonymous.get("/api/signals/u1")).status_code == 404
+    assert (
+        await anonymous.get("/api/comments", params={"itemId": "u1"})
+    ).status_code == 404
+    assert (await bob_client.get("/api/signals/u1")).status_code == 404
+    assert (
+        await bob_client.post(
+            "/api/feedback", json={"itemId": "u1", "signal": "like", "on": True}
+        )
+    ).status_code == 404
+    assert (
+        await bob_client.post("/api/favorites", json={"itemId": "u1", "on": True})
+    ).status_code == 404
+    assert (
+        await bob_client.post(
+            "/api/comments", json={"itemId": "u1", "body": "should stay private"}
+        )
+    ).status_code == 404
+    # 公共日报条目仍允许匿名详情与评论读取。
+    assert (await anonymous.get("/api/signals/p2")).status_code == 200
+    assert (
+        await anonymous.get("/api/comments", params={"itemId": "p2"})
+    ).status_code == 200
+
+
+async def test_personal_pagination_keeps_historical_personal_editions(client, settings):
+    db_path = settings.local_web_db_path
+    await _seed_run(db_path, "2026-07-18", [_item("public-old")], "run-old")
+    await _seed_run(db_path, "2026-07-19", [_item("public-gap")], "run-gap")
+    await _seed_run(db_path, "2026-07-20", [_item("public-new")], "run-new")
+    user = await localdb.create_user(db_path, "history-user", token="history-token")
+    for date, item_id in (
+        ("2026-07-18", "personal-old"),
+        ("2026-07-20", "personal-new"),
+    ):
+        row = localdb.item_row_from_candidate(_item(item_id))
+        row.update(
+            rank=0,
+            origin="interest",
+            personalization_reasons=[f"{date} 的个人检索"],
+        )
+        await localdb.replace_user_edition_items(
+            db_path, date, user["id"], [row], complete=True
+        )
+    await client.post("/api/users", json={"nickname": "history-user"})
+
+    first = await client.get(
+        "/api/signals", params={"sort": "personal", "limit": 1}
+    )
+    assert [row["id"] for row in first.json()["items"]] == ["personal-new"]
+    second = await client.get(
+        "/api/signals",
+        params={
+            "sort": "personal",
+            "limit": 1,
+            "cursor": first.json()["nextCursor"],
+        },
+    )
+    assert [row["id"] for row in second.json()["items"]] == ["public-gap"]
+    assert second.json()["items"][0]["reportDate"] == "2026-07-19"
+    assert second.json()["items"][0]["personal"] is False
+
+    third = await client.get(
+        "/api/signals",
+        params={
+            "sort": "personal",
+            "limit": 1,
+            "cursor": second.json()["nextCursor"],
+        },
+    )
+    assert [row["id"] for row in third.json()["items"]] == ["personal-old"]
+    assert third.json()["items"][0]["reportDate"] == "2026-07-18"
+
+
+async def test_empty_latest_personal_page_continues_to_older_history(client, settings):
+    db_path = settings.local_web_db_path
+    await _seed_run(db_path, "2026-07-26", [_item("older-item")], "run-older")
+    await _seed_run(db_path, "2026-07-27", [], "run-empty")
+    await client.post("/api/users", json={"nickname": "empty-latest-user"})
+
+    response = await client.get("/api/signals", params={"sort": "personal"})
+
+    assert response.status_code == 200
+    assert [row["id"] for row in response.json()["items"]] == ["older-item"]
+    assert response.json()["items"][0]["reportDate"] == "2026-07-26"
 
 
 # ---------------------------------------------------------------------------

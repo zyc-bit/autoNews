@@ -61,7 +61,7 @@ export default function Home() {
   const [topicId, setTopicId] = useState<string | null>(null);
   // 栏目（研究/产品/观点/…）：只筛长河，不影响头版。
   const [category, setCategory] = useState<string | null>(null);
-  // 默认「为我推荐」；未登录时服务端自动回退 global。
+  // 默认「我的专属内容」；未登录时服务端自动回退 global。
   const [sortMode, setSortMode] = useState<SignalSort>("personal");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   // 通知/命令面板可能指向当前长河窗口之外的条目，单独钉在长河顶部展示。
@@ -70,12 +70,15 @@ export default function Home() {
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
 
   const [starredSignals, setStarredSignals] = useState<ItemSummary[]>([]);
+  const [starredOwnerId, setStarredOwnerId] = useState<string | null>(null);
   const [starredLoading, setStarredLoading] = useState(false);
   const [starredError, setStarredError] = useState<DataQueryError | null>(null);
   const [starredRetry, setStarredRetry] = useState(0);
 
-  const { ids: readIds, add: markRead } = useLocalIdSet("autonews.read.v1");
   const userKey = user?.id ?? null;
+  const { ids: readIds, add: markRead } = useLocalIdSet(
+    `autonews.read.v1:${userKey ?? "anonymous"}`,
+  );
   const details = useSignalDetails(userKey);
   // 栏目不参与数据加载：它只是同一批条目的不同视图，混进来会让计数随点击而变。
   const river = useSignalRiver(sortMode, userKey, view === "all" ? topicId : null);
@@ -144,16 +147,22 @@ export default function Home() {
     if (view !== "starred") return;
     if (!user) {
       setStarredSignals([]);
+      setStarredOwnerId(null);
       setStarredLoading(false);
       setStarredError(null);
       return;
     }
     let active = true;
+    setStarredSignals([]);
+    setStarredOwnerId(null);
     setStarredLoading(true);
     setStarredError(null);
     listFavoriteSignals()
       .then((items) => {
-        if (active) setStarredSignals(items);
+        if (active) {
+          setStarredSignals(items);
+          setStarredOwnerId(user.id);
+        }
       })
       .catch((cause) => {
         if (active) setStarredError(normalizeQueryError(cause, "加载收藏"));
@@ -183,9 +192,9 @@ export default function Home() {
   // 这份池子与当前选中的栏目无关，所以点栏目只会换视图，数字不会跟着变。
   const isStarredView = view === "starred";
   const riverPool = useMemo(() => {
-    const base = isStarredView ? starredSignals : river.items;
+    const base = isStarredView && starredOwnerId === user?.id ? starredSignals : river.items;
     return leadIds.size > 0 ? base.filter((item) => !leadIds.has(item.id)) : base;
-  }, [isStarredView, starredSignals, river.items, leadIds]);
+  }, [isStarredView, starredSignals, starredOwnerId, user?.id, river.items, leadIds]);
   const displayCategories = useMemo(() => countCategories(riverPool), [riverPool]);
   const categoryTotal = riverPool.length;
   const riverItems = useMemo(
@@ -394,7 +403,7 @@ export default function Home() {
                       sortMode === "personal" ? "bg-brand-soft text-brand-ink" : "hover:text-ink-2"
                     }`}
                   >
-                    为我推荐
+                    我的专属内容
                   </button>
                   <span aria-hidden="true" className="text-line-2">
                     /
