@@ -195,6 +195,12 @@ def dedupe_source_records(records: list[SourceRecord]) -> list[SourceRecord]:
         for key, value in secondary.metadata.items():
             if key not in metadata or metadata[key] in (None, "", [], {}):
                 metadata[key] = value
+        image_record = primary if primary.image_url else secondary
+        same_image = bool(
+            primary.image_url
+            and secondary.image_url
+            and primary.image_url == secondary.image_url
+        )
         return primary.model_copy(
             deep=True,
             update={
@@ -202,6 +208,11 @@ def dedupe_source_records(records: list[SourceRecord]) -> list[SourceRecord]:
                 "authors": list(dict.fromkeys([*primary.authors, *secondary.authors])),
                 "doi": primary.doi or secondary.doi,
                 "arxiv_id": primary.arxiv_id or secondary.arxiv_id,
+                "image_url": image_record.image_url,
+                "image_alt": image_record.image_alt
+                or (secondary.image_alt if same_image else None),
+                "image_source": image_record.image_source
+                or (secondary.image_source if same_image else None),
                 "metadata": metadata,
             },
         )
@@ -362,6 +373,9 @@ def score_record(
         authors=record.authors,
         doi=record.doi,
         arxiv_id=record.arxiv_id,
+        image_url=record.image_url,
+        image_alt=record.image_alt,
+        image_source=record.image_source,
         topic_ids=matched_topics,
         evidence_urls=[record.url],
         score=ScoreBreakdown(
@@ -423,6 +437,9 @@ def score_explicit_record(
         authors=record.authors,
         doi=record.doi,
         arxiv_id=record.arxiv_id,
+        image_url=record.image_url,
+        image_alt=record.image_alt,
+        image_source=record.image_source,
         topic_ids=[],
         evidence_urls=[record.url],
         score=ScoreBreakdown(
@@ -535,6 +552,28 @@ def dedupe_candidates(candidates: list[CandidateItem]) -> list[CandidateItem]:
             risk_flags.update(candidate.risk_flags)
             if candidate.score.total > primary.score.total:
                 primary = candidate
+        if not primary.image_url:
+            image_candidate = next(
+                (candidate for candidate in component if candidate.image_url),
+                None,
+            )
+            if image_candidate is not None:
+                primary.image_url = image_candidate.image_url
+                primary.image_alt = image_candidate.image_alt
+                primary.image_source = image_candidate.image_source
+        elif not primary.image_alt or not primary.image_source:
+            same_image = next(
+                (
+                    candidate
+                    for candidate in component
+                    if candidate.image_url == primary.image_url
+                    and (candidate.image_alt or candidate.image_source)
+                ),
+                None,
+            )
+            if same_image is not None:
+                primary.image_alt = primary.image_alt or same_image.image_alt
+                primary.image_source = primary.image_source or same_image.image_source
         primary.topic_ids = sorted(topic_ids)
         primary.evidence_urls = sorted(evidence_urls)
         primary.reasons = sorted(reasons)

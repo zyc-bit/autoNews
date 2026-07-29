@@ -93,6 +93,45 @@ async def test_configured_feed_record_carries_canonical_subscription_url():
     )
 
 
+@pytest.mark.asyncio
+async def test_untrusted_feed_drops_remote_images(monkeypatch):
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss xmlns:media="http://search.yahoo.com/mrss/" version="2.0">
+      <channel><title>Bridge</title><item>
+        <title>Personal source item</title>
+        <link>https://publisher.example/article</link>
+        <pubDate>Fri, 10 Jul 2026 08:00:00 GMT</pubDate>
+        <media:thumbnail url="https://images.example/private.jpg" />
+        <description><![CDATA[<img src="https://images.example/body.jpg">]]></description>
+      </item></channel>
+    </rss>"""
+
+    async def fake_get(_client, source):
+        return httpx.Response(
+            200,
+            content=rss,
+            request=httpx.Request("GET", source.url),
+        )
+
+    monkeypatch.setattr(fetchers, "_get_configured_source", fake_get)
+    source = RssSource(
+        name="Personal bridge",
+        url="https://feeds.example/private.xml",
+        untrusted=True,
+    )
+    async with httpx.AsyncClient(trust_env=False) as client:
+        records = await fetch_rss_source(
+            client,
+            source,
+            since=datetime(2026, 7, 9, tzinfo=UTC),
+        )
+
+    assert len(records) == 1
+    assert records[0].image_url is None
+    assert records[0].image_alt is None
+    assert records[0].image_source is None
+
+
 def test_configured_html_record_carries_canonical_subscription_url():
     records = parse_html_news_records(
         """

@@ -11,13 +11,23 @@ from autonews.models import CandidateItem, NewsRun, ScoreBreakdown
 from autonews.nickname_policy import NicknamePolicyError
 
 
-def _item(item_id: str, *, topics: list[str] | None = None) -> CandidateItem:
+def _item(
+    item_id: str,
+    *,
+    topics: list[str] | None = None,
+    image_url: str | None = None,
+    image_alt: str | None = None,
+    image_source: str | None = None,
+) -> CandidateItem:
     return CandidateItem(
         id=item_id,
         title=f"Paper {item_id}",
         url=f"https://example.org/{item_id}",
         source="arxiv",
         source_type="arxiv",
+        image_url=image_url,
+        image_alt=image_alt,
+        image_source=image_source,
         published_at=datetime(2026, 7, 20, 8, 0, tzinfo=UTC),
         topic_ids=topics or ["ai4s"],
         score=ScoreBreakdown(
@@ -48,6 +58,56 @@ async def test_init_web_db_idempotent(tmp_path):
     assert db.exists()
 
 
+async def test_items_image_columns_migrate_on_legacy_db(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE items (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            source TEXT,
+            source_type TEXT,
+            published_at TEXT,
+            authors_json TEXT,
+            topic_ids_json TEXT,
+            title_zh TEXT,
+            summary_zh TEXT,
+            body_zh TEXT,
+            category TEXT,
+            key_points_json TEXT,
+            score_json TEXT,
+            total_score REAL,
+            doi TEXT,
+            arxiv_id TEXT,
+            evidence_urls_json TEXT,
+            reasons_json TEXT,
+            risk_flags_json TEXT,
+            analysis_confidence REAL,
+            explore INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO items (id, title, url)
+        VALUES ('legacy-item', '旧条目', 'https://example.org/legacy');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    await localdb.init_web_db(db)
+    await localdb.init_web_db(db)
+
+    connection = sqlite3.connect(db)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(items)")}
+    row = connection.execute(
+        "SELECT title, image_url, image_alt, image_source FROM items WHERE id = ?",
+        ("legacy-item",),
+    ).fetchone()
+    connection.close()
+    assert {"image_url", "image_alt", "image_source"} <= columns
+    assert row == ("旧条目", None, None, None)
+
+
 async def test_init_web_db_is_safe_under_concurrent_cold_start(tmp_path):
     db = tmp_path / "web.sqlite3"
     await asyncio.gather(*(localdb.init_web_db(db) for _ in range(20)))
@@ -76,7 +136,13 @@ def test_init_web_db_lock_is_scoped_to_event_loop(tmp_path):
 async def test_save_run_localdb_writes_then_replaces_same_date(tmp_path):
     db = tmp_path / "web.sqlite3"
     date = "2026-07-20"
-    await localdb.save_run_localdb(db, date, _run("run-1", [_item("a"), _item("b")]))
+    item_with_image = _item(
+        "a",
+        image_url="https://images.example.org/a.jpg",
+        image_alt="Figure 1",
+        image_source="arxiv_figure",
+    )
+    await localdb.save_run_localdb(db, date, _run("run-1", [item_with_image, _item("b")]))
 
     latest = await localdb.get_latest_run(db)
     assert latest is not None
@@ -86,6 +152,10 @@ async def test_save_run_localdb_writes_then_replaces_same_date(tmp_path):
     _, edition = await localdb.list_latest_edition_items(db)
     assert [row["id"] for row in edition] == ["a", "b"]
     assert [row["rank"] for row in edition] == [0, 1]
+    assert edition[0]["image_url"] == "https://images.example.org/a.jpg"
+    assert edition[0]["image_alt"] == "Figure 1"
+    assert edition[0]["image_source"] == "arxiv_figure"
+    assert edition[1]["image_url"] is None
 
     # 同日重跑：runs upsert、edition_items 整体替换，items 保留全量
     await localdb.save_run_localdb(db, date, _run("run-2", [_item("b"), _item("c")]))
@@ -881,13 +951,25 @@ async def test_user_edition_does_not_overwrite_shared_item(tmp_path):
     await localdb.save_run_localdb(db, date, _run("global-run", [shared]))
     user = await localdb.create_user(db, "shared-user", token="shared-token")
 
-    personal_row = localdb.item_row_from_candidate(shared)
+    personal_row = localdb.item_row_from_candidate(
+        shared.model_copy(
+            update={
+                "image_url": "https://images.example.org/shared.jpg",
+                "image_alt": "Shared figure",
+                "image_source": "og",
+            }
+        )
+    )
     personal_row.update(rank=0, title="用户候选中的临时标题", origin="profile")
     await localdb.replace_user_edition_items(
         db, date, user["id"], [personal_row], complete=True
     )
 
-    assert (await localdb.get_item(db, "shared"))["title"] == "Paper shared"
+    stored = await localdb.get_item(db, "shared")
+    assert stored["title"] == "Paper shared"
+    assert stored["image_url"] == "https://images.example.org/shared.jpg"
+    assert stored["image_alt"] == "Shared figure"
+    assert stored["image_source"] == "og"
     _, global_items = await localdb.list_latest_edition_items(db)
     assert global_items[0]["title"] == "Paper shared"
     user_items = await localdb.list_user_edition_items(db, date, user["id"])

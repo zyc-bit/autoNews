@@ -139,6 +139,113 @@ def test_rss_entry_retained_fields_are_bounded():
     assert len(record.metadata["raw_id"]) == fetchers.IDENTIFIER_CHAR_CAP
 
 
+@pytest.mark.parametrize(
+    ("entry_fields", "expected_url", "expected_alt"),
+    [
+        (
+            {
+                "media_thumbnail": [
+                    {"url": "/images/thumbnail.jpg", "title": "Media thumbnail"}
+                ],
+                "media_content": [
+                    {"url": "/images/content.jpg", "type": "image/jpeg"}
+                ],
+                "enclosures": [
+                    {"href": "/images/enclosure.jpg", "type": "image/jpeg"}
+                ],
+                "summary": '<img src="/images/body.jpg" alt="Body image">',
+            },
+            "https://publisher.example/images/thumbnail.jpg",
+            "Media thumbnail",
+        ),
+        (
+            {
+                "media_content": [
+                    {"url": "../images/content.jpg", "medium": "image"}
+                ],
+                "enclosures": [
+                    {"href": "/images/enclosure.jpg", "type": "image/jpeg"}
+                ],
+                "summary": '<img src="/images/body.jpg" alt="Body image">',
+            },
+            "https://publisher.example/images/content.jpg",
+            None,
+        ),
+        (
+            {
+                "enclosures": [
+                    {"href": "//cdn.example/enclosure.jpg"}
+                ],
+                "summary": '<img src="/images/body.jpg" alt="Body image">',
+            },
+            "https://cdn.example/enclosure.jpg",
+            None,
+        ),
+        (
+            {"summary": '<p>Lead</p><img src="body.jpg" alt="Body image">'},
+            "https://publisher.example/posts/body.jpg",
+            "Body image",
+        ),
+    ],
+)
+def test_rss_entry_image_priority_and_relative_url_resolution(
+    entry_fields, expected_url, expected_alt
+):
+    entry = {
+        "id": "post-1",
+        "link": "https://publisher.example/posts/article.html",
+        "title": "Article title",
+        **entry_fields,
+    }
+
+    record = _record_from_feed_entry(entry, "Publisher", "rss")
+
+    assert record.image_url == expected_url
+    assert record.image_alt == expected_alt
+    assert record.image_source == "rss"
+
+
+def test_rss_entry_image_ignores_non_image_and_non_http_candidates():
+    entry = {
+        "link": "https://publisher.example/posts/article.html",
+        "title": "Article title",
+        "media_content": [
+            {"url": "https://cdn.example/video.mp4", "medium": "video"}
+        ],
+        "enclosures": [
+            {"href": "https://cdn.example/audio.mp3", "type": "audio/mpeg"}
+        ],
+        "summary": (
+            '<img src="data:image/gif;base64,AAAA" alt="Placeholder">'
+            '<img src="http://cdn.example/insecure.jpg" alt="Insecure">'
+            '<img src="https://user:secret@cdn.example/private.jpg" alt="Credentialed">'
+            '<img src="https://127.0.0.1/private.jpg" alt="Loopback">'
+            '<img src="https://assets.local/private.jpg" alt="Local name">'
+            '<img src="/images/real.jpg" alt="Real image">'
+        ),
+    }
+
+    record = _record_from_feed_entry(entry, "Publisher", "rss")
+
+    assert record.image_url == "https://publisher.example/images/real.jpg"
+    assert record.image_alt == "Real image"
+
+
+def test_rss_entry_relative_image_uses_feed_url_when_article_link_is_missing():
+    record = _record_from_feed_entry(
+        {
+            "id": "opaque-guid",
+            "title": "Article title",
+            "summary": '<img src="images/body.jpg">',
+        },
+        "Publisher",
+        "rss",
+        source_url="https://publisher.example/feeds/main.xml",
+    )
+
+    assert record.image_url == "https://publisher.example/feeds/images/body.jpg"
+
+
 @pytest.mark.asyncio
 async def test_retry_respects_retry_after(monkeypatch):
     attempts = 0

@@ -791,6 +791,13 @@ class OpenAINewsOrchestrator:
                 primary.authors = list(dict.fromkeys([*primary.authors, *duplicate.authors]))
                 primary.doi = primary.doi or duplicate.doi
                 primary.arxiv_id = primary.arxiv_id or duplicate.arxiv_id
+                if not primary.image_url and duplicate.image_url:
+                    primary.image_url = duplicate.image_url
+                    primary.image_alt = duplicate.image_alt
+                    primary.image_source = duplicate.image_source
+                elif primary.image_url == duplicate.image_url:
+                    primary.image_alt = primary.image_alt or duplicate.image_alt
+                    primary.image_source = primary.image_source or duplicate.image_source
         independent_items = [item for item in cluster_pool if item.id not in duplicate_ids]
         primaries = select_source_diverse_items(
             independent_items,

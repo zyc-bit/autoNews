@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS items (
     url TEXT NOT NULL,
     source TEXT,
     source_type TEXT,
+    image_url TEXT,
+    image_alt TEXT,
+    image_source TEXT,
     published_at TEXT,
     authors_json TEXT,
     topic_ids_json TEXT,
@@ -227,6 +230,9 @@ _ITEM_COLUMNS = [
     "url",
     "source",
     "source_type",
+    "image_url",
+    "image_alt",
+    "image_source",
     "published_at",
     "authors_json",
     "topic_ids_json",
@@ -356,6 +362,12 @@ async def _init_web_db_locked(db_path: Path) -> None:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.executescript(SCHEMA_DDL)
         # 平滑迁移：CREATE TABLE IF NOT EXISTS 不会给老表加列，缺列时 ALTER TABLE 补齐
+        cursor = await db.execute("PRAGMA table_info(items)")
+        item_columns = {row["name"] for row in await cursor.fetchall()}
+        for column in ("image_url", "image_alt", "image_source"):
+            if column not in item_columns:
+                await db.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
+
         cursor = await db.execute("PRAGMA table_info(comments)")
         columns = {row["name"] for row in await cursor.fetchall()}
         if "parent_id" not in columns:
@@ -621,6 +633,9 @@ def item_row_from_candidate(item: CandidateItem) -> dict[str, Any]:
         "url": item.url,
         "source": item.source,
         "source_type": item.source_type,
+        "image_url": item.image_url,
+        "image_alt": item.image_alt,
+        "image_source": item.image_source,
         "published_at": item.published_at.isoformat(),
         "authors_json": _json_dumps(item.authors),
         "topic_ids_json": _json_dumps(item.topic_ids),
@@ -2221,7 +2236,22 @@ async def replace_user_edition_items(
                 f"""
                 INSERT INTO items ({", ".join(item_columns)})
                 VALUES ({placeholders})
-                ON CONFLICT(id) DO NOTHING
+                ON CONFLICT(id) DO UPDATE SET
+                    image_url = COALESCE(items.image_url, excluded.image_url),
+                    image_alt = CASE
+                        WHEN items.image_url IS NULL AND excluded.image_url IS NOT NULL
+                            THEN excluded.image_alt
+                        WHEN items.image_url = excluded.image_url
+                            THEN COALESCE(items.image_alt, excluded.image_alt)
+                        ELSE items.image_alt
+                    END,
+                    image_source = CASE
+                        WHEN items.image_url IS NULL AND excluded.image_url IS NOT NULL
+                            THEN excluded.image_source
+                        WHEN items.image_url = excluded.image_url
+                            THEN COALESCE(items.image_source, excluded.image_source)
+                        ELSE items.image_source
+                    END
                 """,
                 values,
             )
@@ -2902,4 +2932,3 @@ async def admin_user_edition_history(
         entry["is_complete"] = bool(entry["is_complete"])
         history.append(entry)
     return history
-

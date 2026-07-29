@@ -18,6 +18,7 @@ from autonews.exceptions import (
     LocalDbError,
     PublicationGateError,
 )
+from autonews.enrich import enrich_images
 from autonews.fetchers import (
     FetchResult,
     canonicalize_source_url,
@@ -811,6 +812,28 @@ async def run_news_workflow(
         metadata["items_selected"] = len(items)
         metadata["records_collected"] = len(records)
         public_candidates = list(items)
+
+        # ``--no-ai`` still deserves the same visual metadata. Only final
+        # selected items that lack an RSS/API thumbnail are fetched, once,
+        # with a short timeout; individual network failures remain non-fatal.
+        if not dry_run:
+            missing_images = [item for item in items if not item.image_url]
+            if missing_images:
+                _progress(f"补充 {len(missing_images)} 条入选内容的远程配图…")
+                try:
+                    enriched_ids = await enrich_images(
+                        missing_images,
+                        proxy=settings.http_proxy,
+                        timeout=min(float(settings.enrich_timeout), 15.0),
+                    )
+                    metadata["images_enriched"] = len(enriched_ids)
+                    _progress(
+                        f"配图补充完成 {len(enriched_ids)}/{len(missing_images)} 条"
+                    )
+                except Exception as exc:  # noqa: BLE001 - images never block publication
+                    logger.info("image-only enrichment skipped: %s", type(exc).__name__)
+                    metadata["images_enriched"] = 0
+                    _progress("配图补充跳过（网络不可用，不影响发布）")
 
     if run_ai and settings.web_explore_slots > 0:
         explore_items = pick_explore_items(

@@ -20,6 +20,11 @@ import { useUser } from "@/lib/user";
 import DataError from "./DataError";
 import FeedbackButtons from "./FeedbackButtons";
 import Markdown from "./Markdown";
+import RemoteImage, {
+  imageAltForContext,
+  remoteImageFit,
+  safeRemoteImageUrl,
+} from "./RemoteImage";
 import SignalBody from "./SignalBody";
 
 const LATIN = "font-data text-[10px] uppercase tracking-[0.2em] text-ink-3";
@@ -90,11 +95,13 @@ export default function Broadsheet({
   const reduceMotion = useReducedMotion();
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [failedImageUrls, setFailedImageUrls] = useState<Set<string>>(() => new Set());
 
   // 排序/账号切换后 leads 会整体换掉，索引必须回到第一条，否则会停在越界位置。
   const leadKey = leads.map((item) => item.id).join(",");
   useEffect(() => {
     setIndex(0);
+    setFailedImageUrls(new Set());
   }, [leadKey]);
 
   const active = leads[Math.min(index, Math.max(0, leads.length - 1))] ?? null;
@@ -147,6 +154,19 @@ export default function Broadsheet({
   const activeTitle = active ? getTitleDisplay(active) : null;
   const activeDetail = active ? details.get(active.id) : undefined;
   const activeScore = active?.total_score ?? null;
+  const imageCandidateUrl = active ? safeRemoteImageUrl(active.image_url) : null;
+  const activeImageUrl =
+    imageCandidateUrl && !failedImageUrls.has(imageCandidateUrl) ? imageCandidateUrl : null;
+  const hasLeadImage = activeImageUrl != null;
+  const hasLeadScore = activeScore != null;
+  const headlineGridClass =
+    hasLeadImage && hasLeadScore
+      ? "lg:grid-cols-[minmax(0,2.6fr)_minmax(230px,1.35fr)_minmax(200px,1fr)]"
+      : hasLeadImage
+        ? "lg:grid-cols-[minmax(0,3fr)_minmax(260px,1.45fr)]"
+        : hasLeadScore
+          ? "lg:grid-cols-[minmax(0,3fr)_minmax(220px,1.25fr)]"
+          : "lg:grid-cols-1";
   const activeIsTop = activeScore != null && topScore != null && activeScore >= topScore;
   const activeView = active ? (activeDetail ? { ...active, ...activeDetail } : active) : null;
   // 四维只在详情里，没到位时这一格先不画。
@@ -323,8 +343,10 @@ export default function Broadsheet({
             onFocusCapture={() => setPaused(true)}
             onBlurCapture={() => setPaused(false)}
           >
-            <div className="grid gap-x-9 gap-y-5 pb-5 pt-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-              <div className="lg:pr-2">
+            <div
+              className={`grid items-start gap-x-6 gap-y-5 pb-5 pt-4 xl:gap-x-8 ${headlineGridClass}`}
+            >
+              <div className="lg:pr-1">
                 {/* kicker 行：分类 + TOP STORY + 轮播控制 */}
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
                   <span
@@ -478,60 +500,103 @@ export default function Broadsheet({
                 </AnimatePresence>
               </div>
 
-              {/* 编辑评级：头版右栏的「唯一大数字」，与左栏之间只有一条细竖线 */}
-              {activeScore != null && (
-                <aside className="min-h-[168px] border-line-2 lg:border-l lg:pl-8">
-                  <div className={LATIN}>编辑评级 · Editor Rating</div>
-                  <AnimatePresence mode="wait" initial={false}>
-                    <motion.div
-                      key={active.id}
-                      initial={reduceMotion ? false : { opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      exit={reduceMotion ? undefined : { opacity: 0 }}
-                      transition={{ duration: 0.25 }}
-                    >
-                      <div
-                        className={`mt-1.5 font-data text-[46px] font-bold leading-none sm:text-[54px] ${scoreTones(activeScore).text}`}
-                      >
-                        {activeScore.toFixed(2)}
-                      </div>
-                      <p className="mt-1.5 text-[11.5px] text-ink-3">
-                        {activeIsTop
-                          ? "今日综合评分最高"
-                          : personalizedReady
-                            ? "为你精选"
-                            : "今日头条"}
-                        <span className="ml-1 font-data">· 满分 1.00</span>
-                      </p>
-                      {dims.length > 0 && (
-                        <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3">
-                          {dims.map((dim) => (
-                            <div key={dim.label}>
-                              <div className="flex items-baseline justify-between gap-2">
-                                <span className="text-[12px] text-ink-2">{dim.label}</span>
-                                <span
-                                  className={`font-data text-[12px] font-bold ${scoreTones(dim.value).text}`}
-                                >
-                                  {dim.value.toFixed(2)}
-                                </span>
-                              </div>
-                              <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-surface-2">
-                                <motion.div
-                                  className={`h-full rounded-full ${scoreTones(dim.value).bar}`}
-                                  initial={reduceMotion ? false : { width: 0 }}
-                                  animate={{
-                                    width: `${Math.min(100, Math.max(0, dim.value * 100))}%`,
-                                  }}
-                                  transition={{ duration: 0.6, delay: 0.1 }}
-                                />
-                              </div>
+              {/* 窄屏时图片与评级并排放在正文下方；桌面端用 contents 提升为
+                  独立的第二、三列，避免二者上下堆叠把整行撑高。 */}
+              {(hasLeadImage || hasLeadScore) && (
+                <div
+                  className={`grid items-start gap-5 lg:contents ${
+                    hasLeadImage && hasLeadScore ? "sm:grid-cols-2" : "sm:grid-cols-1"
+                  }`}
+                >
+                  {activeImageUrl && (
+                    <aside className="border-line-2 lg:border-l lg:pl-6 xl:pl-8">
+                      <AnimatePresence mode="wait" initial={false}>
+                        <motion.div
+                          key={active.id}
+                          initial={reduceMotion ? false : { opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={reduceMotion ? undefined : { opacity: 0 }}
+                          transition={{ duration: 0.25 }}
+                        >
+                          <RemoteImage
+                            src={activeImageUrl}
+                            alt={imageAltForContext(
+                              active.image_alt,
+                              activeTitle.primary,
+                              activeTitle.original,
+                            )}
+                            variant="lead"
+                            fit={remoteImageFit(active.source_type, active.image_source)}
+                            className="w-full max-w-[520px] lg:max-w-none"
+                            onUnavailable={() => {
+                              setFailedImageUrls((previous) => {
+                                if (previous.has(activeImageUrl)) return previous;
+                                const next = new Set(previous);
+                                next.add(activeImageUrl);
+                                return next;
+                              });
+                            }}
+                          />
+                        </motion.div>
+                      </AnimatePresence>
+                    </aside>
+                  )}
+
+                  {activeScore != null && (
+                    <aside className="min-h-[168px] border-line-2 sm:border-l sm:pl-5 lg:pl-6 xl:pl-8">
+                      <AnimatePresence mode="wait" initial={false}>
+                        <motion.div
+                          key={active.id}
+                          initial={reduceMotion ? false : { opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={reduceMotion ? undefined : { opacity: 0 }}
+                          transition={{ duration: 0.25 }}
+                        >
+                          <div className={LATIN}>编辑评级 · Editor Rating</div>
+                          <div
+                            className={`mt-1.5 font-data text-[46px] font-bold leading-none sm:text-[54px] ${scoreTones(activeScore).text}`}
+                          >
+                            {activeScore.toFixed(2)}
+                          </div>
+                          <p className="mt-1.5 text-[11.5px] text-ink-3">
+                            {activeIsTop
+                              ? "今日综合评分最高"
+                              : personalizedReady
+                                ? "为你精选"
+                                : "今日头条"}
+                            <span className="ml-1 font-data">· 满分 1.00</span>
+                          </p>
+                          {dims.length > 0 && (
+                            <div className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 xl:gap-x-6">
+                              {dims.map((dim) => (
+                                <div key={dim.label}>
+                                  <div className="flex items-baseline justify-between gap-2">
+                                    <span className="text-[12px] text-ink-2">{dim.label}</span>
+                                    <span
+                                      className={`font-data text-[12px] font-bold ${scoreTones(dim.value).text}`}
+                                    >
+                                      {dim.value.toFixed(2)}
+                                    </span>
+                                  </div>
+                                  <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-surface-2">
+                                    <motion.div
+                                      className={`h-full rounded-full ${scoreTones(dim.value).bar}`}
+                                      initial={reduceMotion ? false : { width: 0 }}
+                                      animate={{
+                                        width: `${Math.min(100, Math.max(0, dim.value * 100))}%`,
+                                      }}
+                                      transition={{ duration: 0.6, delay: 0.1 }}
+                                    />
+                                  </div>
+                                </div>
+                              ))}
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </motion.div>
-                  </AnimatePresence>
-                </aside>
+                          )}
+                        </motion.div>
+                      </AnimatePresence>
+                    </aside>
+                  )}
+                </div>
               )}
             </div>
 

@@ -13,8 +13,9 @@ import ipaddress
 import logging
 import re
 import socket
+from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -45,6 +46,242 @@ MAX_EXTRACT_TAGS = 50_000
 # bounded response into quadratic memory.  A shallow set of regions is enough
 # for the conservative article-preference heuristic below.
 MAX_ACTIVE_REGIONS = 8
+MAX_IMAGE_CANDIDATES = 64
+IMAGE_URL_CHAR_CAP = 4096
+
+_IMAGE_NOISE_PARTS = (
+    "avatar",
+    "badge",
+    "favicon",
+    "icon",
+    "logo",
+    "pixel",
+    "smiley",
+    "spinner",
+    "sprite",
+    "tracking",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageCandidate:
+    url: str
+    alt: str
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class _FetchedHtml:
+    text: str
+    final_url: str
+
+
+def _srcset_choice(value: str) -> str:
+    """Choose the largest-looking srcset entry without downloading any image."""
+
+    choices = [part.strip().split()[0] for part in value.split(",") if part.strip()]
+    return choices[-1] if choices else ""
+
+
+def _clean_image_alt(value: str | None) -> str:
+    return re.sub(r"\s+", " ", html.unescape(value or "")).strip()[:500]
+
+
+def _looks_like_content_image(src: str, attrs: dict[str, str]) -> bool:
+    folded = src.casefold()
+    if not src or folded.startswith(("data:", "blob:", "javascript:")):
+        return False
+    path = urlsplit(src).path.casefold()
+    if path.endswith(".svg") or any(part in path for part in _IMAGE_NOISE_PARTS):
+        return False
+
+    def dimension(name: str) -> int | None:
+        raw = attrs.get(name, "").strip().removesuffix("px")
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    width = dimension("width")
+    height = dimension("height")
+    if width is not None and height is not None and (width < 160 or height < 100):
+        return False
+    return True
+
+
+class _ImageMetadataParser(HTMLParser):
+    """Bounded metadata/figure parser for one representative remote image."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.candidates: list[tuple[int, _ImageCandidate]] = []
+        self.og_alt = ""
+        self.twitter_alt = ""
+        self.base_href = ""
+        self._article_depth = 0
+        self._main_depth = 0
+        self._figure_depth = 0
+        self._body_depth = 0
+        self._tags = 0
+        self.stopped = False
+
+    def _add(
+        self,
+        priority: int,
+        url: str,
+        alt: str,
+        source: str,
+        attrs: dict[str, str],
+    ) -> None:
+        if len(self.candidates) >= MAX_IMAGE_CANDIDATES:
+            return
+        value = html.unescape(url).strip()
+        if _looks_like_content_image(value, attrs):
+            self.candidates.append(
+                (priority, _ImageCandidate(value, _clean_image_alt(alt), source))
+            )
+
+    def _attach_alt(self, source: str, value: str) -> None:
+        cleaned = _clean_image_alt(value)
+        if not cleaned:
+            return
+        for index in range(len(self.candidates) - 1, -1, -1):
+            priority, candidate = self.candidates[index]
+            if candidate.source == source and not candidate.alt:
+                self.candidates[index] = (
+                    priority,
+                    _ImageCandidate(candidate.url, cleaned, candidate.source),
+                )
+                return
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        if self.stopped:
+            return
+        self._tags += 1
+        if self._tags > MAX_EXTRACT_TAGS:
+            self.stopped = True
+            return
+        lowered = tag.casefold()
+        attr_map = {key.casefold(): value or "" for key, value in attrs}
+        if lowered == "body":
+            self._body_depth += 1
+        elif lowered == "article":
+            self._article_depth += 1
+        elif lowered == "main":
+            self._main_depth += 1
+        elif lowered == "figure":
+            self._figure_depth += 1
+
+        if lowered == "base" and not self.base_href:
+            self.base_href = attr_map.get("href", "").strip()
+            return
+
+        if lowered == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").casefold()
+            content = attr_map.get("content", "")
+            priorities = {
+                "og:image:secure_url": (0, "og"),
+                "og:image": (1, "og"),
+                "twitter:image:src": (2, "twitter"),
+                "twitter:image": (3, "twitter"),
+            }
+            if key in priorities:
+                priority, source = priorities[key]
+                self._add(priority, content, "", source, attr_map)
+            elif key == "og:image:alt":
+                self.og_alt = _clean_image_alt(content)
+                self._attach_alt("og", content)
+            elif key == "twitter:image:alt":
+                self.twitter_alt = _clean_image_alt(content)
+                self._attach_alt("twitter", content)
+            return
+
+        if lowered == "link" and "image_src" in attr_map.get("rel", "").casefold().split():
+            self._add(4, attr_map.get("href", ""), "", "image_src", attr_map)
+            return
+
+        if lowered not in {"img", "source"}:
+            return
+        src = (
+            attr_map.get("src")
+            or attr_map.get("data-src")
+            or attr_map.get("data-original")
+            or _srcset_choice(attr_map.get("srcset", ""))
+        )
+        if self._figure_depth:
+            priority, source = 5, "figure"
+        elif self._article_depth or self._main_depth:
+            priority, source = 6, "article_image"
+        elif self._body_depth:
+            priority, source = 7, "body_image"
+        else:
+            return
+        self._add(priority, src, attr_map.get("alt", ""), source, attr_map)
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        lowered = tag.casefold()
+        if lowered == "body" and self._body_depth:
+            self._body_depth -= 1
+        elif lowered == "article" and self._article_depth:
+            self._article_depth -= 1
+        elif lowered == "main" and self._main_depth:
+            self._main_depth -= 1
+        elif lowered == "figure" and self._figure_depth:
+            self._figure_depth -= 1
+
+
+def extract_representative_image(
+    html_text: str,
+    *,
+    base_url: str,
+    prefer_figure: bool = False,
+) -> _ImageCandidate | None:
+    """Extract and resolve one declared social image or meaningful article figure."""
+
+    parser = _ImageMetadataParser()
+    try:
+        parser.feed(html_text[:MAX_EXTRACT_HTML_CHARS])
+        parser.close()
+    except (AssertionError, ValueError, RecursionError):
+        return None
+    candidates = parser.candidates
+    if prefer_figure:
+        figures = [entry for entry in candidates if entry[1].source == "figure"]
+        if figures:
+            candidates = figures
+    if not candidates:
+        return None
+    _, candidate = min(candidates, key=lambda entry: entry[0])
+    effective_base = (
+        urljoin(base_url, parser.base_href) if parser.base_href else base_url
+    )
+    resolved = urljoin(effective_base, candidate.url)
+    if len(resolved) > IMAGE_URL_CHAR_CAP:
+        return None
+    try:
+        parsed = urlsplit(resolved)
+        port = parsed.port
+    except ValueError:
+        return None
+    del port
+    if parsed.scheme.casefold() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    alt = candidate.alt
+    if not alt and candidate.source == "og":
+        alt = parser.og_alt
+    elif not alt and candidate.source == "twitter":
+        alt = parser.twitter_alt
+    return _ImageCandidate(parsed._replace(fragment="").geturl(), alt, candidate.source)
 
 
 class _MainTextParser(HTMLParser):
@@ -279,12 +516,12 @@ async def _validate_public_http_url(url: str) -> None:
             )
 
 
-async def _fetch_text(
+async def _fetch_html(
     client: httpx.AsyncClient,
     url: str,
     *,
     byte_cap: int = FULLTEXT_BYTE_CAP,
-) -> str:
+) -> _FetchedHtml:
     """Fetch bounded HTML while validating the initial URL and every redirect."""
 
     if byte_cap < 1:
@@ -317,9 +554,54 @@ async def _fetch_text(
 
     encoding = response.charset_encoding or "utf-8"
     try:
-        return response.content.decode(encoding, errors="replace")
+        text = response.content.decode(encoding, errors="replace")
     except LookupError:
-        return response.content.decode("utf-8", errors="replace")
+        text = response.content.decode("utf-8", errors="replace")
+    return _FetchedHtml(text=text, final_url=str(response.url))
+
+
+async def _fetch_text(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    byte_cap: int = FULLTEXT_BYTE_CAP,
+) -> str:
+    """Backward-compatible text-only wrapper used by security tests and callers."""
+
+    return (await _fetch_html(client, url, byte_cap=byte_cap)).text
+
+
+async def _apply_page_image(
+    item: CandidateItem,
+    page: _FetchedHtml,
+    *,
+    prefer_figure: bool = False,
+) -> None:
+    """Attach a public HTTPS representative image without making it a hard dependency."""
+
+    if item.image_url or item.private_scope:
+        return
+    candidate = extract_representative_image(
+        page.text,
+        base_url=page.final_url,
+        prefer_figure=prefer_figure,
+    )
+    if candidate is None:
+        return
+    try:
+        # The browser will ultimately request direct-image URLs. Validate the
+        # current target anyway so an article cannot trivially point an intranet
+        # reader at localhost/RFC1918 hosts. Private feed items are rejected above.
+        await _validate_public_http_url(candidate.url)
+    except ValueError:
+        return
+    item.image_url = candidate.url
+    item.image_alt = candidate.alt or None
+    item.image_source = (
+        "arxiv_figure"
+        if prefer_figure and candidate.source == "figure"
+        else candidate.source
+    )
 
 
 async def fetch_fulltext(
@@ -328,14 +610,24 @@ async def fetch_fulltext(
     *,
     byte_cap: int = FULLTEXT_BYTE_CAP,
 ) -> str:
-    """取一条候选的原文正文；arXiv 优先取 HTML 全文，网页做启发式抽取。"""
+    """取正文并尽力补代表图；arXiv 优先取 HTML 全文与论文 Figure。"""
+
+    # Non-trusted personal feeds must never make arbitrary image targets reach
+    # another user's browser, even if an older payload happened to carry them.
+    if item.private_scope:
+        item.image_url = None
+        item.image_alt = None
+        item.image_source = None
 
     arxiv_id = item.arxiv_id
     if arxiv_id:
         clean_id = arxiv_id.strip()
         for url in (ARXIV_HTML_URL.format(id=clean_id), ARXIV_ABS_URL.format(id=clean_id)):
             try:
-                text = extract_main_text(await _fetch_text(client, url, byte_cap=byte_cap))
+                page = await _fetch_html(client, url, byte_cap=byte_cap)
+                if url.startswith(ARXIV_HTML_URL.split("{id}", 1)[0]):
+                    await _apply_page_image(item, page, prefer_figure=True)
+                text = extract_main_text(page.text)
                 if len(text) >= 300:
                     return text
             except (httpx.HTTPError, ValueError):
@@ -344,7 +636,9 @@ async def fetch_fulltext(
     if not target:
         return ""
     try:
-        return extract_main_text(await _fetch_text(client, target, byte_cap=byte_cap))
+        page = await _fetch_html(client, target, byte_cap=byte_cap)
+        await _apply_page_image(item, page)
+        return extract_main_text(page.text)
     except (httpx.HTTPError, ValueError) as exc:
         logger.info(
             "enrich failed for item %s from %s: %s",
@@ -353,6 +647,88 @@ async def fetch_fulltext(
             type(exc).__name__,
         )
         return ""
+
+
+async def fetch_image(
+    client: httpx.AsyncClient,
+    item: CandidateItem,
+    *,
+    byte_cap: int = FULLTEXT_BYTE_CAP,
+) -> bool:
+    """Best-effort image-only enrichment for deterministic/no-AI runs."""
+
+    if item.private_scope:
+        item.image_url = None
+        item.image_alt = None
+        item.image_source = None
+        return False
+    if item.image_url:
+        return True
+
+    if item.arxiv_id:
+        try:
+            page = await _fetch_html(
+                client,
+                ARXIV_HTML_URL.format(id=item.arxiv_id.strip()),
+                byte_cap=byte_cap,
+            )
+            await _apply_page_image(item, page, prefer_figure=True)
+        except (httpx.HTTPError, ValueError):
+            pass
+        if item.image_url:
+            return True
+
+    if not item.url:
+        return False
+    try:
+        page = await _fetch_html(client, item.url, byte_cap=byte_cap)
+        await _apply_page_image(item, page)
+    except (httpx.HTTPError, ValueError):
+        return False
+    return bool(item.image_url)
+
+
+async def enrich_images(
+    items: list[CandidateItem],
+    *,
+    concurrency: int = ENRICH_CONCURRENCY,
+    proxy: str | None = None,
+    byte_cap: int = FULLTEXT_BYTE_CAP,
+    timeout: float = 15.0,
+) -> set[str]:
+    """Fill missing representative images without requiring the AI pipeline."""
+
+    if not items:
+        return set()
+    if concurrency < 1:
+        raise ValueError("image enrichment concurrency must be positive")
+    if timeout <= 0:
+        raise ValueError("image enrichment timeout must be positive")
+    if proxy:
+        logger.info(
+            "bypassing configured proxy for guarded image metadata fetches so DNS pinning remains effective"
+        )
+    sem = asyncio.Semaphore(concurrency)
+    enriched: set[str] = set()
+    async with make_client(timeout=timeout, proxy=None) as client:
+
+        async def one(item: CandidateItem) -> None:
+            async with sem:
+                if await fetch_image(client, item, byte_cap=byte_cap):
+                    enriched.add(item.id)
+
+        outcomes = await asyncio.gather(
+            *(one(item) for item in items), return_exceptions=True
+        )
+        for item, outcome in zip(items, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                logger.info(
+                    "image enrichment skipped for item %s from %s: %s",
+                    item.id,
+                    item.source,
+                    type(outcome).__name__,
+                )
+    return enriched
 
 
 async def enrich_items(

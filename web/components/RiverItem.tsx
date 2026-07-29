@@ -11,6 +11,7 @@ import { relativeTime } from "@/lib/format";
 import { getTitleDisplay } from "@/lib/title";
 import { useUser } from "@/lib/user";
 import FeedbackButtons from "./FeedbackButtons";
+import RemoteImage, { imageAltForContext, remoteImageFit } from "./RemoteImage";
 import SignalBody from "./SignalBody";
 
 function StarIcon({ filled }: { filled: boolean }) {
@@ -134,34 +135,45 @@ export default function RiverItem({
         </span>
       </div>
 
-      <h3 className="mt-2">
-        <button
-          type="button"
-          data-river-trigger={item.id}
-          aria-expanded={expanded}
-          aria-controls={`signal-body-${item.id}`}
-          onClick={() => onToggle(item.id)}
-          className={`block w-full rounded-md text-left text-[17px] font-semibold leading-[1.45] transition-colors duration-150 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-            read && !expanded ? "text-ink-2" : "text-ink"
-          }`}
-        >
-          {!read && (
-            <span
-              aria-hidden="true"
-              className="mr-2 inline-block size-1.5 -translate-y-0.5 rounded-full bg-brand shadow-[0_0_6px_var(--brand)]"
-            />
-          )}
-          {title.primary}
-        </button>
-      </h3>
+      <div className="mt-2 flex items-start gap-3.5 sm:gap-4">
+        <div className="min-w-0 flex-1">
+          <h3>
+            <button
+              type="button"
+              data-river-trigger={item.id}
+              aria-expanded={expanded}
+              aria-controls={`signal-body-${item.id}`}
+              onClick={() => onToggle(item.id)}
+              className={`block w-full rounded-md text-left text-[17px] font-semibold leading-[1.45] transition-colors duration-150 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+                read && !expanded ? "text-ink-2" : "text-ink"
+              }`}
+            >
+              {!read && (
+                <span
+                  aria-hidden="true"
+                  className="mr-2 inline-block size-1.5 -translate-y-0.5 rounded-full bg-brand shadow-[0_0_6px_var(--brand)]"
+                />
+              )}
+              {title.primary}
+            </button>
+          </h3>
 
-      {item.summary_zh && (
-        <p
-          className={`mt-1.5 text-[13.5px] leading-[1.7] text-ink-2 ${expanded ? "" : "line-clamp-2"}`}
-        >
-          {item.summary_zh}
-        </p>
-      )}
+          {item.summary_zh && (
+            <p
+              className={`mt-1.5 text-[13.5px] leading-[1.7] text-ink-2 ${expanded ? "" : "line-clamp-2"}`}
+            >
+              {item.summary_zh}
+            </p>
+          )}
+        </div>
+
+        <RemoteImage
+          src={item.image_url}
+          alt={imageAltForContext(item.image_alt, title.primary, title.original)}
+          fit={remoteImageFit(item.source_type, item.image_source)}
+          className="w-[88px] sm:w-[112px]"
+        />
+      </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         <FeedbackButtons item={item} size="sm" />

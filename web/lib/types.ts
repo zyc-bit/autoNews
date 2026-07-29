@@ -47,6 +47,12 @@ export type Item = {
   url: string;
   source: string | null;
   source_type: string | null;
+  /** 信息源声明的远程代表图；前端仅直连无凭据的 HTTPS URL。 */
+  image_url: string | null;
+  /** 图片替代文本；缺失时图片按装饰图处理。 */
+  image_alt: string | null;
+  /** 图片提取路径（如 rss / hf_thumbnail / og / arxiv_figure），用于选择展示方式。 */
+  image_source: string | null;
   published_at: string | null; // 精确时刻（带偏移）：按北京时间显示
   authors: string[] | null;
   doi: string | null;
@@ -94,6 +100,9 @@ export type ItemSummary = Pick<
   | "url"
   | "source"
   | "source_type"
+  | "image_url"
+  | "image_alt"
+  | "image_source"
   | "published_at"
   | "topic_ids"
   | "total_score"

@@ -23,6 +23,16 @@ from autonews.topics import load_topics
 from autonews.workflow import rerender_report_for_date, run_news_workflow
 
 
+@pytest.fixture(autouse=True)
+def _disable_live_image_enrichment(monkeypatch):
+    """Workflow unit tests never depend on article/CDN network availability."""
+
+    async def no_images(*_args, **_kwargs):
+        return set()
+
+    monkeypatch.setattr(workflow, "enrich_images", no_images)
+
+
 @pytest.mark.asyncio
 async def test_dry_run_workflow_writes_report_without_key(project_root):
     settings = load_project_settings(project_root, require_openai_key=False)

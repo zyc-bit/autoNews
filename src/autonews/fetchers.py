@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import logging
 import os
 import re
@@ -51,6 +52,18 @@ HTML_NEWS_SUMMARY_CAP = 1000
 MAX_HTML_PARSE_TAGS = 20_000
 MAX_HTML_PARSE_ANCHORS = 2_000
 MAX_HTML_PARSE_TEXT = 1_000_000
+MAX_IMAGE_HTML_TEXT = 200_000
+MAX_IMAGE_CANDIDATES = 50
+IMAGE_ALT_CHAR_CAP = 512
+IMAGE_FILE_SUFFIXES = (
+    ".avif",
+    ".gif",
+    ".jpeg",
+    ".jpg",
+    ".png",
+    ".svg",
+    ".webp",
+)
 
 # 抓取并发上限（信号量），避免一次性打爆所有源。
 FETCH_CONCURRENCY = 10
@@ -217,6 +230,178 @@ def _entry_summary(entry: Any) -> str:
     return cleaned[:SUMMARY_CHAR_CAP]
 
 
+class _EntryImageParser(HTMLParser):
+    """Collect a bounded number of image candidates from an RSS HTML block."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.images: list[tuple[list[str], str | None]] = []
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        if tag.casefold() != "img" or len(self.images) >= MAX_IMAGE_CANDIDATES:
+            return
+        values = {
+            key.casefold(): value
+            for key, value in attrs
+            if isinstance(key, str) and isinstance(value, str)
+        }
+        urls = [
+            value
+            for name in ("src", "data-src", "data-original")
+            if (value := values.get(name))
+        ]
+        if urls:
+            self.images.append((urls, values.get("alt")))
+
+    handle_startendtag = handle_starttag
+
+
+def _absolute_image_url(value: Any, *, base_url: str) -> str | None:
+    """Resolve one remote image URL and retain only credential-free HTTPS targets."""
+
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    raw = html.unescape(str(value)).strip()
+    if not raw:
+        return None
+    resolved = urljoin(base_url, raw)
+    parsed = urlparse(resolved)
+    if parsed.scheme.casefold() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = parsed.hostname.casefold().rstrip(".")
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
+        return None
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        if not address.is_global:
+            return None
+    return parsed._replace(fragment="").geturl()[:ARTICLE_URL_CHAR_CAP]
+
+
+def _image_alt(value: Any) -> str | None:
+    cleaned = _clean_text(value)[:IMAGE_ALT_CHAR_CAP]
+    return cleaned or None
+
+
+def _mapping_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _is_image_media(value: dict[str, Any]) -> bool:
+    medium = _clean_text(value.get("medium")).casefold()
+    content_type = _clean_text(value.get("type")).casefold()
+    if medium and medium != "image":
+        return False
+    if content_type and content_type != "image" and not content_type.startswith(
+        "image/"
+    ):
+        return False
+    if (
+        medium == "image"
+        or content_type == "image"
+        or content_type.startswith("image/")
+    ):
+        return True
+    raw_url = value.get("url") or value.get("href")
+    if not isinstance(raw_url, str):
+        return False
+    return urlparse(raw_url).path.casefold().endswith(IMAGE_FILE_SUFFIXES)
+
+
+def _media_image(entry: Any, *, base_url: str) -> tuple[str, str | None] | None:
+    """Return the highest-priority Media RSS or image-enclosure candidate."""
+
+    for media in _mapping_list(entry.get("media_thumbnail")):
+        url = _absolute_image_url(
+            media.get("url") or media.get("href"), base_url=base_url
+        )
+        if url:
+            return url, _image_alt(media.get("title") or media.get("description"))
+
+    for media in _mapping_list(entry.get("media_content")):
+        if not _is_image_media(media):
+            continue
+        url = _absolute_image_url(
+            media.get("url") or media.get("href"), base_url=base_url
+        )
+        if url:
+            return url, _image_alt(media.get("title") or media.get("description"))
+
+    enclosures = _mapping_list(entry.get("enclosures"))
+    if not enclosures:
+        enclosures = [
+            link
+            for link in _mapping_list(entry.get("links"))
+            if _clean_text(link.get("rel")).casefold() == "enclosure"
+        ]
+    for enclosure in enclosures:
+        if not _is_image_media(enclosure):
+            continue
+        url = _absolute_image_url(
+            enclosure.get("url") or enclosure.get("href"), base_url=base_url
+        )
+        if url:
+            return url, _image_alt(
+                enclosure.get("title") or enclosure.get("description")
+            )
+    return None
+
+
+def _html_entry_image(entry: Any, *, base_url: str) -> tuple[str, str | None] | None:
+    blocks: list[str] = []
+    contents = entry.get("content") or []
+    if isinstance(contents, list):
+        blocks.extend(
+            str(block.get("value"))
+            for block in contents
+            if isinstance(block, dict) and block.get("value")
+        )
+    for name in ("summary", "description"):
+        value = entry.get(name)
+        if isinstance(value, str) and value not in blocks:
+            blocks.append(value)
+
+    for block in blocks:
+        parser = _EntryImageParser()
+        try:
+            parser.feed(block[:MAX_IMAGE_HTML_TEXT])
+            parser.close()
+        except (ValueError, AssertionError):
+            continue
+        for candidates, alt in parser.images:
+            for candidate in candidates:
+                if url := _absolute_image_url(candidate, base_url=base_url):
+                    return url, _image_alt(alt)
+    return None
+
+
+def _entry_image(
+    entry: Any, *, article_url: str, source_url: str | None
+) -> tuple[str, str | None, str | None]:
+    base_url = (
+        urljoin(source_url or "", article_url)
+        if article_url
+        else source_url or ""
+    )
+    selected = _media_image(entry, base_url=base_url) or _html_entry_image(
+        entry, base_url=base_url
+    )
+    if not selected:
+        return None, None, None
+    return selected[0], selected[1], "rss"
+
+
 def _parse_anthropic_date(value: str, fallback: datetime) -> datetime:
     cleaned = _clean_text(value)
     for fmt in ("%b %d, %Y", "%B %d, %Y"):
@@ -362,9 +547,11 @@ def _record_from_feed_entry(
     source_type: str,
     source_weight: float | None = None,
     source_url: str | None = None,
+    include_image: bool = True,
 ) -> SourceRecord:
     raw_id = _clean_text(entry.get("id"))[:IDENTIFIER_CHAR_CAP]
-    url = _clean_text(entry.get("link") or raw_id)[:ARTICLE_URL_CHAR_CAP]
+    article_url = _clean_text(entry.get("link"))[:ARTICLE_URL_CHAR_CAP]
+    url = article_url or raw_id
     title = _clean_text(entry.get("title"))[:TITLE_CHAR_CAP] or url[:TITLE_CHAR_CAP]
     summary = _entry_summary(entry)
     authors = []
@@ -383,6 +570,11 @@ def _record_from_feed_entry(
     if arxiv_id:
         arxiv_id = arxiv_id[:IDENTIFIER_CHAR_CAP]
     item_id = arxiv_id or doi or url or title
+    image_url, image_alt, image_source = (
+        _entry_image(entry, article_url=article_url, source_url=source_url)
+        if include_image
+        else (None, None, None)
+    )
     return SourceRecord(
         id=stable_hash(item_id),
         title=title,
@@ -394,6 +586,9 @@ def _record_from_feed_entry(
         authors=authors,
         doi=doi,
         arxiv_id=arxiv_id,
+        image_url=image_url,
+        image_alt=image_alt,
+        image_source=image_source,
         metadata=_metadata_with_weight(
             _configured_source_metadata(source_url, {"raw_id": raw_id})
             if source_url
@@ -421,6 +616,7 @@ async def fetch_rss_source(
             source.source_type,
             source.weight,
             source.url,
+            include_image=not source.untrusted,
         )
         if record.published_at >= since:
             records.append(record)
@@ -473,6 +669,11 @@ async def fetch_hf_daily_papers(
             if isinstance(a, dict) and a.get("name")
         ]
         upvotes = paper.get("upvotes") or 0
+        image_url = None
+        if not source.untrusted and isinstance(entry, dict):
+            image_url = _absolute_image_url(
+                entry.get("thumbnail"), base_url=source.url
+            )
         records.append(
             SourceRecord(
                 id=stable_hash(f"arxiv:{arxiv_id}" if arxiv_id else url),
@@ -484,6 +685,13 @@ async def fetch_hf_daily_papers(
                 published_at=published_at,
                 authors=authors,
                 arxiv_id=arxiv_id,
+                image_url=image_url,
+                image_alt=(
+                    (_clean_text(paper.get("title")) or url)[:IMAGE_ALT_CHAR_CAP]
+                    if image_url
+                    else None
+                ),
+                image_source="hf_thumbnail" if image_url else None,
                 metadata=_metadata_with_weight(
                     _configured_source_metadata(
                         source.url,

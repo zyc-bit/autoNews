@@ -151,6 +151,13 @@ uv run autonews sync-lark-wiki --date 2026-07-10
 
 源在 `config/sources.yaml`，字段 `source_type` / `language` / `weight` / `enabled`：学术论文（arXiv RSS+API、OpenAlex、Semantic Scholar、Hugging Face Daily Papers）、实验室官方博客、科学新闻、英文行业观察、中文科技媒体，以及**微信公众号（经 RSS 桥接）**。被墙的境外公共源默认 `enabled: false`，配置 `AUTO_NEWS_HTTP_PROXY` 后公共配置源可使用代理；用户提交的 URL 与全文提取为防 DNS rebinding 会直连并固定已校验的公网地址。公众号接入见 **[docs/wechat-sources.md](docs/wechat-sources.md)**。
 
+网页消息的代表图按“RSS Media/图片 enclosure → HF Daily Papers thumbnail →
+文章页 `og:image`/`twitter:image`/正文图 → arXiv HTML Figure”尽力提取，保存的只是
+无凭据 HTTPS 远程 URL，不下载到本地。前端加载失败会自动回退纯文字版式；单个图片
+或信源网络失败不阻断日报。用户自行添加的非受信 Feed 不向浏览器透传任意图片 URL，
+避免让内网浏览器被动访问 Feed 指定的目标。`--no-ai` 也会仅对最终入选且仍无图的条目
+做一次短超时、无重试的图片元数据补充。
+
 ## Usage
 
 ```bash

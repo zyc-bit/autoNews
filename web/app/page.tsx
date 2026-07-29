@@ -320,7 +320,7 @@ export default function Home() {
         onOpenSignal={openSignal}
       />
 
-      <main id="top" className="relative z-10 mx-auto w-full max-w-[1180px] px-4 pb-24 sm:px-7">
+      <main id="top" className="relative z-10 mx-auto w-full max-w-[1440px] px-4 pb-24 sm:px-7 xl:px-10">
         {appIsEmpty ? (
           <div className="py-20">
             <EmptyState />

@@ -220,9 +220,15 @@ def test_dedupe_and_seen_key_lowers_novelty(project_root):
         source_type="arxiv",
         published_at=now,
         arxiv_id="2606.1",
+        image_url="https://images.example/protein-design.jpg",
+        image_alt="Protein design model diagram",
+        image_source="rss",
     )
     unseen_items = score_and_dedupe([first, duplicate], topics.topics, set(), limit=10)
     assert len(unseen_items) == 1
+    assert unseen_items[0].image_url == "https://images.example/protein-design.jpg"
+    assert unseen_items[0].image_alt == "Protein design model diagram"
+    assert unseen_items[0].image_source == "rss"
 
     seen_keys = set(item_keys_from_candidate(unseen_items[0]))
     seen_items = score_and_dedupe([first], topics.topics, seen_keys, limit=10)

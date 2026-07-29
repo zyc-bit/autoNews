@@ -7,7 +7,13 @@ import httpx
 import pytest
 
 from autonews import enrich
-from autonews.enrich import _fetch_text, _validate_public_http_url, enrich_items
+from autonews.enrich import (
+    _fetch_text,
+    _validate_public_http_url,
+    enrich_items,
+    extract_representative_image,
+    fetch_fulltext,
+)
 from autonews.fetchers import fetch_rss_source
 from autonews.models import CandidateItem
 from autonews.sources import RssSource
@@ -115,6 +121,144 @@ async def test_enrichment_streams_only_up_to_byte_cap():
         result = await _fetch_text(client, "https://93.184.216.34/article", byte_cap=18)
 
     assert result.encode("utf-8") == body[:18]
+
+
+def test_representative_image_prefers_og_and_resolves_relative_url():
+    candidate = extract_representative_image(
+        """
+        <html><head>
+          <meta charset="utf-8">
+          <meta property="og:image" content="../media/cover.jpg">
+          <meta property="og:image:alt" content="  Overview diagram  ">
+        </head><body><article><img src="inline.jpg" width="800" height="450"></article></body></html>
+        """,
+        base_url="https://news.example/articles/one/",
+    )
+
+    assert candidate is not None
+    assert candidate.url == "https://news.example/articles/media/cover.jpg"
+    assert candidate.alt == "Overview diagram"
+    assert candidate.source == "og"
+
+
+def test_representative_image_honors_base_and_pairs_each_og_alt():
+    candidate = extract_representative_image(
+        """
+        <html><head>
+          <base href="https://cdn.example/assets/">
+          <meta property="og:image" content="first.jpg">
+          <meta property="og:image:alt" content="First image">
+          <meta property="og:image" content="second.jpg">
+          <meta property="og:image:alt" content="Second image">
+        </head></html>
+        """,
+        base_url="https://news.example/posts/one",
+    )
+
+    assert candidate is not None
+    assert candidate.url == "https://cdn.example/assets/first.jpg"
+    assert candidate.alt == "First image"
+
+
+def test_representative_image_can_prefer_arxiv_figure_over_social_card():
+    candidate = extract_representative_image(
+        """
+        <html><head><meta property="og:image" content="https://arxiv.org/static/card.png"></head>
+        <body><figure><img src="2401.00001v2/x1.png" alt="Model architecture"></figure></body></html>
+        """,
+        base_url="https://arxiv.org/html/2401.00001",
+        prefer_figure=True,
+    )
+
+    assert candidate is not None
+    assert candidate.url == "https://arxiv.org/html/2401.00001v2/x1.png"
+    assert candidate.alt == "Model architecture"
+    assert candidate.source == "figure"
+
+
+@pytest.mark.asyncio
+async def test_arxiv_image_fallback_keeps_og_provenance():
+    item = CandidateItem(
+        id="arxiv-og-only",
+        title="Paper",
+        url="https://arxiv.org/abs/2401.00001",
+        source="arXiv",
+        source_type="arxiv",
+        published_at=datetime.now(UTC),
+    )
+    page = enrich._FetchedHtml(
+        text="<html><head><meta property='og:image' content='https://93.184.216.34/card.png'></head></html>",
+        final_url=item.url,
+    )
+
+    await enrich._apply_page_image(item, page, prefer_figure=True)
+
+    assert item.image_url == "https://93.184.216.34/card.png"
+    assert item.image_source == "og"
+
+
+@pytest.mark.asyncio
+async def test_fetch_fulltext_reuses_html_to_attach_public_og_image():
+    body_text = "Grounded article text with enough detail for analysis. " * 12
+    body = f"""
+    <html><head>
+      <meta property="og:image" content="/media/cover.jpg">
+      <meta property="og:image:alt" content="Article cover">
+    </head><body><article><p>{body_text}</p></article></body></html>
+    """.encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=body,
+            request=request,
+        )
+
+    item = CandidateItem(
+        id="item-with-image",
+        title="Example",
+        url="https://93.184.216.34/article",
+        source="Example",
+        published_at=datetime.now(UTC),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        text = await fetch_fulltext(client, item)
+
+    assert "Grounded article text" in text
+    assert item.image_url == "https://93.184.216.34/media/cover.jpg"
+    assert item.image_alt == "Article cover"
+    assert item.image_source == "og"
+
+
+@pytest.mark.asyncio
+async def test_fetch_fulltext_drops_images_for_private_feed_items():
+    body = b"<html><head><meta property='og:image' content='https://93.184.216.34/cover.jpg'></head><body><p>Private article body with enough text to retain during extraction.</p></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            content=body,
+            request=request,
+        )
+
+    item = CandidateItem(
+        id="private-item",
+        title="Private",
+        url="https://93.184.216.34/article",
+        source="Private source",
+        published_at=datetime.now(UTC),
+        image_url="https://93.184.216.34/feed-image.jpg",
+        image_source="rss",
+        private_scope="tenant-a",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_fulltext(client, item)
+
+    assert item.image_url is None
+    assert item.image_alt is None
+    assert item.image_source is None
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,9 @@ def _item(
     topics: list[str] | None = None,
     total: float = 0.5,
     explore: bool = False,
+    image_url: str | None = None,
+    image_alt: str | None = None,
+    image_source: str | None = None,
 ) -> CandidateItem:
     return CandidateItem(
         id=item_id,
@@ -25,6 +28,9 @@ def _item(
         url=f"https://example.org/{item_id}",
         source="arxiv",
         source_type="arxiv",
+        image_url=image_url,
+        image_alt=image_alt,
+        image_source=image_source,
         published_at=datetime(2026, 7, 20, 8, 0, tzinfo=UTC),
         topic_ids=topics or ["ai4s"],
         score=ScoreBreakdown(
@@ -384,7 +390,15 @@ async def test_signal_detail_and_404(client, settings):
     await _seed_run(
         settings.local_web_db_path,
         "2026-07-20",
-        [_item("p1", explore=True)],
+        [
+            _item(
+                "p1",
+                explore=True,
+                image_url="https://images.example.org/p1.jpg",
+                image_alt="Paper figure",
+                image_source="rss",
+            )
+        ],
         "run-1",
     )
     response = await client.get("/api/signals/p1")
@@ -393,6 +407,9 @@ async def test_signal_detail_and_404(client, settings):
     assert data["id"] == "p1"
     assert data["bodyZh"] == "正文 p1"
     assert data["titleZh"] == "标题 p1"
+    assert data["imageUrl"] == "https://images.example.org/p1.jpg"
+    assert data["imageAlt"] == "Paper figure"
+    assert data["imageSource"] == "rss"
     assert data["explore"] is True
     assert data["score"]["total"] == pytest.approx(0.5)
     assert data["comments"] == []

@@ -67,6 +67,7 @@ def test_extract_main_text_does_not_materialize_nested_regions_repeatedly():
 async def test_fetch_hf_daily_papers_parses_json():
     payload = [
         {
+            "thumbnail": "/api/papers/2607.01234/thumbnail",
             "paper": {
                 "id": "2607.01234",
                 "title": "A Foundation Model for Materials",
@@ -99,6 +100,11 @@ async def test_fetch_hf_daily_papers_parses_json():
     assert record.url == "https://arxiv.org/abs/2607.01234"
     assert record.source_type == "hf_papers"
     assert record.metadata["upvotes"] == 42
+    assert record.image_url == (
+        "https://huggingface.co/api/papers/2607.01234/thumbnail"
+    )
+    assert record.image_alt == "A Foundation Model for Materials"
+    assert record.image_source == "hf_thumbnail"
 
 
 def test_soft_prescreen_keeps_borderline_items():

@@ -48,7 +48,7 @@ export default function Masthead({
 
   return (
     <header className="panel-glass sticky top-0 z-40 border-x-0 border-t-0">
-      <div className="mx-auto flex h-[54px] max-w-[1180px] items-center gap-3 px-4 sm:px-7">
+      <div className="mx-auto flex h-[54px] max-w-[1440px] items-center gap-3 px-4 sm:px-7 xl:px-10">
         <a
           href="#top"
           className="shrink-0 font-serif text-[20px] font-bold tracking-[0.01em] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
@@ -84,7 +84,7 @@ export default function Masthead({
 
       {/* 栏目导航：窄屏可横向滑动，滚动条隐藏（左右两端有渐隐遮罩提示还有内容） */}
       <nav aria-label="领域导航" className="relative border-t border-line/70">
-        <div className="mx-auto max-w-[1180px] px-2 sm:px-5">
+        <div className="mx-auto max-w-[1440px] px-2 sm:px-5 xl:px-8">
           <div className="flex items-stretch overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <button
               type="button"

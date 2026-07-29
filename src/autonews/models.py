@@ -46,6 +46,9 @@ class SourceRecord(BaseModel):
     authors: list[str] = Field(default_factory=list)
     doi: str | None = None
     arxiv_id: str | None = None
+    image_url: str | None = None
+    image_alt: str | None = None
+    image_source: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("published_at", mode="before")
@@ -70,6 +73,9 @@ class CandidateItem(BaseModel):
     authors: list[str] = Field(default_factory=list)
     doi: str | None = None
     arxiv_id: str | None = None
+    image_url: str | None = None
+    image_alt: str | None = None
+    image_source: str | None = None
     topic_ids: list[str] = Field(default_factory=list)
     evidence_urls: list[str] = Field(default_factory=list)
     score: ScoreBreakdown = Field(default_factory=ScoreBreakdown)

@@ -76,6 +76,9 @@ export type ApiSignalSummary = {
   url: string;
   source: string | null;
   sourceType: string | null;
+  imageUrl: string | null;
+  imageAlt: string | null;
+  imageSource: string | null;
   publishedAt: string | null;
   category: string | null;
   topicIds: string[] | null;
