@@ -3,6 +3,7 @@
 // 单用户下钻：管理面板里唯一会展示个人内容（LLM 画像文本、反馈明细、评论正文）
 // 的区域。这是内网受信部署下的运营视图，README 的隐私边界一节说明了这一点。
 
+import { useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import type { AdminUserDetail } from "@/lib/adminApi";
 import { formatDateTime, relativeTime } from "@/lib/format";
@@ -44,11 +45,16 @@ function Empty({ children }: { children: string }) {
 export default function UserDetail({
   detail,
   onClose,
+  onDelete,
+  deleting,
 }: {
   detail: AdminUserDetail;
   onClose: () => void;
+  onDelete: (userId: number) => void;
+  deleting: boolean;
 }) {
   const reduce = useReducedMotion();
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const user = detail.user;
   const maxAbsWeight = Math.max(
     ...detail.topicWeights.map((weight) => Math.abs(weight.weight)),
@@ -83,14 +89,57 @@ export default function UserDetail({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="shrink-0 rounded-lg border border-line-2/60 bg-surface-2/70 px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:border-brand/60 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-          >
-            返回列表
-          </button>
+          <div className="flex shrink-0 flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmingDelete(true)}
+              disabled={deleting || !user}
+              className="rounded-lg border border-danger/35 bg-danger/5 px-3 py-1.5 text-[12px] text-danger transition-colors hover:border-danger/60 hover:bg-danger/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              删除用户
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={deleting}
+              className="rounded-lg border border-line-2/60 bg-surface-2/70 px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:border-brand/60 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              返回列表
+            </button>
+          </div>
         </div>
+
+        {confirmingDelete && user ? (
+          <div
+            role="alert"
+            className="mt-5 rounded-lg border border-danger/35 bg-danger/5 px-4 py-3"
+          >
+            <p className="text-[13px] font-medium text-danger">
+              确认永久删除用户“{user.nickname}”？
+            </p>
+            <p className="mt-1 text-[12px] leading-relaxed text-ink-2">
+              账号、历次登录记录及其全部个人数据都会被清除。此操作无法撤销。
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(false)}
+                disabled={deleting}
+                className="rounded-lg border border-line-2/60 px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:border-brand/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => onDelete(user.id)}
+                disabled={deleting}
+                className="rounded-lg bg-danger px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {deleting ? "删除中…" : "确认永久删除"}
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
           <StatTile label="赞" value={String(user?.likeCount ?? 0)} tone="success" />
@@ -103,6 +152,53 @@ export default function UserDetail({
             value={`${user?.sourceCount ?? 0} / ${user?.interestCount ?? 0}`}
           />
         </div>
+      </Panel>
+
+      {/* 登录审计：每次成功注册或登录保留一行，同一 IP 不合并。 */}
+      <Panel>
+        <SectionTitle
+          kicker="Login History"
+          title="历次登录 IP"
+          aside={
+            <span className="font-data text-[11px] text-ink-3">
+              {detail.loginHistory.length} 次
+            </span>
+          }
+        />
+        {detail.loginHistory.length === 0 ? (
+          <Empty>还没有可用的登录记录。</Empty>
+        ) : (
+          <TableScroll>
+            <thead>
+              <tr>
+                <Th>IP 地址</Th>
+                <Th>登录时间</Th>
+                <Th>距今</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {detail.loginHistory.map((entry) => (
+                <tr key={entry.id}>
+                  <Td>
+                    <span className="font-data text-[11px] tabular-nums text-ink-2">
+                      {entry.ipAddress}
+                    </span>
+                  </Td>
+                  <Td>
+                    <span className="whitespace-nowrap font-data text-[11px] tabular-nums text-ink-3">
+                      {formatDateTime(entry.loggedInAt)}
+                    </span>
+                  </Td>
+                  <Td>
+                    <span className="whitespace-nowrap text-[11px] text-ink-3">
+                      {relativeTime(entry.loggedInAt)}
+                    </span>
+                  </Td>
+                </tr>
+              ))}
+            </tbody>
+          </TableScroll>
+        )}
       </Panel>
 
       {/* LLM 画像文本 */}

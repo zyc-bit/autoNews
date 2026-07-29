@@ -1,8 +1,9 @@
-"""Read-only admin monitoring panel: authentication and payload assembly.
+"""Admin monitoring and user-management panel: auth and payload assembly.
 
 The panel (``/admin``) is an operator view over the same SQLite business
-database that backs the public site. It is strictly read-only — nothing here
-writes to the database — and it is **disabled unless**
+database that backs the public site. Its only management write is permanent
+user deletion; monitoring, configuration, and source-request views remain
+read-only. The panel is **disabled unless**
 ``AUTO_NEWS_ADMIN_TOKEN`` is set in the project root ``.env``. When the token
 is unset, ``webapi`` answers every ``/api/admin/*`` path with 404 so the
 feature's existence is not observable.
@@ -651,11 +652,20 @@ async def build_user_detail(db_path: Path, user_id: int) -> dict[str, Any] | Non
     )
     favorites = await localdb.list_favorite_items(db_path, user_id)
     editions = await localdb.admin_user_edition_history(db_path, user_id)
+    login_history = await localdb.list_user_login_history(db_path, user_id)
 
     return {
         "user": summary,
         "profileText": user["profile_text"],
         "profileFeedbackCursor": user["profile_feedback_cursor"],
+        "loginHistory": [
+            {
+                "id": row["id"],
+                "ipAddress": row["ip_address"],
+                "loggedInAt": row["logged_in_at"],
+            }
+            for row in login_history
+        ],
         "topicWeights": [
             {
                 "topicId": row["topic_id"],

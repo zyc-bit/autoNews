@@ -1,6 +1,6 @@
 "use client";
 
-// 管理员只读监控面板（/admin）。隐藏路由：不在任何导航里出现。
+// 管理员监控与用户管理面板（/admin）。隐藏路由：不在任何导航里出现。
 //
 // 三态：
 //   404 → 本站未启用面板（.env 没配 AUTO_NEWS_ADMIN_TOKEN）
@@ -24,7 +24,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { motion, type Variants } from "framer-motion";
 import * as adminApi from "@/lib/adminApi";
-import type { AdminOverview, AdminUserDetail, AdminUserSummary } from "@/lib/adminApi";
+import type {
+  AdminOverview,
+  AdminRegistrationRequest,
+  AdminUserDetail,
+  AdminUserSummary,
+} from "@/lib/adminApi";
 import { isApiError } from "@/lib/api";
 import { buildAlerts, countBySeverity } from "@/lib/adminAlerts";
 import { ADMIN_TABS, tabFromHash, type AdminTab } from "@/lib/adminTabs";
@@ -105,7 +110,7 @@ function LoginCard({ onSuccess }: { onSuccess: () => void }) {
       </h1>
       <p className="relative mt-1.5 text-[13px] leading-relaxed text-ink-3">
         输入 <code className="font-data text-[12px]">AUTO_NEWS_ADMIN_TOKEN</code>{" "}
-        配置的口令。面板只读，不会修改任何数据。
+        配置的口令。登录后可查看运行状态并管理用户。
       </p>
       <input
         type="password"
@@ -144,8 +149,12 @@ export default function AdminPage() {
   const [gate, setGate] = useState<Gate>("loading");
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
+  const [registrationRequests, setRegistrationRequests] = useState<
+    AdminRegistrationRequest[]
+  >([]);
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [deletingUserId, setDeletingUserId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<AdminTab>("overview");
   const [refreshing, setRefreshing] = useState(false);
@@ -155,12 +164,14 @@ export default function AdminPage() {
     setError(null);
     setRefreshing(true);
     try {
-      const [overviewData, userData] = await Promise.all([
+      const [overviewData, userData, registrationData] = await Promise.all([
         adminApi.getAdminOverview(),
         adminApi.listAdminUsers(),
+        adminApi.listAdminRegistrationRequests(),
       ]);
       setOverview(overviewData);
       setUsers(userData.users);
+      setRegistrationRequests(registrationData.requests);
       setLoadedAt(new Date().toISOString());
       setGate("ready");
     } catch (cause) {
@@ -214,12 +225,43 @@ export default function AdminPage() {
     }
   }, []);
 
+  const deleteUser = useCallback(
+    async (userId: number) => {
+      setDeletingUserId(userId);
+      setError(null);
+      try {
+        await adminApi.deleteAdminUser(userId);
+        setDetail(null);
+        await load();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "删除用户失败");
+      } finally {
+        setDeletingUserId(null);
+      }
+    },
+    [load],
+  );
+
+  const reviewRegistration = useCallback(
+    async (requestId: number, decision: "approve" | "reject") => {
+      if (decision === "approve") {
+        await adminApi.approveAdminRegistrationRequest(requestId);
+      } else {
+        await adminApi.rejectAdminRegistrationRequest(requestId);
+      }
+      // 审核会同时改变用户列表和待审队列，两份数据一起重新拉取。
+      await load();
+    },
+    [load],
+  );
+
   async function logout() {
     try {
       await adminApi.adminLogout();
     } finally {
       setOverview(null);
       setUsers([]);
+      setRegistrationRequests([]);
       setDetail(null);
       setGate("locked");
     }
@@ -238,7 +280,7 @@ export default function AdminPage() {
             ← 返回首页
           </a>
           <span className="hidden font-data text-[11px] uppercase tracking-[0.2em] text-ink-3 sm:inline">
-            Ops Console · 只读
+            Ops Console · 管理
           </span>
 
           {gate === "ready" && overview ? (
@@ -354,7 +396,13 @@ export default function AdminPage() {
                 {/* 中栏：分区内容或单用户下钻 */}
                 <motion.div variants={item} className="min-w-0">
                   {detail ? (
-                    <UserDetail detail={detail} onClose={() => setDetail(null)} />
+                    <UserDetail
+                      key={detail.user?.id ?? "missing-user"}
+                      detail={detail}
+                      onClose={() => setDetail(null)}
+                      onDelete={(userId) => void deleteUser(userId)}
+                      deleting={deletingUserId === detail.user?.id}
+                    />
                   ) : (
                     <>
                       {tab === "overview" ? (
@@ -368,6 +416,7 @@ export default function AdminPage() {
                       {tab === "users" ? (
                         <UsersTab
                           users={users}
+                          registrationRequests={registrationRequests}
                           pendingRequests={overview.pendingSourceRequests}
                           totalsByStatus={{
                             sources: overview.totals.userSourcesByStatus,
@@ -375,6 +424,7 @@ export default function AdminPage() {
                             requests: overview.totals.sourceRequestsByStatus,
                           }}
                           onSelect={(id) => void openUser(id)}
+                          onReviewRegistration={reviewRegistration}
                         />
                       ) : null}
                       {tab === "sources" ? (
@@ -395,7 +445,7 @@ export default function AdminPage() {
                     </p>
                   ) : null}
                   <p className="mt-4 pb-2 text-center text-[11px] leading-relaxed text-ink-3">
-                    面板为只读视图，不会修改任何数据 · 日期均为 UTC 日历日，时刻按北京时间显示
+                    用户删除操作需二次确认且无法撤销 · 日期均为 UTC 日历日，时刻按北京时间显示
                   </p>
                 </motion.div>
 

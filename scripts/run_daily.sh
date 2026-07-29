@@ -26,8 +26,10 @@ LOG_FILE="$LOG_DIR/run-$(date +%Y-%m-%d).log"
 # 4) 运行参数：默认抓取近 24h、最多 30 条；命令行可覆盖（便于手动 dry-run 测试）
 if [ "$#" -gt 0 ]; then
   ARGS=("$@")
+  RUN_CLEANUP=0
 else
   ARGS=(run --since 24h --limit 30)
+  RUN_CLEANUP=1
 fi
 
 # 5) flock 防止与上一次尚未结束的运行重叠
@@ -37,7 +39,8 @@ if ! flock -n 9; then
   exit 0
 fi
 
-# 6) 执行（带超时，默认 12 小时，可用 AUTONEWS_TIMEOUT 覆盖）；整段输出进日志
+# 6) 执行（日报默认 12 小时，可用 AUTONEWS_TIMEOUT 覆盖；清理阶段默认 10 分钟，
+# 可用 AUTONEWS_CLEANUP_TIMEOUT 覆盖）；整段输出进日志
 AUTONEWS_BIN="$PROJECT_DIR/.venv/bin/autonews"
 if [ ! -x "$AUTONEWS_BIN" ]; then
   echo "[$(date -Is)] missing $AUTONEWS_BIN; run 'uv sync --frozen' first" >>"$LOG_FILE"
@@ -47,7 +50,26 @@ fi
   echo "[$(date -Is)] starting: $AUTONEWS_BIN ${ARGS[*]}  (cwd=$PROJECT_DIR)"
   timeout --signal=TERM --kill-after=60s \
     "${AUTONEWS_TIMEOUT:-43200}" "$AUTONEWS_BIN" "${ARGS[@]}"
-  code=$?
-  echo "[$(date -Is)] finished exit=$code"
-  exit "$code"
+  run_code=$?
+  echo "[$(date -Is)] command finished exit=$run_code"
+
+  cleanup_code=0
+  if [ "$RUN_CLEANUP" -eq 1 ]; then
+    # Cleanup is an independent daily stage. It must still run when the news
+    # command returns non-zero after a partial success (for example, a local
+    # save followed by a failed external sync).
+    echo "[$(date -Is)] starting: $AUTONEWS_BIN cleanup --retention-days 30"
+    timeout --signal=TERM --kill-after=60s \
+      "${AUTONEWS_CLEANUP_TIMEOUT:-600}" \
+      "$AUTONEWS_BIN" cleanup --retention-days 30
+    cleanup_code=$?
+    echo "[$(date -Is)] cleanup finished exit=$cleanup_code"
+  fi
+
+  final_code=$run_code
+  if [ "$final_code" -eq 0 ]; then
+    final_code=$cleanup_code
+  fi
+  echo "[$(date -Is)] finished exit=$final_code"
+  exit "$final_code"
 } >>"$LOG_FILE" 2>&1

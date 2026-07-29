@@ -8,7 +8,11 @@
 // 分桶一律画横条：类目名是中文短语，柱状图的斜标签在 300px 侧栏旁边读不动。
 
 import { useState } from "react";
-import type { AdminPendingRequest, AdminUserSummary } from "@/lib/adminApi";
+import type {
+  AdminPendingRequest,
+  AdminRegistrationRequest,
+  AdminUserSummary,
+} from "@/lib/adminApi";
 import {
   activeUsersWithin,
   activityBuckets,
@@ -44,6 +48,14 @@ const SORTS: { key: SortKey; label: string }[] = [
   { key: "subscriptions", label: "订阅量" },
 ];
 
+type RegistrationDecision = "approve" | "reject";
+
+const REGISTRATION_STATUS = {
+  pending: { label: "待审核", tone: "warning" },
+  approved: { label: "已通过", tone: "success" },
+  rejected: { label: "已拒绝", tone: "danger" },
+} as const;
+
 function sortUsers(users: AdminUserSummary[], key: SortKey): AdminUserSummary[] {
   const sorted = [...users];
   if (key === "active") {
@@ -63,11 +75,14 @@ function sortUsers(users: AdminUserSummary[], key: SortKey): AdminUserSummary[] 
 
 export default function UsersTab({
   users,
+  registrationRequests,
   pendingRequests,
   totalsByStatus,
   onSelect,
+  onReviewRegistration,
 }: {
   users: AdminUserSummary[];
+  registrationRequests: AdminRegistrationRequest[];
   pendingRequests: AdminPendingRequest[];
   /** 订阅源 / 保存检索 / 源请求 的各状态计数，来自 totals。 */
   totalsByStatus: {
@@ -76,15 +91,198 @@ export default function UsersTab({
     requests: Record<string, number>;
   };
   onSelect: (userId: number) => void;
+  onReviewRegistration: (
+    requestId: number,
+    decision: RegistrationDecision,
+  ) => Promise<void>;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>("id");
+  const [reviewing, setReviewing] = useState<{
+    id: number;
+    decision: RegistrationDecision;
+  } | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
+  const [confirmingRejectId, setConfirmingRejectId] = useState<number | null>(null);
   const sorted = sortUsers(users, sortKey);
   const coverage = profileCoverage(users);
   const active7d = activeUsersWithin(users, 24 * 7);
   const active24h = activeUsersWithin(users, 24);
+  const confirmingReject = registrationRequests.find(
+    (request) => request.id === confirmingRejectId,
+  );
+
+  async function reviewRegistration(
+    request: AdminRegistrationRequest,
+    decision: RegistrationDecision,
+  ) {
+    if (reviewing) return;
+    setConfirmingRejectId(null);
+    setReviewing({ id: request.id, decision });
+    setReviewError(null);
+    setReviewNotice(null);
+    try {
+      await onReviewRegistration(request.id, decision);
+      setReviewNotice(
+        decision === "approve"
+          ? `已通过“${request.nickname}”的申请；对方再次使用该姓名即可登录。`
+          : request.rejectionCount === 2
+            ? `已拒绝“${request.nickname}”；该 IP 已累计被拒 3 次，后续申请将不再接收。`
+            : request.rejectionCount >= 3
+              ? `已拒绝“${request.nickname}”；该 IP 此前已达拒绝上限，后续申请仍不接收。`
+            : `已拒绝“${request.nickname}”的申请。`,
+      );
+    } catch (cause) {
+      setReviewError(cause instanceof Error ? cause.message : "审核操作失败");
+    } finally {
+      setReviewing(null);
+    }
+  }
 
   return (
     <div className="space-y-4">
+      {/* 名单外姓名的注册申请：批准会创建用户，拒绝会计入该 IP 的三次上限。 */}
+      <Panel
+        className={registrationRequests.length > 0 ? "border-gold/40" : undefined}
+      >
+        <SectionTitle
+          kicker="Registration Review"
+          title="用户注册待审核"
+          aside={
+            <span className="font-data text-[11px] text-ink-3">
+              {registrationRequests.length} 条待审
+            </span>
+          }
+        />
+        {registrationRequests.length === 0 ? (
+          <p className="mt-3 text-[12px] text-ink-3">当前没有待审核的注册申请。</p>
+        ) : (
+          <TableScroll>
+            <thead>
+              <tr>
+                <Th>姓名</Th>
+                <Th>来源 IP</Th>
+                <Th>该 IP 已拒</Th>
+                <Th>提交时间</Th>
+                <Th>状态</Th>
+                <Th />
+              </tr>
+            </thead>
+            <tbody>
+              {registrationRequests.map((request) => {
+                const status = REGISTRATION_STATUS[request.status];
+                const busy = reviewing?.id === request.id;
+                const confirmingThisReject = confirmingRejectId === request.id;
+                return (
+                  <tr key={request.id}>
+                    <Td>
+                      <span className="font-medium text-ink">{request.nickname}</span>
+                    </Td>
+                    <Td>
+                      <span className="whitespace-nowrap font-data text-[11px] tabular-nums text-ink-2">
+                        {request.ipAddress}
+                      </span>
+                    </Td>
+                    <Td>
+                      <span
+                        className={`font-data text-[11px] tabular-nums ${
+                          request.rejectionCount >= 2 ? "text-danger" : "text-ink-3"
+                        }`}
+                        title="同一 IP 累计被拒 3 次后，系统不再接收新申请"
+                      >
+                        {request.rejectionCount} / 3
+                      </span>
+                    </Td>
+                    <Td>
+                      <span className="whitespace-nowrap font-data text-[11px] tabular-nums text-ink-3">
+                        {formatDateTime(request.createdAt)}
+                      </span>
+                    </Td>
+                    <Td>
+                      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                    </Td>
+                    <Td>
+                      {request.status === "pending" ? (
+                        <div className="flex min-w-max items-center justify-end gap-1.5">
+                          {confirmingThisReject ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmingRejectId(null)}
+                                className={`rounded-lg border border-line-2/60 px-2.5 py-1 text-[11px] text-ink-2 transition-colors hover:border-brand/60 ${FOCUS_RING}`}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void reviewRegistration(request, "reject")}
+                                className="rounded-lg bg-danger px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger"
+                              >
+                                确认拒绝
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void reviewRegistration(request, "approve")}
+                                disabled={reviewing !== null || confirmingReject !== undefined}
+                                className={`rounded-lg border border-success/35 bg-success/5 px-2.5 py-1 text-[11px] font-medium text-success transition-colors hover:border-success/60 hover:bg-success/10 disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`}
+                              >
+                                {busy && reviewing?.decision === "approve" ? "通过中…" : "通过"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (request.rejectionCount >= 2) {
+                                    setReviewError(null);
+                                    setReviewNotice(null);
+                                    setConfirmingRejectId(request.id);
+                                  } else {
+                                    void reviewRegistration(request, "reject");
+                                  }
+                                }}
+                                disabled={reviewing !== null || confirmingReject !== undefined}
+                                className="rounded-lg border border-danger/35 bg-danger/5 px-2.5 py-1 text-[11px] font-medium text-danger transition-colors hover:border-danger/60 hover:bg-danger/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                {busy && reviewing?.decision === "reject" ? "拒绝中…" : "拒绝"}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      ) : request.resolvedAt ? (
+                        <span className="whitespace-nowrap font-data text-[11px] text-ink-3">
+                          {formatDateTime(request.resolvedAt)}
+                        </span>
+                      ) : null}
+                    </Td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </TableScroll>
+        )}
+        <div aria-live="polite" className="mt-3 min-h-4 text-[11px] leading-relaxed">
+          {reviewError ? (
+            <p role="alert" className="text-danger">
+              审核失败：{reviewError}
+            </p>
+          ) : reviewNotice ? (
+            <p className="text-success">{reviewNotice}</p>
+          ) : confirmingReject ? (
+            <p role="alert" className="text-danger">
+              {confirmingReject.rejectionCount === 2
+                ? "再次拒绝会使该 IP 达到 3 次上限，此后系统将不再接收其注册申请。请确认操作。"
+                : "该 IP 已达拒绝上限；此申请是在封禁前进入队列，是否仍要拒绝？"}
+            </p>
+          ) : (
+            <p className="text-ink-3">
+              通过后用户需再次登录；同一 IP 累计被拒 3 次后不再接收申请。
+            </p>
+          )}
+        </div>
+      </Panel>
+
       {/* 分布 */}
       <div className="grid gap-4 xl:grid-cols-3">
         <Panel>
@@ -412,7 +610,7 @@ export default function UsersTab({
           </TableScroll>
         )}
         <p className="mt-3 text-[11px] leading-relaxed text-ink-3">
-          面板是只读的：这里只能看到请求，批准/驳回仍然走 CLI。共{" "}
+          信息源请求当前仅供查看，批准/驳回仍然走 CLI。共{" "}
           {compactNumber(users.reduce((sum, user) => sum + user.sourceRequestCount, 0))}{" "}
           条历史请求。
         </p>

@@ -4,9 +4,14 @@ import pytest
 
 from autonews.nickname_policy import (
     NICKNAME_UNAVAILABLE_MESSAGE,
+    REGISTRATION_NICKNAME_ALLOWLIST,
+    REGISTRATION_RESTRICTED_MESSAGE,
     NicknamePolicyError,
+    NicknameRegistrationError,
     ensure_nickname_allowed,
+    ensure_registration_nickname_allowed,
     is_nickname_blocked,
+    is_registration_nickname_allowed,
     nickname_phonetic_key,
 )
 
@@ -62,3 +67,28 @@ def test_unrelated_nicknames_are_allowed(nickname: str):
 def test_phonetic_key_is_compact_and_accent_insensitive():
     assert nickname_phonetic_key(" Zhang·Yǔ_常 ") == "zhangyuchang"
 
+
+@pytest.mark.parametrize("nickname", sorted(REGISTRATION_NICKNAME_ALLOWLIST))
+def test_explicit_registration_allowlist(nickname: str):
+    assert is_registration_nickname_allowed(nickname)
+    ensure_registration_nickname_allowed(nickname)
+
+
+@pytest.mark.parametrize(
+    "nickname",
+    [
+        "alice",
+        "贺泽雨",
+        "賀澤宇",
+        "hezeyu",
+        "贺 泽宇",
+        "贺泽\u200b宇",
+        " 贺泽宇 ",
+    ],
+)
+def test_registration_allowlist_is_exact(nickname: str):
+    assert not is_registration_nickname_allowed(nickname)
+    with pytest.raises(
+        NicknameRegistrationError, match=REGISTRATION_RESTRICTED_MESSAGE
+    ):
+        ensure_registration_nickname_allowed(nickname)

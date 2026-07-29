@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { isApiError } from "@/lib/api";
+import type { ApiLoginResponse } from "@/lib/api";
 
 const MAX_NICKNAME_LEN = 32;
 
@@ -17,11 +18,12 @@ export default function LoginDialog({
 }: {
   open: boolean;
   onClose: () => void;
-  onLogin: (nickname: string) => Promise<void>;
+  onLogin: (nickname: string) => Promise<ApiLoginResponse>;
 }) {
   const [nickname, setNickname] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [submittedName, setSubmittedName] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // 每次打开重置表单并聚焦输入框（等入场动画起手后再聚焦）。
@@ -30,6 +32,7 @@ export default function LoginDialog({
     setNickname("");
     setError(null);
     setSubmitting(false);
+    setSubmittedName(null);
     const t = window.setTimeout(() => inputRef.current?.focus(), 60);
     return () => window.clearTimeout(t);
   }, [open]);
@@ -46,13 +49,17 @@ export default function LoginDialog({
   const submit = async () => {
     const name = nickname.trim();
     if (name.length < 1 || name.length > MAX_NICKNAME_LEN) {
-      setError(`昵称需要 1–${MAX_NICKNAME_LEN} 个字符`);
+      setError(`姓名需要 1–${MAX_NICKNAME_LEN} 个字符`);
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      await onLogin(name);
+      const result = await onLogin(name);
+      if ("registrationRequest" in result) {
+        setSubmittedName(result.registrationRequest.nickname);
+        return;
+      }
       onClose();
     } catch (cause) {
       setError(
@@ -83,7 +90,7 @@ export default function LoginDialog({
           <motion.div
             role="dialog"
             aria-modal="true"
-            aria-label="昵称登录"
+            aria-label="姓名登录"
             initial={{ opacity: 0, scale: 0.94, y: 16 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 10 }}
@@ -97,48 +104,73 @@ export default function LoginDialog({
               <p className="font-data text-[11px] uppercase tracking-[0.3em] text-brand/80">
                 Access · Identity
               </p>
-              <h2 className="mt-2 font-display text-lg font-semibold text-ink">昵称登录</h2>
-              <p className="mt-1.5 text-xs leading-relaxed text-ink-3">
-                内网免密登录：输入昵称即可，同一昵称会找回你的收藏、反馈与个性化画像。
-              </p>
-              <form
-                className="mt-5"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void submit();
-                }}
-              >
-                <input
-                  ref={inputRef}
-                  value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
-                  maxLength={MAX_NICKNAME_LEN}
-                  placeholder="你的昵称（1–32 字）"
-                  aria-label="昵称"
-                  className="w-full rounded-card border border-line bg-surface/80 px-3 py-2 text-sm text-ink outline-none transition-colors duration-[180ms] placeholder:text-ink-3 focus:border-brand/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                />
-                {error && (
-                  <p role="alert" className="mt-2 text-xs text-danger">
-                    {error}
+              {submittedName ? (
+                <div role="status" className="mt-4">
+                  <h2 className="font-display text-lg font-semibold text-success">
+                    申请已提交，请等待管理员审核
+                  </h2>
+                  <p className="mt-2 text-xs leading-relaxed text-ink-2">
+                    “{submittedName}”已进入待审核队列。审核通过后，请再次使用该姓名登录；
+                    如当前已有登录身份，该身份不会改变。
                   </p>
-                )}
-                <div className="mt-5 flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="rounded-lg bg-surface-2 px-3.5 py-1.5 text-sm text-ink-2 transition-colors duration-[180ms] hover:bg-line hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="rounded-lg bg-brand px-4 py-1.5 text-sm font-medium text-canvas transition-all duration-[180ms] hover:bg-brand-ink hover:glow-brand disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-                  >
-                    {submitting ? "登录中…" : "登录"}
-                  </button>
+                  <div className="mt-5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      autoFocus
+                      className="rounded-lg bg-brand px-4 py-1.5 text-sm font-medium text-canvas transition-all duration-[180ms] hover:bg-brand-ink hover:glow-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                    >
+                      知道了
+                    </button>
+                  </div>
                 </div>
-              </form>
+              ) : (
+                <>
+                  <h2 className="mt-2 font-display text-lg font-semibold text-ink">姓名登录</h2>
+                  <p className="mt-1.5 text-xs leading-relaxed text-ink-3">
+                    已登记的姓名可直接登录；未登记的姓名会自动提交管理员审核。
+                    同一姓名会找回你的收藏、反馈与个性化画像。
+                  </p>
+                  <form
+                    className="mt-5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submit();
+                    }}
+                  >
+                    <input
+                      ref={inputRef}
+                      value={nickname}
+                      onChange={(e) => setNickname(e.target.value)}
+                      maxLength={MAX_NICKNAME_LEN}
+                      placeholder="输入姓名"
+                      aria-label="姓名"
+                      className="w-full rounded-card border border-line bg-surface/80 px-3 py-2 text-sm text-ink outline-none transition-colors duration-[180ms] placeholder:text-ink-3 focus:border-brand/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                    />
+                    {error && (
+                      <p role="alert" className="mt-2 text-xs text-danger">
+                        {error}
+                      </p>
+                    )}
+                    <div className="mt-5 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={onClose}
+                        className="rounded-lg bg-surface-2 px-3.5 py-1.5 text-sm text-ink-2 transition-colors duration-[180ms] hover:bg-line hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="rounded-lg bg-brand px-4 py-1.5 text-sm font-medium text-canvas transition-all duration-[180ms] hover:bg-brand-ink hover:glow-brand disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                      >
+                        {submitting ? "处理中…" : "登录 / 提交申请"}
+                      </button>
+                    </div>
+                  </form>
+                </>
+              )}
             </div>
           </motion.div>
         </motion.div>

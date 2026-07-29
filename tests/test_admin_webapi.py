@@ -149,7 +149,7 @@ async def _seed_site(settings, make_client) -> dict[str, Any]:
     )
 
     alice_client = await make_client()
-    await _login(alice_client, "alice")
+    await _login(alice_client, "贺泽宇")
     await alice_client.post(
         "/api/feedback", json={"itemId": "p1", "signal": "like", "on": True}
     )
@@ -158,14 +158,14 @@ async def _seed_site(settings, make_client) -> dict[str, Any]:
     await alice_client.post("/api/comments", json={"itemId": "p1", "body": "值得一读"})
 
     bob_client = await make_client()
-    await _login(bob_client, "bob")
+    await _login(bob_client, "马振翔")
     await bob_client.post(
         "/api/feedback", json={"itemId": "p1", "signal": "dislike", "on": True}
     )
 
-    alice = await localdb.get_user_by_nickname(db_path, "alice")
-    bob = await localdb.get_user_by_nickname(db_path, "bob")
-    carol = await localdb.create_user(db_path, "carol", token=localdb.new_user_token())
+    alice = await localdb.get_user_by_nickname(db_path, "贺泽宇")
+    bob = await localdb.get_user_by_nickname(db_path, "马振翔")
+    carol = await localdb.create_user(db_path, "周元桢", token=localdb.new_user_token())
 
     await localdb.update_user_profile(
         db_path, alice["id"], profile_text="关注 AI for Science 的进展。", cursor=2
@@ -204,9 +204,9 @@ async def _seed_site(settings, make_client) -> dict[str, Any]:
 
     return {
         "today": today,
-        "alice": alice["id"],
-        "bob": bob["id"],
-        "carol": carol["id"],
+        "贺泽宇": alice["id"],
+        "马振翔": bob["id"],
+        "周元桢": carol["id"],
         "alice_token": alice["token"],
     }
 
@@ -425,8 +425,8 @@ async def test_overview_reports_engagement_aggregates(
 
     assert len(data["recentComments"]) == 1
     comment = data["recentComments"][0]
-    assert comment["userId"] == seeded["alice"]
-    assert comment["nickname"] == "alice"
+    assert comment["userId"] == seeded["贺泽宇"]
+    assert comment["nickname"] == "贺泽宇"
     assert comment["itemId"] == "p1"
     assert comment["itemTitle"] == "标题 p1"
     assert comment["body"] == "值得一读"
@@ -435,8 +435,8 @@ async def test_overview_reports_engagement_aggregates(
 
     assert len(data["pendingSourceRequests"]) == 1
     request = data["pendingSourceRequests"][0]
-    assert request["userId"] == seeded["alice"]
-    assert request["nickname"] == "alice"
+    assert request["userId"] == seeded["贺泽宇"]
+    assert request["nickname"] == "贺泽宇"
     assert request["kind"] == "site"
     assert request["name"] == "待处理站点"
     assert request["duration"] == "long"
@@ -525,10 +525,10 @@ async def test_user_list_aggregates_activity_without_leaking_tokens(
     response = await admin_client.get("/api/admin/users")
     assert response.status_code == 200
     users = {row["nickname"]: row for row in response.json()["users"]}
-    assert list(users) == ["alice", "bob", "carol"]
+    assert list(users) == ["贺泽宇", "马振翔", "周元桢"]
 
-    alice = users["alice"]
-    assert alice["id"] == seeded["alice"]
+    alice = users["贺泽宇"]
+    assert alice["id"] == seeded["贺泽宇"]
     assert (alice["likeCount"], alice["dislikeCount"], alice["clickCount"]) == (1, 0, 1)
     assert alice["favoriteCount"] == 1
     assert alice["commentCount"] == 1
@@ -547,7 +547,7 @@ async def test_user_list_aggregates_activity_without_leaking_tokens(
         "isComplete": True,
     }
 
-    bob = users["bob"]
+    bob = users["马振翔"]
     assert (bob["likeCount"], bob["dislikeCount"], bob["clickCount"]) == (0, 1, 0)
     assert bob["feedbackCount"] == 1
     assert bob["favoriteCount"] == 0
@@ -557,7 +557,7 @@ async def test_user_list_aggregates_activity_without_leaking_tokens(
     assert bob["latestEdition"] is None
 
     # 从未互动的用户：lastActiveAt 归一为 null 而不是空串
-    carol = users["carol"]
+    carol = users["周元桢"]
     assert carol["lastActiveAt"] is None
     assert carol["lastActiveAgeHours"] is None
     assert carol["hasProfile"] is False
@@ -573,12 +573,12 @@ async def test_user_detail_drills_down_into_one_user(
 ):
     seeded = await _seed_site(settings, make_client)
 
-    response = await admin_client.get(f"/api/admin/users/{seeded['alice']}")
+    response = await admin_client.get(f"/api/admin/users/{seeded['贺泽宇']}")
     assert response.status_code == 200
     data = response.json()
 
-    assert data["user"]["id"] == seeded["alice"]
-    assert data["user"]["nickname"] == "alice"
+    assert data["user"]["id"] == seeded["贺泽宇"]
+    assert data["user"]["nickname"] == "贺泽宇"
     assert data["profileText"] == "关注 AI for Science 的进展。"
     assert data["profileFeedbackCursor"] == 2
 
@@ -627,7 +627,7 @@ async def test_user_detail_drills_down_into_one_user(
 async def test_user_detail_404_for_unknown_id(admin_client, settings, make_client):
     seeded = await _seed_site(settings, make_client)
 
-    response = await admin_client.get(f"/api/admin/users/{seeded['carol'] + 100}")
+    response = await admin_client.get(f"/api/admin/users/{seeded['周元桢'] + 100}")
 
     assert response.status_code == 404
     assert response.json() == {"detail": "user not found"}

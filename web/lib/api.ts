@@ -59,6 +59,18 @@ export type ApiUser = { id: string; nickname: string; createdAt: string };
 export type ApiUserStats = { feedbackCount: number; favoriteCount: number };
 export type ApiMeResponse = { user: ApiUser; stats: ApiUserStats };
 
+/** 名单外姓名提交后返回的待审核申请；此时不会创建登录会话。 */
+export type ApiRegistrationRequest = {
+  id: number;
+  nickname: string;
+  status: "pending";
+  createdAt: string;
+};
+
+export type ApiLoginResponse =
+  | ApiMeResponse
+  | { registrationRequest: ApiRegistrationRequest };
+
 export type ApiBriefLatest = {
   reportDate: string | null;
   runId: string;
@@ -208,8 +220,11 @@ export type ApiInterestSubscription = {
 
 // ---------- 端点 ----------
 
-/** 昵称登录（同昵称幂等；服务端种下 HttpOnly cookie）。 */
-export function login(nickname: string): Promise<ApiMeResponse> {
+/**
+ * 昵称登录：已有用户/白名单姓名返回身份并种下 cookie；名单外姓名返回待审核申请，
+ * 不会创建登录会话。
+ */
+export function login(nickname: string): Promise<ApiLoginResponse> {
   return request("POST", "/api/users", { nickname });
 }
 

@@ -15,7 +15,9 @@ import logging
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -25,7 +27,7 @@ from weakref import WeakKeyDictionary
 import aiosqlite
 import orjson
 
-from autonews.exceptions import LocalDbError
+from autonews.exceptions import LocalDbError, StaleContentError
 from autonews.models import CandidateItem, NewsRun
 from autonews.nickname_policy import ensure_nickname_allowed
 from autonews.storage import PRIVATE_METADATA_KEYS, report_date
@@ -33,6 +35,10 @@ from autonews.storage import PRIVATE_METADATA_KEYS, report_date
 logger = logging.getLogger(__name__)
 
 _FEEDBACK_SIGNAL_VALUES = {"like": 1.0, "click": 0.3, "dislike": -1.0}
+FEEDBACK_EMA_LAMBDA = 0.2
+DEFAULT_CONTENT_RETENTION_DAYS = 30
+MAX_REGISTRATION_REJECTIONS_PER_IP = 3
+REDACTED_REGISTRATION_NICKNAME = "[redacted]"
 
 _INIT_LOCKS_BY_LOOP: WeakKeyDictionary[object, dict[Path, asyncio.Lock]] = (
     WeakKeyDictionary()
@@ -73,7 +79,8 @@ CREATE TABLE IF NOT EXISTS items (
     reasons_json TEXT,
     risk_flags_json TEXT,
     analysis_confidence REAL,
-    explore INTEGER NOT NULL DEFAULT 0
+    explore INTEGER NOT NULL DEFAULT 0,
+    last_seen_date TEXT
 );
 CREATE TABLE IF NOT EXISTS edition_items (
     report_date TEXT NOT NULL,
@@ -94,6 +101,31 @@ CREATE TABLE IF NOT EXISTS users (
     profile_feedback_cursor INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_login_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    ip_address TEXT NOT NULL,
+    logged_in_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS user_login_history_user_idx
+    ON user_login_history (user_id, logged_in_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS user_registration_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nickname TEXT NOT NULL,
+    ip_address TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'approved', 'rejected')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    user_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS user_registration_requests_pending_nickname_idx
+    ON user_registration_requests (nickname)
+    WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS user_registration_requests_status_created_idx
+    ON user_registration_requests (status, created_at, id);
+CREATE INDEX IF NOT EXISTS user_registration_requests_ip_status_idx
+    ON user_registration_requests (ip_address, status);
 CREATE TABLE IF NOT EXISTS feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -277,6 +309,15 @@ def _json_loads_list(value: str | None) -> list[Any]:
     return parsed if isinstance(parsed, list) else []
 
 
+def normalize_registration_ip_address(value: str) -> str:
+    """Canonicalize an application peer IP, including IPv4-mapped IPv6."""
+
+    parsed = ip_address(value)
+    if isinstance(parsed, IPv6Address) and parsed.ipv4_mapped is not None:
+        return str(parsed.ipv4_mapped)
+    return str(parsed)
+
+
 def canonicalize_source_url(value: str) -> str:
     """Return a stable identity URL for one user-provided source.
 
@@ -367,6 +408,38 @@ async def _init_web_db_locked(db_path: Path) -> None:
         for column in ("image_url", "image_alt", "image_source"):
             if column not in item_columns:
                 await db.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
+        if "last_seen_date" not in item_columns:
+            await db.execute("ALTER TABLE items ADD COLUMN last_seen_date TEXT")
+
+        # Existing databases predate the explicit retention clock. Recover the
+        # most recent day on which each item appeared in either the public or a
+        # personal edition. Legacy orphans remain NULL until the cleanup CLI
+        # merges the pipeline database's independent ``last_seen`` evidence;
+        # published_at is not used for rows that have any edition membership.
+        await db.execute(
+            """
+            UPDATE items
+            SET last_seen_date = (
+                SELECT MAX(seen.report_date)
+                FROM (
+                    SELECT report_date
+                    FROM edition_items
+                    WHERE item_id = items.id
+                    UNION ALL
+                    SELECT report_date
+                    FROM user_edition_items
+                    WHERE item_id = items.id
+                ) AS seen
+            )
+            WHERE last_seen_date IS NULL OR last_seen_date = ''
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS items_last_seen_date_idx
+            ON items (last_seen_date)
+            """
+        )
 
         cursor = await db.execute("PRAGMA table_info(comments)")
         columns = {row["name"] for row in await cursor.fetchall()}
@@ -721,11 +794,16 @@ async def replace_edition(
             values = [item_row.get(column) for column in item_columns]
             await db.execute(
                 f"""
-                INSERT INTO items ({", ".join(item_columns)})
-                VALUES ({placeholders})
-                ON CONFLICT(id) DO UPDATE SET {update_clause}
+                INSERT INTO items ({", ".join(item_columns)}, last_seen_date)
+                VALUES ({placeholders}, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    {update_clause},
+                    last_seen_date = MAX(
+                        COALESCE(items.last_seen_date, ''),
+                        excluded.last_seen_date
+                    )
                 """,
-                values,
+                [*values, report_date],
             )
             await db.execute(
                 "INSERT INTO edition_items (report_date, item_id, rank) VALUES (?, ?, ?)",
@@ -991,8 +1069,25 @@ async def item_stats(
 # ---------------------------------------------------------------------------
 
 
+class RegistrationRequestLimitReached(RuntimeError):
+    """Raised when an IP address has exhausted its application allowance."""
+
+
+class RegistrationRequestAlreadyResolved(RuntimeError):
+    """Raised when an administrator reviews a non-pending application."""
+
+
+class RegistrationRequestUserExists(RuntimeError):
+    """Raised when an account appeared while an application was submitted."""
+
+
 async def create_user(db_path: Path, nickname: str, *, token: str) -> dict[str, Any]:
-    """Insert an allowed user; reject reserved or duplicate nicknames."""
+    """Insert a non-reserved user; reject reserved or duplicate nicknames.
+
+    The HTTP registration route applies the separate exact-name allowlist.
+    Keeping that admission rule out of this storage primitive lets migrations
+    and tests construct historical users, which must remain able to log in.
+    """
 
     ensure_nickname_allowed(nickname)
     await init_web_db(db_path)
@@ -1010,6 +1105,59 @@ async def create_user(db_path: Path, nickname: str, *, token: str) -> dict[str, 
         "token": token,
         "created_at": created_at,
     }
+
+
+async def create_or_get_user(
+    db_path: Path, nickname: str, *, token: str
+) -> dict[str, Any]:
+    """Atomically return an existing user or create it with ``token``.
+
+    This is the HTTP self-registration primitive. It prevents concurrent first
+    requests for an allowlisted nickname from turning the losing insert into a
+    500 response. If an older pending request exists because the allowlist was
+    changed, allowlist admission resolves that request at the same time.
+    """
+
+    ensure_nickname_allowed(nickname)
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT * FROM users WHERE nickname = ?", (nickname,)
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                await db.commit()
+                return _decode_user_row(row)
+
+            created_at = _utc_now()
+            cursor = await db.execute(
+                "INSERT INTO users (nickname, token, created_at) VALUES (?, ?, ?)",
+                (nickname, token, created_at),
+            )
+            user_id = int(cursor.lastrowid)
+            await db.execute(
+                """
+                UPDATE user_registration_requests
+                SET status = 'approved', resolved_at = ?, user_id = ?
+                WHERE nickname = ? AND status = 'pending'
+                """,
+                (created_at, user_id, nickname),
+            )
+            await db.commit()
+            return {
+                "id": user_id,
+                "nickname": nickname,
+                "token": token,
+                "profile_text": None,
+                "profile_updated_at": None,
+                "profile_feedback_cursor": 0,
+                "created_at": created_at,
+            }
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 def _decode_user_row(row: aiosqlite.Row) -> dict[str, Any]:
@@ -1037,6 +1185,457 @@ async def list_users(db_path: Path) -> list[dict[str, Any]]:
         cursor = await db.execute("SELECT * FROM users ORDER BY id ASC")
         rows = await cursor.fetchall()
     return [_decode_user_row(row) for row in rows]
+
+
+_REGISTRATION_REQUEST_COLUMNS = """
+    id, nickname, ip_address, status, created_at, resolved_at, user_id
+"""
+
+
+def _decode_registration_request_row(
+    row: aiosqlite.Row, *, rejection_count: int | None = None
+) -> dict[str, Any]:
+    request = dict(row)
+    if rejection_count is not None:
+        request["rejection_count"] = rejection_count
+    elif "rejection_count" in request:
+        request["rejection_count"] = int(request["rejection_count"])
+    return request
+
+
+async def submit_registration_request(
+    db_path: Path,
+    nickname: str,
+    *,
+    ip_address: str,
+    max_rejections: int = MAX_REGISTRATION_REJECTIONS_PER_IP,
+) -> dict[str, Any]:
+    """Create or return the pending application for ``nickname``.
+
+    Only one pending row may exist for a nickname. Repeated submissions return
+    that row without changing its original source IP or creation time. The IP
+    rejection count and insert are protected by one immediate transaction, so
+    concurrent requests cannot slip past the rejection ceiling.
+    """
+
+    ensure_nickname_allowed(nickname)
+    ip_address = normalize_registration_ip_address(ip_address)
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            # Close the small race between the route's account lookup and this
+            # write. The caller can re-fetch the user and continue as a login.
+            cursor = await db.execute(
+                "SELECT 1 FROM users WHERE nickname = ?", (nickname,)
+            )
+            if await cursor.fetchone() is not None:
+                raise RegistrationRequestUserExists(nickname)
+
+            cursor = await db.execute(
+                f"""
+                SELECT {_REGISTRATION_REQUEST_COLUMNS}
+                FROM user_registration_requests
+                WHERE nickname = ? AND status = 'pending'
+                """,
+                (nickname,),
+            )
+            existing = await cursor.fetchone()
+
+            cursor = await db.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM user_registration_requests
+                WHERE ip_address = ? AND status = 'rejected'
+                """,
+                (ip_address,),
+            )
+            rejection_count = int((await cursor.fetchone())["n"])
+            if existing is not None and existing["ip_address"] == ip_address:
+                await db.commit()
+                return _decode_registration_request_row(
+                    existing, rejection_count=rejection_count
+                )
+            if rejection_count >= max_rejections:
+                raise RegistrationRequestLimitReached(
+                    f"IP address has {rejection_count} rejected applications"
+                )
+            if existing is not None:
+                # A nickname has one global pending application. Do not reveal
+                # or replace its original IP when another allowed peer retries
+                # the same name.
+                cursor = await db.execute(
+                    """
+                    SELECT COUNT(*) AS n
+                    FROM user_registration_requests
+                    WHERE ip_address = ? AND status = 'rejected'
+                    """,
+                    (existing["ip_address"],),
+                )
+                existing_rejections = int((await cursor.fetchone())["n"])
+                await db.commit()
+                return _decode_registration_request_row(
+                    existing, rejection_count=existing_rejections
+                )
+
+            created_at = _utc_now()
+            cursor = await db.execute(
+                """
+                INSERT INTO user_registration_requests
+                    (nickname, ip_address, status, created_at)
+                VALUES (?, ?, 'pending', ?)
+                """,
+                (nickname, ip_address, created_at),
+            )
+            request_id = int(cursor.lastrowid)
+            await db.commit()
+            return {
+                "id": request_id,
+                "nickname": nickname,
+                "ip_address": ip_address,
+                "status": "pending",
+                "created_at": created_at,
+                "resolved_at": None,
+                "user_id": None,
+                "rejection_count": rejection_count,
+            }
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def list_pending_registration_requests(
+    db_path: Path,
+) -> list[dict[str, Any]]:
+    """Return the administrator's pending registration queue, oldest first."""
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT rr.id, rr.nickname, rr.ip_address, rr.status,
+                   rr.created_at, rr.resolved_at, rr.user_id,
+                   (
+                       SELECT COUNT(*)
+                       FROM user_registration_requests rejected
+                       WHERE rejected.ip_address = rr.ip_address
+                         AND rejected.status = 'rejected'
+                   ) AS rejection_count
+            FROM user_registration_requests rr
+            WHERE rr.status = 'pending'
+            ORDER BY rr.created_at ASC, rr.id ASC
+            """
+        )
+        rows = await cursor.fetchall()
+    return [_decode_registration_request_row(row) for row in rows]
+
+
+async def _resolve_registration_request(
+    db_path: Path,
+    request_id: int,
+    *,
+    decision: str,
+    token: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a pending request atomically, optionally creating its user."""
+
+    if decision not in {"approved", "rejected"}:
+        raise ValueError("decision must be approved or rejected")
+    if decision == "approved" and not token:
+        raise ValueError("an approval requires a user token")
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                f"""
+                SELECT {_REGISTRATION_REQUEST_COLUMNS}
+                FROM user_registration_requests
+                WHERE id = ?
+                """,
+                (request_id,),
+            )
+            request = await cursor.fetchone()
+            if request is None:
+                await db.rollback()
+                return None
+            if request["status"] != "pending":
+                raise RegistrationRequestAlreadyResolved(
+                    f"registration request {request_id} is {request['status']}"
+                )
+
+            resolved_at = _utc_now()
+            user_id: int | None = None
+            if decision == "approved":
+                nickname = str(request["nickname"])
+                ensure_nickname_allowed(nickname)
+                cursor = await db.execute(
+                    "SELECT id FROM users WHERE nickname = ?", (nickname,)
+                )
+                user = await cursor.fetchone()
+                if user is None:
+                    cursor = await db.execute(
+                        """
+                        INSERT INTO users (nickname, token, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (nickname, token, resolved_at),
+                    )
+                    user_id = int(cursor.lastrowid)
+                else:
+                    user_id = int(user["id"])
+
+            cursor = await db.execute(
+                """
+                UPDATE user_registration_requests
+                SET nickname = CASE
+                        WHEN ? = 'rejected' THEN ?
+                        ELSE nickname
+                    END,
+                    status = ?, resolved_at = ?, user_id = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (
+                    decision,
+                    REDACTED_REGISTRATION_NICKNAME,
+                    decision,
+                    resolved_at,
+                    user_id,
+                    request_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RegistrationRequestAlreadyResolved(
+                    f"registration request {request_id} changed during review"
+                )
+
+            cursor = await db.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM user_registration_requests
+                WHERE ip_address = ? AND status = 'rejected'
+                """,
+                (request["ip_address"],),
+            )
+            rejection_count = int((await cursor.fetchone())["n"])
+            cursor = await db.execute(
+                f"""
+                SELECT {_REGISTRATION_REQUEST_COLUMNS}
+                FROM user_registration_requests
+                WHERE id = ?
+                """,
+                (request_id,),
+            )
+            resolved = await cursor.fetchone()
+            await db.commit()
+            result = _decode_registration_request_row(
+                resolved, rejection_count=rejection_count
+            )
+            # The admin just acted on this nickname and may show it in a toast,
+            # but the durable rejected row keeps only the IP ledger required by
+            # the rejection ceiling.
+            if decision == "rejected":
+                result["nickname"] = request["nickname"]
+            return result
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def approve_registration_request(
+    db_path: Path, request_id: int, *, token: str
+) -> dict[str, Any] | None:
+    """Approve one pending request and create/link its account atomically."""
+
+    return await _resolve_registration_request(
+        db_path, request_id, decision="approved", token=token
+    )
+
+
+async def reject_registration_request(
+    db_path: Path, request_id: int
+) -> dict[str, Any] | None:
+    """Reject one pending request and increment its source IP's durable count."""
+
+    return await _resolve_registration_request(
+        db_path, request_id, decision="rejected"
+    )
+
+
+async def record_user_login(
+    db_path: Path, user_id: int, *, ip_address: str
+) -> dict[str, Any] | None:
+    """Append one successful nickname login event.
+
+    Login history is intentionally event-based rather than aggregated by IP:
+    operators can see every login in chronological context, including repeated
+    use of the same address.  The conditional ``INSERT ... SELECT`` avoids an
+    orphan if an administrator deleted the user immediately before this write.
+    """
+
+    logged_in_at = _utc_now()
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            INSERT INTO user_login_history (user_id, ip_address, logged_in_at)
+            SELECT id, ?, ? FROM users WHERE id = ?
+            """,
+            (ip_address, logged_in_at, user_id),
+        )
+        await db.commit()
+        login_id = cursor.lastrowid if cursor.rowcount == 1 else None
+    if login_id is None:
+        return None
+    return {
+        "id": login_id,
+        "user_id": user_id,
+        "ip_address": ip_address,
+        "logged_in_at": logged_in_at,
+    }
+
+
+async def list_user_login_history(
+    db_path: Path, user_id: int
+) -> list[dict[str, Any]]:
+    """Return every login event for one user, newest first."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT id, user_id, ip_address, logged_in_at
+            FROM user_login_history
+            WHERE user_id = ?
+            ORDER BY logged_in_at DESC, id DESC
+            """,
+            (user_id,),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def delete_user(db_path: Path, user_id: int) -> bool:
+    """Atomically erase one user and all rows owned by that user.
+
+    The historical schema does not declare foreign keys, so every dependent
+    table is handled explicitly.  Cross-user replies are retained as the other
+    author's data but detached from a deleted parent; notifications pointing
+    at comments written by the deleted user are removed before those comments.
+    Canonical sources are global: only source rows that became unreferenced as
+    a result of this deletion are removed.
+    """
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        # Make deletion of credentials and IP addresses overwrite SQLite cells
+        # where supported.  The WAL is not checkpointed here because active web
+        # readers may hold snapshots; normal checkpointing will reclaim it.
+        await db.execute("PRAGMA secure_delete=ON")
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT nickname FROM users WHERE id = ?", (user_id,)
+            )
+            user = await cursor.fetchone()
+            if user is None:
+                await db.rollback()
+                return False
+
+            await db.execute(
+                """
+                CREATE TEMP TABLE deleted_user_source_ids (
+                    source_id INTEGER PRIMARY KEY
+                ) WITHOUT ROWID
+                """
+            )
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO deleted_user_source_ids (source_id)
+                SELECT source_id FROM user_sources
+                WHERE user_id = ? AND source_id IS NOT NULL
+                """,
+                (user_id,),
+            )
+
+            # comment_id identifies the notification actor's comment.  Also
+            # match the denormalized actor nickname to scrub any legacy orphan.
+            await db.execute(
+                """
+                DELETE FROM notifications
+                WHERE user_id = ?
+                   OR comment_id IN (
+                       SELECT id FROM comments WHERE user_id = ?
+                   )
+                   OR actor_nickname = ?
+                """,
+                (user_id, user_id, user["nickname"]),
+            )
+            await db.execute(
+                """
+                UPDATE comments
+                SET parent_id = NULL
+                WHERE user_id != ?
+                  AND parent_id IN (
+                      SELECT id FROM comments WHERE user_id = ?
+                  )
+                """,
+                (user_id, user_id),
+            )
+
+            for table in (
+                "feedback",
+                "favorites",
+                "comments",
+                "user_topic_weights",
+                "source_requests",
+                "user_sources",
+                "user_interest_subscriptions",
+                "user_edition_items",
+                "user_editions",
+                "user_login_history",
+            ):
+                await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+
+            # Approved applications contain the account's nickname and source
+            # IP, so they are part of the user's erasable data. Rejected rows
+            # must retain their IP/status for the abuse-prevention limit, but
+            # no longer need the deleted user's nickname.
+            await db.execute(
+                """
+                DELETE FROM user_registration_requests
+                WHERE user_id = ? AND status = 'approved'
+                """,
+                (user_id,),
+            )
+            await db.execute(
+                """
+                UPDATE user_registration_requests
+                SET nickname = '[deleted]'
+                WHERE status = 'rejected' AND nickname = ?
+                """,
+                (user["nickname"],),
+            )
+
+            # Preserve shared canonical sources, but do not retain a deleted
+            # user's private URL/name when no surviving subscription uses it.
+            await db.execute(
+                """
+                DELETE FROM canonical_sources
+                WHERE id IN (SELECT source_id FROM deleted_user_source_ids)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM user_sources us
+                      WHERE us.source_id = canonical_sources.id
+                  )
+                """
+            )
+            cursor = await db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            if cursor.rowcount != 1:
+                raise sqlite3.IntegrityError("user changed during deletion")
+            await db.commit()
+            return True
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 async def user_stats(db_path: Path, user_id: int) -> dict[str, int]:
@@ -1086,12 +1685,31 @@ async def update_user_profile(
 # ---------------------------------------------------------------------------
 
 
+async def _require_item_in_write_transaction(
+    db: aiosqlite.Connection,
+    item_id: str,
+) -> None:
+    """Recheck an item after taking the write lock used by interaction APIs."""
+
+    cursor = await db.execute("SELECT 1 FROM items WHERE id = ?", (item_id,))
+    if await cursor.fetchone() is None:
+        raise StaleContentError("item no longer exists")
+
+
 async def add_feedback(
-    db_path: Path, user_id: int, item_id: str, signal: str
+    db_path: Path,
+    user_id: int,
+    item_id: str,
+    signal: str,
+    *,
+    require_item: bool = False,
 ) -> bool:
     """Insert one feedback row; False when it already existed (idempotent)."""
 
     async with _connect(db_path) as db:
+        if require_item:
+            await db.execute("BEGIN IMMEDIATE")
+            await _require_item_in_write_transaction(db, item_id)
         cursor = await db.execute(
             """
             INSERT OR IGNORE INTO feedback (user_id, item_id, signal, created_at)
@@ -1124,6 +1742,7 @@ async def set_user_feedback(
     signal: str,
     *,
     on: bool,
+    require_item: bool = False,
 ) -> list[str]:
     """Atomically set one like/dislike and return the user's current signals.
 
@@ -1137,6 +1756,8 @@ async def set_user_feedback(
     opposite = "dislike" if signal == "like" else "like"
     async with _connect(db_path) as db:
         await db.execute("BEGIN IMMEDIATE")
+        if require_item:
+            await _require_item_in_write_transaction(db, item_id)
         await db.execute(
             "DELETE FROM feedback WHERE user_id = ? AND item_id = ? AND signal = ?",
             (user_id, item_id, opposite),
@@ -1314,44 +1935,57 @@ async def rebuild_user_topic_weights(
         # this lock, an older rebuild could finish after a newer tab's update
         # and overwrite the profile with stale history.
         await db.execute("BEGIN IMMEDIATE")
-        cursor = await db.execute(
-            """
-            SELECT f.signal, i.topic_ids_json
-            FROM feedback f
-            LEFT JOIN items i ON i.id = f.item_id
-            WHERE f.user_id = ?
-            ORDER BY f.id ASC
-            """,
-            (user_id,),
+        await _rebuild_user_topic_weights_in_connection(
+            db, user_id, ema_lambda=ema_lambda
         )
-        rows = await cursor.fetchall()
-        weights: dict[str, tuple[float, int]] = {}
-        for row in rows:
-            signal_value = _FEEDBACK_SIGNAL_VALUES.get(row["signal"])
-            if signal_value is None:
-                continue
-            topic_ids = _json_loads_list(row["topic_ids_json"])
-            for raw_topic_id in topic_ids:
-                topic_id = str(raw_topic_id).strip()
-                if not topic_id:
-                    continue
-                previous, count = weights.get(topic_id, (0.0, 0))
-                weights[topic_id] = (
-                    (1 - ema_lambda) * previous + ema_lambda * signal_value,
-                    count + 1,
-                )
-        await db.execute("DELETE FROM user_topic_weights WHERE user_id = ?", (user_id,))
-        now = _utc_now()
-        for topic_id, (weight, count) in weights.items():
-            await db.execute(
-                """
-                INSERT INTO user_topic_weights
-                    (user_id, topic_id, weight, n, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (user_id, topic_id, weight, count, now),
-            )
         await db.commit()
+
+
+async def _rebuild_user_topic_weights_in_connection(
+    db: aiosqlite.Connection,
+    user_id: int,
+    *,
+    ema_lambda: float,
+) -> None:
+    """Replay one user's surviving feedback inside the caller's transaction."""
+
+    cursor = await db.execute(
+        """
+        SELECT f.signal, i.topic_ids_json
+        FROM feedback f
+        LEFT JOIN items i ON i.id = f.item_id
+        WHERE f.user_id = ?
+        ORDER BY f.id ASC
+        """,
+        (user_id,),
+    )
+    rows = await cursor.fetchall()
+    weights: dict[str, tuple[float, int]] = {}
+    for row in rows:
+        signal_value = _FEEDBACK_SIGNAL_VALUES.get(row["signal"])
+        if signal_value is None:
+            continue
+        topic_ids = _json_loads_list(row["topic_ids_json"])
+        for raw_topic_id in topic_ids:
+            topic_id = str(raw_topic_id).strip()
+            if not topic_id:
+                continue
+            previous, count = weights.get(topic_id, (0.0, 0))
+            weights[topic_id] = (
+                (1 - ema_lambda) * previous + ema_lambda * signal_value,
+                count + 1,
+            )
+    await db.execute("DELETE FROM user_topic_weights WHERE user_id = ?", (user_id,))
+    now = _utc_now()
+    for topic_id, (weight, count) in weights.items():
+        await db.execute(
+            """
+            INSERT INTO user_topic_weights
+                (user_id, topic_id, weight, n, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, topic_id, weight, count, now),
+        )
 
 
 async def list_users_pending_profile(
@@ -1383,11 +2017,19 @@ async def list_users_pending_profile(
 
 
 async def set_favorite(
-    db_path: Path, user_id: int, item_id: str, *, on: bool
+    db_path: Path,
+    user_id: int,
+    item_id: str,
+    *,
+    on: bool,
+    require_item: bool = False,
 ) -> bool:
     """Set or clear a favorite; returns the resulting is_favorite state."""
 
     async with _connect(db_path) as db:
+        if require_item:
+            await db.execute("BEGIN IMMEDIATE")
+            await _require_item_in_write_transaction(db, item_id)
         if on:
             await db.execute(
                 """
@@ -1458,9 +2100,13 @@ async def add_comment(
     body: str,
     *,
     parent_id: int | None = None,
+    require_item: bool = False,
 ) -> dict[str, Any]:
     created_at = _utc_now()
     async with _connect(db_path) as db:
+        if require_item:
+            await db.execute("BEGIN IMMEDIATE")
+            await _require_item_in_write_transaction(db, item_id)
         cursor = await db.execute(
             """
             INSERT INTO comments (user_id, item_id, parent_id, body, created_at)
@@ -1523,11 +2169,15 @@ async def add_notification(
     comment_id: int,
     actor_nickname: str,
     excerpt: str,
+    require_item: bool = False,
 ) -> dict[str, Any]:
     """给 user_id 写入一条通知并返回该行。"""
 
     created_at = _utc_now()
     async with _connect(db_path) as db:
+        if require_item:
+            await db.execute("BEGIN IMMEDIATE")
+            await _require_item_in_write_transaction(db, item_id)
         cursor = await db.execute(
             """
             INSERT INTO notifications
@@ -2234,8 +2884,8 @@ async def replace_user_edition_items(
             values = [item_row.get(column) for column in item_columns]
             await db.execute(
                 f"""
-                INSERT INTO items ({", ".join(item_columns)})
-                VALUES ({placeholders})
+                INSERT INTO items ({", ".join(item_columns)}, last_seen_date)
+                VALUES ({placeholders}, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     image_url = COALESCE(items.image_url, excluded.image_url),
                     image_alt = CASE
@@ -2251,9 +2901,13 @@ async def replace_user_edition_items(
                         WHEN items.image_url = excluded.image_url
                             THEN COALESCE(items.image_source, excluded.image_source)
                         ELSE items.image_source
-                    END
+                    END,
+                    last_seen_date = MAX(
+                        COALESCE(items.last_seen_date, ''),
+                        excluded.last_seen_date
+                    )
                 """,
-                values,
+                [*values, report_date],
             )
             await db.execute(
                 """
@@ -2503,10 +3157,420 @@ async def is_complete_user_edition(
 
 
 # ---------------------------------------------------------------------------
-# Admin dashboard (read-only aggregates)
+# Content retention
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ContentCleanupResult:
+    """Counts from one atomic stale-content cleanup pass."""
+
+    cutoff_date: date
+    deleted_item_ids: tuple[str, ...] = ()
+    items_deleted: int = 0
+    edition_items_deleted: int = 0
+    user_edition_items_deleted: int = 0
+    feedback_deleted: int = 0
+    favorites_deleted: int = 0
+    comments_deleted: int = 0
+    notifications_deleted: int = 0
+    user_editions_updated: int = 0
+    runs_scrubbed: int = 0
+    runs_deleted: int = 0
+
+    @property
+    def related_rows_deleted(self) -> int:
+        return (
+            self.edition_items_deleted
+            + self.user_edition_items_deleted
+            + self.feedback_deleted
+            + self.favorites_deleted
+            + self.comments_deleted
+            + self.notifications_deleted
+        )
+
+
+def _retention_reference_date(value: date | datetime | None) -> date:
+    if value is None:
+        return datetime.now(UTC).date()
+    if isinstance(value, datetime):
+        aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return aware.astimezone(UTC).date()
+    return value
+
+
+async def cleanup_stale_content(
+    db_path: Path,
+    *,
+    retention_days: int = DEFAULT_CONTENT_RETENTION_DAYS,
+    as_of: date | datetime | None = None,
+) -> ContentCleanupResult:
+    """Delete old items that nobody currently likes or has favorited.
+
+    Age is measured from ``items.last_seen_date``, which is advanced whenever
+    an item is written into a public or personal edition. The comparison is
+    deliberately strict: with a 30-day retention window, an item last seen
+    exactly 30 UTC calendar days ago remains until the next daily pass.
+
+    Candidate selection and every dependent-row deletion share one
+    ``BEGIN IMMEDIATE`` transaction. This matters because the schema predates
+    foreign-key cascades and the web service may be writing interactions at
+    the same time. Clicks, dislikes, comments, and notifications do not protect
+    an item; they are deleted with it. Derived topic weights are replayed from
+    the surviving feedback before the transaction commits.
+    """
+
+    if retention_days < 1:
+        raise ValueError("retention_days must be at least 1")
+    cutoff_date = _retention_reference_date(as_of) - timedelta(days=retention_days)
+
+    try:
+        await init_web_db(db_path)
+        async with _connect(db_path) as db:
+            # Overwrite deleted cells where SQLite supports it; the following
+            # checkpoint is best-effort because readers may still hold WAL
+            # snapshots.
+            await db.execute("PRAGMA secure_delete=ON")
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute(
+                    """
+                    CREATE TEMP TABLE retention_candidates (
+                        item_id TEXT PRIMARY KEY
+                    ) WITHOUT ROWID
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT INTO retention_candidates (item_id)
+                    SELECT i.id
+                    FROM items i
+                    WHERE COALESCE(
+                              i.last_seen_date,
+                              CASE WHEN NOT EXISTS (
+                                  SELECT 1 FROM edition_items e
+                                  WHERE e.item_id = i.id
+                              )
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM user_edition_items ue
+                                  WHERE ue.item_id = i.id
+                              )
+                              THEN substr(i.published_at, 1, 10)
+                              END
+                          ) < ?
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM feedback f
+                          WHERE f.item_id = i.id AND f.signal = 'like'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM favorites fav
+                          WHERE fav.item_id = i.id
+                      )
+                    """,
+                    (cutoff_date.isoformat(),),
+                )
+                cursor = await db.execute(
+                    "SELECT COUNT(*) AS n FROM retention_candidates"
+                )
+                candidate_row = await cursor.fetchone()
+                items_deleted = int(candidate_row["n"]) if candidate_row else 0
+
+                cursor = await db.execute(
+                    """
+                    SELECT item_id FROM retention_candidates ORDER BY item_id
+                    """
+                )
+                deleted_item_ids = tuple(
+                    str(row["item_id"]) for row in await cursor.fetchall()
+                )
+
+                # ``runs`` is a materialized report snapshot and contains the
+                # full article text in summary_markdown. Keep its identity row
+                # (personal-edition base_run_id uses it), but scrub the payload
+                # once the dated snapshot itself is outside retention.
+                cursor = await db.execute(
+                    """
+                    UPDATE runs
+                    SET summary_markdown = NULL,
+                        brief_zh = NULL,
+                        metadata_json = '{}'
+                    WHERE report_date < ?
+                      AND (
+                          COALESCE(summary_markdown, '') <> ''
+                          OR COALESCE(brief_zh, '') <> ''
+                          OR COALESCE(metadata_json, '{}') NOT IN ('', '{}')
+                      )
+                    """,
+                    (cutoff_date.isoformat(),),
+                )
+                runs_scrubbed = max(0, cursor.rowcount)
+
+                async def delete_unreferenced_old_runs() -> int:
+                    cursor = await db.execute(
+                        """
+                        DELETE FROM runs
+                        WHERE report_date < ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM edition_items e
+                              WHERE e.report_date = runs.report_date
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM user_edition_items ue
+                              WHERE ue.report_date = runs.report_date
+                          )
+                        """,
+                        (cutoff_date.isoformat(),),
+                    )
+                    return max(0, cursor.rowcount)
+
+                if items_deleted == 0:
+                    runs_deleted = await delete_unreferenced_old_runs()
+                    await db.commit()
+                    try:
+                        await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error:
+                        logger.debug("retention WAL checkpoint deferred", exc_info=True)
+                    return ContentCleanupResult(
+                        cutoff_date=cutoff_date,
+                        deleted_item_ids=deleted_item_ids,
+                        runs_scrubbed=runs_scrubbed,
+                        runs_deleted=runs_deleted,
+                    )
+
+                # Keep the affected users and materialized-edition keys before
+                # their source rows disappear; both are repaired below.
+                await db.execute(
+                    """
+                    CREATE TEMP TABLE retention_affected_users (
+                        user_id INTEGER PRIMARY KEY
+                    ) WITHOUT ROWID
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO retention_affected_users (user_id)
+                    SELECT DISTINCT f.user_id
+                    FROM feedback f
+                    JOIN retention_candidates c ON c.item_id = f.item_id
+                    """
+                )
+                await db.execute(
+                    """
+                    CREATE TEMP TABLE retention_affected_user_editions (
+                        report_date TEXT NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        PRIMARY KEY (report_date, user_id)
+                    ) WITHOUT ROWID
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO retention_affected_user_editions
+                        (report_date, user_id)
+                    SELECT e.report_date, e.user_id
+                    FROM user_edition_items e
+                    JOIN retention_candidates c ON c.item_id = e.item_id
+                    """
+                )
+
+                async def delete_related(table: str) -> int:
+                    cursor = await db.execute(
+                        f"""
+                        DELETE FROM {table}
+                        WHERE item_id IN (
+                            SELECT item_id FROM retention_candidates
+                        )
+                        """
+                    )
+                    return max(0, cursor.rowcount)
+
+                # Notifications refer to comments as well as items, so remove
+                # them before their comment targets.
+                notifications_deleted = await delete_related("notifications")
+                comments_deleted = await delete_related("comments")
+                feedback_deleted = await delete_related("feedback")
+                favorites_deleted = await delete_related("favorites")
+                edition_items_deleted = await delete_related("edition_items")
+                user_edition_items_deleted = await delete_related(
+                    "user_edition_items"
+                )
+
+                cursor = await db.execute(
+                    """
+                    UPDATE user_editions
+                    SET item_count = (
+                        SELECT COUNT(*)
+                        FROM user_edition_items e
+                        WHERE e.report_date = user_editions.report_date
+                          AND e.user_id = user_editions.user_id
+                    )
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM retention_affected_user_editions affected
+                        WHERE affected.report_date = user_editions.report_date
+                          AND affected.user_id = user_editions.user_id
+                    )
+                    """
+                )
+                user_editions_updated = max(0, cursor.rowcount)
+
+                cursor = await db.execute(
+                    "SELECT user_id FROM retention_affected_users ORDER BY user_id"
+                )
+                affected_user_ids = [
+                    int(row["user_id"]) for row in await cursor.fetchall()
+                ]
+                for user_id in affected_user_ids:
+                    await _rebuild_user_topic_weights_in_connection(
+                        db,
+                        user_id,
+                        ema_lambda=FEEDBACK_EMA_LAMBDA,
+                    )
+                if affected_user_ids:
+                    # The human-readable profile may quote titles that were
+                    # just purged. Clear it and let the next profile batch
+                    # rebuild from surviving feedback only.
+                    await db.execute(
+                        """
+                        UPDATE users
+                        SET profile_text = NULL,
+                            profile_updated_at = NULL,
+                            profile_feedback_cursor = 0
+                        WHERE id IN (
+                            SELECT user_id FROM retention_affected_users
+                        )
+                        """
+                    )
+
+                cursor = await db.execute(
+                    """
+                    DELETE FROM items
+                    WHERE id IN (SELECT item_id FROM retention_candidates)
+                    """
+                )
+                if cursor.rowcount != items_deleted:
+                    raise sqlite3.IntegrityError(
+                        "retention candidate count changed during cleanup"
+                    )
+
+                runs_deleted = await delete_unreferenced_old_runs()
+
+                await db.commit()
+                try:
+                    await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    logger.debug("retention WAL checkpoint deferred", exc_info=True)
+                return ContentCleanupResult(
+                    cutoff_date=cutoff_date,
+                    deleted_item_ids=deleted_item_ids,
+                    items_deleted=items_deleted,
+                    edition_items_deleted=edition_items_deleted,
+                    user_edition_items_deleted=user_edition_items_deleted,
+                    feedback_deleted=feedback_deleted,
+                    favorites_deleted=favorites_deleted,
+                    comments_deleted=comments_deleted,
+                    notifications_deleted=notifications_deleted,
+                    user_editions_updated=user_editions_updated,
+                    runs_scrubbed=runs_scrubbed,
+                    runs_deleted=runs_deleted,
+                )
+            except BaseException:
+                await db.rollback()
+                raise
+    except (sqlite3.Error, OSError) as exc:
+        raise LocalDbError(f"content cleanup failed: {exc}") from exc
+
+
+async def list_retention_protected_item_ids(db_path: Path) -> set[str]:
+    """Item ids protected indefinitely by at least one like or favorite."""
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT item_id FROM feedback WHERE signal = 'like'
+            UNION
+            SELECT item_id FROM favorites
+            """
+        )
+        rows = await cursor.fetchall()
+    return {str(row["item_id"]) for row in rows}
+
+
+async def list_content_item_ids(db_path: Path) -> set[str]:
+    """All item ids still retained by the web content store."""
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        cursor = await db.execute("SELECT id FROM items")
+        rows = await cursor.fetchall()
+    return {str(row["id"]) for row in rows}
+
+
+async def merge_item_last_seen_dates(
+    db_path: Path,
+    last_seen_dates: dict[str, str],
+) -> int:
+    """Merge independent pipeline last-seen evidence into the web database.
+
+    Same-day pipeline and web writes are monotonic; an older external value
+    must never move the retention clock backwards. Invalid dates are ignored so
+    a corrupt legacy row cannot make content eligible for deletion.
+    """
+
+    if not last_seen_dates:
+        return 0
+    valid: list[tuple[str, str]] = []
+    for item_id, seen_date in last_seen_dates.items():
+        if (
+            not isinstance(item_id, str)
+            or not item_id
+            or not isinstance(seen_date, str)
+        ):
+            continue
+        try:
+            parsed = date.fromisoformat(seen_date)
+        except ValueError:
+            continue
+        if parsed.isoformat() == seen_date:
+            valid.append((item_id, seen_date))
+    if not valid:
+        return 0
+    try:
+        await init_web_db(db_path)
+        async with _connect(db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.executemany(
+                """
+                UPDATE items
+                SET last_seen_date = CASE
+                    WHEN last_seen_date IS NULL OR last_seen_date = ''
+                        THEN ?
+                    WHEN last_seen_date < ?
+                        THEN ?
+                    ELSE last_seen_date
+                END
+                WHERE id = ?
+                """,
+                (
+                    (seen_date, seen_date, seen_date, item_id)
+                    for item_id, seen_date in valid
+                ),
+            )
+            await db.commit()
+        return max(0, cursor.rowcount)
+    except (sqlite3.Error, OSError) as exc:
+        raise LocalDbError(f"retention clock merge failed: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Admin dashboard aggregates (read-only; user deletion is a separate primitive)
 # ---------------------------------------------------------------------------
 #
-# 这些查询只服务于 /admin 监控面板，全部只读。它们从不 SELECT
+# 这些聚合查询只服务于 /admin 监控面板且全部只读；用户删除另走独立事务。
+# 它们从不 SELECT
 # ``users.token``：那是用户的登录凭据，不能出现在任何面板响应里。
 # ``feedback``/``comments``/``favorites`` 的 ``created_at`` 与 ``report_date``
 # 同为 UTC 日历日（见 ``storage.report_date``），所以按 ``substr(created_at,1,10)``

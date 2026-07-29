@@ -27,3 +27,7 @@ class PublicationGateError(AutoNewsError):
 
 class LocalDbError(AutoNewsError):
     """Raised when persisting a run into the local web database fails."""
+
+
+class StaleContentError(LocalDbError):
+    """Raised when content disappears before a dependent write can commit."""

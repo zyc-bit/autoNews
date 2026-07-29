@@ -1,10 +1,10 @@
 """Admission policy for user nicknames.
 
-Nicknames are the identity key for the web application, so the check in this
-module is deliberately kept independent of the HTTP layer.  The policy is
-based on the phonetic form rather than on a small list of spellings: this
-catches Chinese homophones as well as punctuation, case, tone-mark, and
-full-width variants of a pinyin spelling.
+Nicknames are the identity key for the web application, so checks live here
+independently of the HTTP layer.  One policy reserves a protected phonetic
+identity, catching Chinese homophones plus punctuation/case/tone variants.
+The separate exact-name allowlist controls only creation of new web accounts;
+historical accounts outside that list can continue to log in.
 """
 
 from __future__ import annotations
@@ -15,7 +15,24 @@ from collections.abc import Iterable
 from pypinyin import Style, lazy_pinyin, pinyin
 
 BLOCKED_PHONETIC_FRAGMENT = "yuchang"
-NICKNAME_UNAVAILABLE_MESSAGE = "该昵称不可用"
+NICKNAME_UNAVAILABLE_MESSAGE = "该用户名不可用，请联系管理员"
+REGISTRATION_RESTRICTED_MESSAGE = "用户名不在允许注册名单中，请联系管理员"
+
+# New self-service registrations are restricted to this explicitly approved
+# set.  Keep exact stored spellings here: accepting lookalike or compatibility
+# variants while persisting the caller's original text could create two
+# visually indistinguishable nickname identities.
+REGISTRATION_NICKNAME_ALLOWLIST = frozenset(
+    {
+        "贺泽宇",
+        "马振翔",
+        "周元桢",
+        "李恒杰",
+        "杨振宇",
+        "付蓉",
+        "仇嘉伟",
+    }
+)
 
 # Keep the literal entry explicit as a defence in depth.  The pinyin rule
 # below is the broad rule and also covers the traditional-character spelling.
@@ -24,6 +41,10 @@ BLOCKED_EXACT_NICKNAMES = frozenset({"张宇常", "張宇常"})
 
 class NicknamePolicyError(ValueError):
     """Raised when a nickname is reserved by the admission policy."""
+
+
+class NicknameRegistrationError(NicknamePolicyError):
+    """Raised when a new nickname is not approved for registration."""
 
 
 def _normalise_text(value: str) -> str:
@@ -129,3 +150,19 @@ def ensure_nickname_allowed(nickname: str) -> None:
 
     if is_nickname_blocked(nickname):
         raise NicknamePolicyError(NICKNAME_UNAVAILABLE_MESSAGE)
+
+
+def is_registration_nickname_allowed(nickname: str) -> bool:
+    """Return whether ``nickname`` may be used for a newly created account."""
+
+    if not isinstance(nickname, str):
+        raise TypeError("nickname must be a string")
+    return nickname in REGISTRATION_NICKNAME_ALLOWLIST
+
+
+def ensure_registration_nickname_allowed(nickname: str) -> None:
+    """Validate both reserved-name and new-registration admission policies."""
+
+    ensure_nickname_allowed(nickname)
+    if not is_registration_nickname_allowed(nickname):
+        raise NicknameRegistrationError(REGISTRATION_RESTRICTED_MESSAGE)

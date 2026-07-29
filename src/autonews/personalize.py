@@ -22,7 +22,7 @@ from autonews.settings import AppSettings, build_openai_env
 logger = logging.getLogger(__name__)
 
 SIGNAL_VALUES = {"like": 1.0, "click": 0.3, "dislike": -1.0}
-EMA_LAMBDA = 0.2
+EMA_LAMBDA = localdb.FEEDBACK_EMA_LAMBDA
 # blended = 0.6*total_score + 0.4*profile_score
 GLOBAL_SCORE_WEIGHT = 0.6
 PROFILE_SCORE_WEIGHT = 0.4

@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from autonews import admin, localdb, nickname_policy, personalize, source_agent
+from autonews.exceptions import StaleContentError
 from autonews.settings import AppSettings, load_project_settings
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ COOKIE_MAX_AGE_SECONDS = 90 * 24 * 3600
 DEFAULT_PAGE_SIZE = 15
 MAX_PAGE_SIZE = 50
 RECENT_FEEDBACK_LIMIT = 20
+REGISTRATION_REJECTION_LIMIT_MESSAGE = "该网络地址的注册申请已达到拒绝上限"
+REGISTRATION_REQUEST_ALREADY_RESOLVED_MESSAGE = "注册申请已处理"
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +130,26 @@ def _user_payload(user: dict[str, Any], stats: dict[str, int]) -> dict[str, Any]
             "favoriteCount": stats["favorite_count"],
         },
     }
+
+
+def _registration_request_payload(
+    row: dict[str, Any], *, admin_view: bool = False
+) -> dict[str, Any]:
+    payload = {
+        "id": row["id"],
+        "nickname": row["nickname"],
+        "status": row["status"],
+        "createdAt": row["created_at"],
+    }
+    if admin_view:
+        payload.update(
+            {
+                "ipAddress": row["ip_address"],
+                "rejectionCount": row["rejection_count"],
+                "resolvedAt": row["resolved_at"],
+            }
+        )
+    return payload
 
 
 def _signal_summary(item: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
@@ -266,6 +289,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     # 管理面板的口令爆破节流器（进程内，见 admin.FailureTracker）。
     app.state.admin_failures = admin.FailureTracker()
 
+    @app.exception_handler(StaleContentError)
+    async def stale_content_response(
+        _request: Request, _exc: StaleContentError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": "item not found"})
+
     @app.middleware("http")
     async def access_log(request: Request, call_next: Any) -> Response:
         start = time.monotonic()
@@ -298,6 +327,25 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if user is None:
             raise HTTPException(status_code=401, detail="unauthenticated")
         return user
+
+    def client_host(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
+
+    def registration_client_ip(request: Request) -> str:
+        """Return a canonical peer IP without trusting forwarding headers."""
+
+        if request.client is None:
+            raise HTTPException(
+                status_code=503,
+                detail="无法确认注册申请来源，请稍后再试",
+            )
+        try:
+            return localdb.normalize_registration_ip_address(request.client.host)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="注册申请来源地址无效",
+            ) from None
 
     async def require_item(db_path: Path, item_id: str) -> dict[str, Any]:
         item = await localdb.get_item(db_path, item_id)
@@ -333,8 +381,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         try:
             nickname_policy.ensure_nickname_allowed(payload.nickname)
         except nickname_policy.NicknamePolicyError:
-            client_host = request.client.host if request.client else "unknown"
-            logger.warning("blocked reserved nickname attempt from %s", client_host)
+            host = client_host(request)
+            logger.warning("blocked reserved nickname attempt from %s", host)
             raise HTTPException(
                 status_code=403,
                 detail=nickname_policy.NICKNAME_UNAVAILABLE_MESSAGE,
@@ -343,9 +391,61 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         db_path = await ensure_db()
         user = await localdb.get_user_by_nickname(db_path, payload.nickname)
         if user is None:
-            user = await localdb.create_user(
-                db_path, payload.nickname, token=localdb.new_user_token()
-            )
+            try:
+                nickname_policy.ensure_registration_nickname_allowed(payload.nickname)
+            except nickname_policy.NicknameRegistrationError:
+                host = registration_client_ip(request)
+                try:
+                    registration_request = await localdb.submit_registration_request(
+                        db_path,
+                        payload.nickname,
+                        ip_address=host,
+                    )
+                except localdb.RegistrationRequestLimitReached:
+                    logger.warning(
+                        "blocked registration application after rejection limit from %s",
+                        host,
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=REGISTRATION_REJECTION_LIMIT_MESSAGE,
+                    ) from None
+                except localdb.RegistrationRequestUserExists:
+                    # An administrator approved the request between the first
+                    # nickname lookup and the transactional submission check.
+                    user = await localdb.get_user_by_nickname(
+                        db_path, payload.nickname
+                    )
+                    if user is None:
+                        raise HTTPException(
+                            status_code=409, detail="user state changed"
+                        ) from None
+                else:
+                    logger.info(
+                        "registration application id=%s accepted from %s",
+                        registration_request["id"],
+                        host,
+                    )
+                    response.status_code = 202
+                    return {
+                        "registrationRequest": _registration_request_payload(
+                            registration_request
+                        )
+                    }
+            else:
+                user = await localdb.create_or_get_user(
+                    db_path, payload.nickname, token=localdb.new_user_token()
+                )
+        login = await localdb.record_user_login(
+            db_path,
+            user["id"],
+            ip_address=client_host(request),
+        )
+        if login is None:
+            # An administrator may have deleted the account between nickname
+            # lookup and this write.  Do not issue a cookie or call that
+            # request a successful login without an audit event.
+            raise HTTPException(status_code=409, detail="user no longer exists")
         response.set_cookie(
             COOKIE_NAME,
             user["token"],
@@ -594,6 +694,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             payload.item_id,
             payload.signal,
             on=payload.on,
+            require_item=True,
         )
         await personalize.apply_feedback(
             db_path,
@@ -611,7 +712,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         user = await require_user(request)
         await require_visible_item(db_path, payload.item_id, user)
         # click 是弱信号，同一用户同一条目只计一次（UNIQUE 幂等）。
-        if await localdb.add_feedback(db_path, user["id"], payload.item_id, "click"):
+        if await localdb.add_feedback(
+            db_path,
+            user["id"],
+            payload.item_id,
+            "click",
+            require_item=True,
+        ):
             await personalize.apply_feedback(
                 db_path,
                 user["id"],
@@ -640,7 +747,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         user = await require_user(request)
         await require_visible_item(db_path, payload.item_id, user)
         is_favorite = await localdb.set_favorite(
-            db_path, user["id"], payload.item_id, on=payload.on
+            db_path,
+            user["id"],
+            payload.item_id,
+            on=payload.on,
+            require_item=True,
         )
         return {"ok": True, "isFavorite": is_favorite}
 
@@ -665,7 +776,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             if parent is None or parent["item_id"] != payload.item_id:
                 raise HTTPException(status_code=400, detail="invalid parent comment")
         comment = await localdb.add_comment(
-            db_path, user["id"], payload.item_id, payload.body, parent_id=payload.parent_id
+            db_path,
+            user["id"],
+            payload.item_id,
+            payload.body,
+            parent_id=payload.parent_id,
+            require_item=True,
         )
         if parent is not None and parent["user_id"] != user["id"]:
             # A 回复 B（A≠B）时给 B 发一条回复通知；excerpt 截取回复正文开头
@@ -677,6 +793,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 comment_id=comment["id"],
                 actor_nickname=user["nickname"],
                 excerpt=comment["body"][:120],
+                require_item=True,
             )
         comment["nickname"] = user["nickname"]
         comment["reply_to_nickname"] = parent["nickname"] if parent else None
@@ -744,7 +861,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         }
 
     # ------------------------------------------------------------------
-    # Admin dashboard (read-only)
+    # Admin dashboard (monitoring plus user deletion; other views are read-only)
     # ------------------------------------------------------------------
 
     def require_admin_enabled() -> str:
@@ -759,9 +876,6 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if not token:
             raise HTTPException(status_code=404, detail="not found")
         return token
-
-    def client_host(request: Request) -> str:
-        return request.client.host if request.client else "unknown"
 
     def require_admin(request: Request) -> None:
         configured = require_admin_enabled()
@@ -824,6 +938,65 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         db_path = await ensure_db()
         return await admin.build_user_list(db_path)
 
+    @app.get("/api/admin/registration-requests")
+    async def admin_registration_requests(request: Request) -> dict:
+        require_admin(request)
+        db_path = await ensure_db()
+        rows = await localdb.list_pending_registration_requests(db_path)
+        return {
+            "requests": [
+                _registration_request_payload(row, admin_view=True) for row in rows
+            ]
+        }
+
+    async def resolve_registration_request(
+        request_id: int, request: Request, *, approve: bool
+    ) -> dict:
+        require_admin(request)
+        db_path = await ensure_db()
+        try:
+            if approve:
+                row = await localdb.approve_registration_request(
+                    db_path, request_id, token=localdb.new_user_token()
+                )
+            else:
+                row = await localdb.reject_registration_request(db_path, request_id)
+        except localdb.RegistrationRequestAlreadyResolved:
+            raise HTTPException(
+                status_code=409,
+                detail=REGISTRATION_REQUEST_ALREADY_RESOLVED_MESSAGE,
+            ) from None
+        except nickname_policy.NicknamePolicyError:
+            raise HTTPException(
+                status_code=409,
+                detail=nickname_policy.NICKNAME_UNAVAILABLE_MESSAGE,
+            ) from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="registration request not found")
+        logger.info(
+            "admin %s registration application id=%s",
+            "approved" if approve else "rejected",
+            request_id,
+        )
+        return {
+            "ok": True,
+            "registrationRequest": _registration_request_payload(
+                row, admin_view=True
+            ),
+        }
+
+    @app.post("/api/admin/registration-requests/{request_id}/approve")
+    async def admin_approve_registration_request(
+        request_id: int, request: Request
+    ) -> dict:
+        return await resolve_registration_request(request_id, request, approve=True)
+
+    @app.post("/api/admin/registration-requests/{request_id}/reject")
+    async def admin_reject_registration_request(
+        request_id: int, request: Request
+    ) -> dict:
+        return await resolve_registration_request(request_id, request, approve=False)
+
     @app.get("/api/admin/users/{user_id}")
     async def admin_user(user_id: int, request: Request) -> dict:
         require_admin(request)
@@ -832,6 +1005,23 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if detail is None:
             raise HTTPException(status_code=404, detail="user not found")
         return detail
+
+    @app.delete("/api/admin/users/{user_id}")
+    async def admin_delete_user(
+        user_id: int, request: Request, response: Response
+    ) -> dict:
+        require_admin(request)
+        db_path = await ensure_db()
+        browser_user = await current_user(request)
+        if not await localdb.delete_user(db_path, user_id):
+            raise HTTPException(status_code=404, detail="user not found")
+        # Admin authentication is independent from nickname identity.  When
+        # both happen to belong to this browser, remove the now-invalid normal
+        # user cookie while leaving the admin session intact.
+        if browser_user is not None and browser_user["id"] == user_id:
+            response.delete_cookie(COOKIE_NAME, path="/")
+        logger.info("admin deleted user id=%s", user_id)
+        return {"ok": True}
 
     # ------------------------------------------------------------------
     # Source requests & personal sources (用户主动订阅信息源)

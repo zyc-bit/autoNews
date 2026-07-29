@@ -218,6 +218,18 @@ export type AdminUserSummary = {
   } | null;
 };
 
+/** 名单外姓名的注册申请。列表端点默认只返回 pending 队列。 */
+export type AdminRegistrationRequest = {
+  id: number;
+  nickname: string;
+  ipAddress: string;
+  status: "pending" | "approved" | "rejected";
+  /** 该来源 IP 此前累计被拒绝的次数（达到 3 次后不再接收新申请）。 */
+  rejectionCount: number;
+  createdAt: string;
+  resolvedAt: string | null;
+};
+
 /** 个人版的入选桶计数，键顺序与面板堆叠顺序一致。 */
 export type AdminEditionOrigins = {
   core: number;
@@ -229,6 +241,12 @@ export type AdminEditionOrigins = {
 
 export type AdminUserDetail = {
   user: AdminUserSummary | null;
+  /** 每次成功注册/登录各留一条，按时间倒序。 */
+  loginHistory: {
+    id: number;
+    ipAddress: string;
+    loggedInAt: string;
+  }[];
   profileText: string | null;
   profileFeedbackCursor: number;
   topicWeights: { topicId: string; weight: number; n: number; updatedAt: string | null }[];
@@ -311,4 +329,26 @@ export function listAdminUsers(): Promise<{ users: AdminUserSummary[] }> {
 
 export function getAdminUser(userId: number): Promise<AdminUserDetail> {
   return request("GET", `/api/admin/users/${userId}`);
+}
+
+export function deleteAdminUser(userId: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/admin/users/${userId}`);
+}
+
+export function listAdminRegistrationRequests(): Promise<{
+  requests: AdminRegistrationRequest[];
+}> {
+  return request("GET", "/api/admin/registration-requests");
+}
+
+export function approveAdminRegistrationRequest(
+  requestId: number,
+): Promise<{ ok: boolean; registrationRequest: AdminRegistrationRequest }> {
+  return request("POST", `/api/admin/registration-requests/${requestId}/approve`);
+}
+
+export function rejectAdminRegistrationRequest(
+  requestId: number,
+): Promise<{ ok: boolean; registrationRequest: AdminRegistrationRequest }> {
+  return request("POST", `/api/admin/registration-requests/${requestId}/reject`);
 }

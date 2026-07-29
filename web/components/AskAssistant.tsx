@@ -19,7 +19,7 @@ const HINT_DISMISSED_KEY = "autonews.assistant.hint.v1";
 /**
  * 不出现浮标的路由前缀。
  *
- * /admin 是只读运维台：那里没有「文章」，「问概念」这个入口在语义上不成立，
+ * /admin 是管理与运维面板：那里没有「文章」，「问概念」这个入口在语义上不成立，
  * 而且 74px 的浮标加提示气泡会压住仪表盘右下角的实时流。
  */
 const HIDDEN_PREFIXES = ["/admin"];

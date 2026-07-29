@@ -10,6 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from autonews import localdb
 from autonews.exceptions import (
     AutoNewsError,
     LarkBaseError,
@@ -20,8 +21,12 @@ from autonews.lark_wiki_sink import save_run_lark_wiki
 from autonews.settings import load_project_settings
 from autonews.sources import load_sources, validate_sources_config, validate_sources_live
 from autonews.storage import (
+    cleanup_expired_report_files,
+    cleanup_expired_storage,
+    load_item_last_seen_dates,
     load_run_json,
     save_run,
+    validate_report_cleanup_root,
     write_run_files,
 )
 from autonews.topics import load_topics
@@ -90,6 +95,96 @@ def run(
     if run_result.metadata.get("lark_wiki") == "synced":
         action = run_result.metadata.get("lark_wiki_action", "synced")
         console.print(f"[green]Lark Wiki: {action}.[/green]")
+
+
+@app.command("cleanup")
+def cleanup(
+    retention_days: int = typer.Option(
+        localdb.DEFAULT_CONTENT_RETENTION_DAYS,
+        "--retention-days",
+        min=1,
+        help="Delete unliked and unfavorited content last seen more than this many days ago.",
+    ),
+    project_root: Path | None = typer.Option(None, help="Project root override."),
+) -> None:
+    """Remove stale, unengaged content and all of its dependent rows."""
+
+    try:
+        settings = load_project_settings(project_root, require_openai_key=False)
+        storage_is_web_db = (
+            settings.database_path.resolve() == settings.local_web_db_path.resolve()
+            or (
+                settings.database_path.exists()
+                and settings.local_web_db_path.exists()
+                and settings.database_path.samefile(settings.local_web_db_path)
+            )
+        )
+        if storage_is_web_db:
+            raise ValueError(
+                "AUTO_NEWS_DATABASE_PATH and AUTO_NEWS_LOCAL_WEB_DB must use "
+                "different SQLite files"
+            )
+        # Validate destructive file targets before changing either database.
+        validate_report_cleanup_root(
+            settings.output_dir,
+            project_root=settings.project_root,
+        )
+        pipeline_last_seen = asyncio.run(
+            load_item_last_seen_dates(settings.database_path)
+        )
+        asyncio.run(
+            localdb.merge_item_last_seen_dates(
+                settings.local_web_db_path,
+                pipeline_last_seen,
+            )
+        )
+        result = asyncio.run(
+            localdb.cleanup_stale_content(
+                settings.local_web_db_path,
+                retention_days=retention_days,
+            )
+        )
+        protected_item_ids = asyncio.run(
+            localdb.list_retention_protected_item_ids(settings.local_web_db_path)
+        )
+        retained_item_ids = asyncio.run(
+            localdb.list_content_item_ids(settings.local_web_db_path)
+        )
+        storage_result = asyncio.run(
+            cleanup_expired_storage(
+                settings.database_path,
+                cutoff_date=result.cutoff_date,
+                protected_item_ids=protected_item_ids,
+                retained_item_ids=retained_item_ids,
+                forced_item_ids=result.deleted_item_ids,
+            )
+        )
+        report_result = cleanup_expired_report_files(
+            settings.output_dir,
+            cutoff_date=result.cutoff_date,
+            project_root=settings.project_root,
+        )
+    except (AutoNewsError, OSError, ValueError) as exc:
+        console.print(f"[red]error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    console.print("[green]Content cleanup complete.[/green]")
+    console.print(f"Exclusive cutoff: {result.cutoff_date.isoformat()}")
+    console.print(
+        "Web items deleted: "
+        f"{result.items_deleted}; related rows: {result.related_rows_deleted}; "
+        f"run payloads scrubbed: {result.runs_scrubbed}; "
+        f"empty runs deleted: {result.runs_deleted}"
+    )
+    console.print(
+        "Pipeline items deleted: "
+        f"{storage_result.items_deleted}; identity keys: "
+        f"{storage_result.item_keys_deleted}; runs: {storage_result.runs_deleted}"
+    )
+    console.print(
+        "Report snapshots deleted: "
+        f"{len(report_result.deleted_report_dates)}; files: {report_result.files_deleted}"
+    )
 
 
 @app.command("report")

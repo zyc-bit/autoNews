@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 
 from autonews import localdb
+from autonews.exceptions import StaleContentError
 from autonews.models import CandidateItem, NewsRun, ScoreBreakdown
 from autonews.nickname_policy import NicknamePolicyError
 
@@ -87,8 +88,16 @@ async def test_items_image_columns_migrate_on_legacy_db(tmp_path):
             analysis_confidence REAL,
             explore INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE edition_items (
+            report_date TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            rank INTEGER NOT NULL,
+            PRIMARY KEY (report_date, item_id)
+        );
         INSERT INTO items (id, title, url)
         VALUES ('legacy-item', '旧条目', 'https://example.org/legacy');
+        INSERT INTO edition_items (report_date, item_id, rank)
+        VALUES ('2026-06-28', 'legacy-item', 0);
         """
     )
     connection.commit()
@@ -100,12 +109,15 @@ async def test_items_image_columns_migrate_on_legacy_db(tmp_path):
     connection = sqlite3.connect(db)
     columns = {row[1] for row in connection.execute("PRAGMA table_info(items)")}
     row = connection.execute(
-        "SELECT title, image_url, image_alt, image_source FROM items WHERE id = ?",
+        """
+        SELECT title, image_url, image_alt, image_source, last_seen_date
+        FROM items WHERE id = ?
+        """,
         ("legacy-item",),
     ).fetchone()
     connection.close()
     assert {"image_url", "image_alt", "image_source"} <= columns
-    assert row == ("旧条目", None, None, None)
+    assert row == ("旧条目", None, None, None, "2026-06-28")
 
 
 async def test_init_web_db_is_safe_under_concurrent_cold_start(tmp_path):
@@ -166,6 +178,173 @@ async def test_save_run_localdb_writes_then_replaces_same_date(tmp_path):
     assert await localdb.get_item(db, "a") is not None
 
 
+async def test_cleanup_uses_last_seen_date_and_strict_30_day_boundary(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    old = _item("old").model_copy(
+        update={"published_at": datetime(2050, 1, 1, tzinfo=UTC)}
+    )
+    edge = _item("edge").model_copy(
+        update={"published_at": datetime(2020, 1, 1, tzinfo=UTC)}
+    )
+    resurfaced = _item("resurfaced").model_copy(
+        update={"published_at": datetime(2020, 1, 1, tzinfo=UTC)}
+    )
+
+    await localdb.save_run_localdb(db, "2026-06-28", _run("old-run", [old, resurfaced]))
+    await localdb.save_run_localdb(db, "2026-06-29", _run("edge-run", [edge]))
+    # The same old publication appears again recently. The retention clock
+    # follows its latest edition date, not the article's published_at value.
+    await localdb.save_run_localdb(
+        db, "2026-07-20", _run("recent-run", [resurfaced])
+    )
+
+    result = await localdb.cleanup_stale_content(
+        db,
+        retention_days=30,
+        as_of=date(2026, 7, 29),
+    )
+
+    assert result.cutoff_date == date(2026, 6, 29)
+    assert result.items_deleted == 1
+    assert result.runs_scrubbed == 1
+    assert await localdb.get_item(db, "old") is None
+    assert await localdb.get_item(db, "edge") is not None
+    assert await localdb.get_item(db, "resurfaced") is not None
+    with sqlite3.connect(db) as connection:
+        old_run_payload = connection.execute(
+            """
+            SELECT summary_markdown, brief_zh, metadata_json
+            FROM runs WHERE report_date = '2026-06-28'
+            """
+        ).fetchone()
+    assert old_run_payload == (None, None, "{}")
+
+
+async def test_cleanup_removes_dependents_but_preserves_any_like_or_favorite(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    doomed = _item("doomed")
+    liked = _item("liked")
+    favorited = _item("favorited")
+    survivor = _item("survivor")
+    await localdb.save_run_localdb(
+        db,
+        "2026-06-28",
+        _run("old-run", [doomed, liked, favorited]),
+    )
+    await localdb.save_run_localdb(
+        db,
+        "2026-06-29",
+        _run("edge-run", [survivor]),
+    )
+
+    alice = await localdb.create_user(db, "cleanup-alice", token="cleanup-alice-token")
+    bob = await localdb.create_user(db, "cleanup-bob", token="cleanup-bob-token")
+    await localdb.replace_user_edition_items(
+        db,
+        "2026-06-28",
+        alice["id"],
+        [
+            {**localdb.item_row_from_candidate(doomed), "rank": 0},
+            {**localdb.item_row_from_candidate(liked), "rank": 1},
+        ],
+    )
+
+    # Only like/favorite protect. Click, dislike, comments, and notifications
+    # are dependent data and must disappear with an old unprotected item.
+    await localdb.add_feedback(db, alice["id"], "doomed", "click")
+    await localdb.add_feedback(db, alice["id"], "doomed", "dislike")
+    await localdb.add_feedback(db, alice["id"], "survivor", "click")
+    await localdb.add_feedback(db, bob["id"], "liked", "like")
+    await localdb.set_favorite(db, bob["id"], "favorited", on=True)
+    comment = await localdb.add_comment(db, alice["id"], "doomed", "old comment")
+    await localdb.add_notification(
+        db,
+        bob["id"],
+        type="comment_reply",
+        item_id="doomed",
+        comment_id=comment["id"],
+        actor_nickname=alice["nickname"],
+        excerpt="old comment",
+    )
+    await localdb.rebuild_user_topic_weights(
+        db, alice["id"], ema_lambda=localdb.FEEDBACK_EMA_LAMBDA
+    )
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            """
+            UPDATE users
+            SET profile_text = 'mentions doomed',
+                profile_updated_at = '2026-07-01T00:00:00+00:00',
+                profile_feedback_cursor = 3
+            WHERE id = ?
+            """,
+            (alice["id"],),
+        )
+        connection.commit()
+
+    result = await localdb.cleanup_stale_content(
+        db,
+        as_of=date(2026, 7, 29),
+    )
+
+    assert result.items_deleted == 1
+    assert result.feedback_deleted == 2
+    assert result.comments_deleted == 1
+    assert result.notifications_deleted == 1
+    assert result.edition_items_deleted == 1
+    assert result.user_edition_items_deleted == 1
+    assert await localdb.get_item(db, "doomed") is None
+    assert await localdb.get_item(db, "liked") is not None
+    assert await localdb.get_item(db, "favorited") is not None
+
+    with sqlite3.connect(db) as connection:
+        for table in (
+            "items",
+            "edition_items",
+            "user_edition_items",
+            "feedback",
+            "favorites",
+            "comments",
+            "notifications",
+        ):
+            count = connection.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE item_id = ?"
+                if table != "items"
+                else "SELECT COUNT(*) FROM items WHERE id = ?",
+                ("doomed",),
+            ).fetchone()[0]
+            assert count == 0, table
+        user_edition_count = connection.execute(
+            """
+            SELECT item_count FROM user_editions
+            WHERE report_date = '2026-06-28' AND user_id = ?
+            """,
+            (alice["id"],),
+        ).fetchone()[0]
+        profile = connection.execute(
+            """
+            SELECT profile_text, profile_updated_at, profile_feedback_cursor
+            FROM users WHERE id = ?
+            """,
+            (alice["id"],),
+        ).fetchone()
+    assert user_edition_count == 1
+    assert profile == (None, None, 0)
+    weights = await localdb.list_user_topic_weights(db, alice["id"])
+    assert weights == [
+        {
+            "topic_id": "ai4s",
+            "weight": pytest.approx(0.06),
+            "n": 1,
+            "updated_at": weights[0]["updated_at"],
+        }
+    ]
+
+    again = await localdb.cleanup_stale_content(db, as_of=date(2026, 7, 29))
+    assert again.items_deleted == 0
+    assert again.related_rows_deleted == 0
+
+
 async def test_users_unique_nickname_and_token(tmp_path):
     db = tmp_path / "web.sqlite3"
     await localdb.create_user(db, "alice", token="token-1")
@@ -194,6 +373,33 @@ async def test_feedback_unique_constraint_idempotent(tmp_path):
     assert await localdb.remove_feedback(db, user["id"], "item-1", "like") is True
     assert await localdb.remove_feedback(db, user["id"], "item-1", "like") is False
     assert await localdb.list_user_item_feedback(db, user["id"], "item-1") == ["click"]
+
+
+async def test_interaction_write_recheck_prevents_post_cleanup_orphans(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "retention-race", token="retention-race-token")
+
+    with pytest.raises(StaleContentError):
+        await localdb.add_feedback(
+            db,
+            user["id"],
+            "already-cleaned",
+            "like",
+            require_item=True,
+        )
+    with pytest.raises(StaleContentError):
+        await localdb.set_favorite(
+            db,
+            user["id"],
+            "already-cleaned",
+            on=True,
+            require_item=True,
+        )
+
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM favorites").fetchone()[0] == 0
 
 
 async def test_like_dislike_switch_is_atomic_under_concurrency(tmp_path):

@@ -44,8 +44,8 @@ type UserContextValue = {
   user: AuthUser | null;
   /** 首次 /api/me 判定完成前为 true，消费方据此避免「未登录」态闪烁。 */
   authLoading: boolean;
-  /** 昵称登录；失败（校验/网络）抛错，由调用方（登录框）展示。 */
-  login: (nickname: string) => Promise<void>;
+  /** 昵称登录；名单外姓名会返回待审核申请，校验/网络失败则抛错。 */
+  login: (nickname: string) => Promise<api.ApiLoginResponse>;
   /** 打开登录框（需要登录的操作在未登录时调用）。 */
   requestLogin: () => void;
   favorites: Set<string>;
@@ -117,6 +117,9 @@ export function UserProvider({ children }: { children: ReactNode }) {
     async (nickname: string) => {
       const switchingUser = user !== null;
       const data = await api.login(nickname);
+      // 名单外姓名仅进入审核队列，不创建身份 cookie，也不能覆盖当前登录态。
+      if ("registrationRequest" in data) return data;
+
       const epoch = ++authEpoch.current;
       setUser(data.user);
       setFeedbackOverlay(new Map()); // 反馈覆盖层属于旧身份，作废
@@ -137,6 +140,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
         }
       }
       await refreshFavorites(epoch);
+      return data;
     },
     [refreshFavorites, user],
   );
