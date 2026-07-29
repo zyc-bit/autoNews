@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from autonews import localdb, nickname_policy, personalize, source_agent
+from autonews import admin, localdb, nickname_policy, personalize, source_agent
 from autonews.settings import AppSettings, load_project_settings
 
 logger = logging.getLogger(__name__)
@@ -78,6 +78,16 @@ class NotificationsReadRequest(BaseModel):
 
     # 不传 / null 表示全部标已读
     ids: list[int] | None = None
+
+
+class AdminSessionRequest(BaseModel):
+    """Admin panel password submission.
+
+    Whitespace is deliberately not stripped: the password is opaque and a
+    trimmed submission must not silently match a different secret.
+    """
+
+    token: str = Field(min_length=1, max_length=512)
 
 
 class SourceRequestCreate(BaseModel):
@@ -250,6 +260,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.state.db_path = settings.local_web_db_path
     app.state.db_ready = False
     app.state.static_dir = settings.web_static_dir
+    # 管理面板的口令爆破节流器（进程内，见 admin.FailureTracker）。
+    app.state.admin_failures = admin.FailureTracker()
 
     @app.middleware("http")
     async def access_log(request: Request, call_next: Any) -> Response:
@@ -727,6 +739,96 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 for entry in recent
             ],
         }
+
+    # ------------------------------------------------------------------
+    # Admin dashboard (read-only)
+    # ------------------------------------------------------------------
+
+    def require_admin_enabled() -> str:
+        """Return the configured admin password, or 404 when the panel is off.
+
+        404 (rather than 401/403) keeps the panel's existence unobservable: an
+        unauthenticated probe cannot distinguish "not configured" from "wrong
+        password", and the response matches the static-hosting catch-all.
+        """
+
+        token = app.state.settings.admin_token
+        if not token:
+            raise HTTPException(status_code=404, detail="not found")
+        return token
+
+    def client_host(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
+
+    def require_admin(request: Request) -> None:
+        configured = require_admin_enabled()
+        cookie = request.cookies.get(admin.COOKIE_NAME)
+        if not cookie or not admin.verify_session(configured, cookie):
+            raise HTTPException(status_code=401, detail="admin authentication required")
+
+    @app.post("/api/admin/session")
+    async def admin_login(
+        payload: AdminSessionRequest, request: Request, response: Response
+    ) -> dict:
+        configured = require_admin_enabled()
+        host = client_host(request)
+        retry_after = app.state.admin_failures.retry_after(host)
+        if retry_after > 0:
+            logger.warning(
+                "throttled admin login attempt from %s (%.0fs remaining)",
+                host,
+                retry_after,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="尝试过于频繁，请稍后再试",
+                headers={"Retry-After": str(int(retry_after) + 1)},
+            )
+        if not admin.verify_token(configured, payload.token):
+            delay = app.state.admin_failures.record_failure(host)
+            logger.warning(
+                "failed admin login from %s (next attempt delayed %.0fs)", host, delay
+            )
+            raise HTTPException(status_code=401, detail="口令不正确")
+        app.state.admin_failures.record_success(host)
+        logger.info("admin login succeeded from %s", host)
+        response.set_cookie(
+            admin.COOKIE_NAME,
+            admin.session_value(configured),
+            max_age=admin.COOKIE_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        return {"ok": True, "expiresIn": admin.COOKIE_MAX_AGE_SECONDS}
+
+    @app.delete("/api/admin/session")
+    async def admin_logout(response: Response) -> dict:
+        # 登出不要求已认证：清 cookie 对未认证的调用方也是安全的空操作。
+        require_admin_enabled()
+        response.delete_cookie(admin.COOKIE_NAME, path="/")
+        return {"ok": True}
+
+    @app.get("/api/admin/overview")
+    async def admin_overview(request: Request) -> dict:
+        require_admin(request)
+        db_path = await ensure_db()
+        return await admin.build_overview(app.state.settings, db_path)
+
+    @app.get("/api/admin/users")
+    async def admin_users(request: Request) -> dict:
+        require_admin(request)
+        db_path = await ensure_db()
+        return await admin.build_user_list(db_path)
+
+    @app.get("/api/admin/users/{user_id}")
+    async def admin_user(user_id: int, request: Request) -> dict:
+        require_admin(request)
+        db_path = await ensure_db()
+        detail = await admin.build_user_detail(db_path, user_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        return detail
 
     # ------------------------------------------------------------------
     # Source requests & personal sources (用户主动订阅信息源)

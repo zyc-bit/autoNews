@@ -5,20 +5,49 @@
 //
 // 层级刻意压在 z-40：登录框、订阅源弹窗、⌘K 命令面板都是 z-50，
 // 它们打开时应该盖住这个浮标，而不是被它挡住。
+//
+// 它挂在根 layout 上，所以「哪些路由不要它」得由自己判断（见 HIDDEN_PREFIXES）。
 
 import { useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 
 const HINT = "看文章时有不会的概念问问我，但太难的别问，我有幻觉";
 /** 气泡关过一次就不再自动弹，免得每次进站都被同一句话打断。 */
 const HINT_DISMISSED_KEY = "autonews.assistant.hint.v1";
 
+/**
+ * 不出现浮标的路由前缀。
+ *
+ * /admin 是只读运维台：那里没有「文章」，「问概念」这个入口在语义上不成立，
+ * 而且 74px 的浮标加提示气泡会压住仪表盘右下角的实时流。
+ */
+const HIDDEN_PREFIXES = ["/admin"];
+
+/** 静态导出开了 trailingSlash，所以 /admin 与 /admin/ 两种形态都要认。 */
+function isHiddenRoute(pathname: string | null): boolean {
+  if (!pathname) return false;
+  return HIDDEN_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
+
 function WhaleIcon({ className }: { className: string }) {
   // 静态导出下不用 next/image：public 里的文件同源直出，省一层运行时。
   return <img src="/deepseek-official-icon.png" alt="" aria-hidden="true" className={className} />;
 }
 
+/**
+ * 路由判定单独一层，AssistantDock 的 hook 在被隐藏的路由上就完全不挂载
+ * （否则提示气泡的定时器还是会照常跑一遍）。
+ */
 export default function AskAssistant() {
+  const pathname = usePathname();
+  if (isHiddenRoute(pathname)) return null;
+  return <AssistantDock />;
+}
+
+function AssistantDock() {
   const [open, setOpen] = useState(false);
   const [hintOpen, setHintOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);

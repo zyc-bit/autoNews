@@ -228,21 +228,29 @@ async def save_run(db_path: Path, run: NewsRun) -> None:
         await db.commit()
 
 
-def load_run_json(output_dir: Path, date: str) -> NewsRun:
+def resolve_run_json_path(output_dir: Path, date: str) -> Path:
+    """Resolve one day's report JSON, following the ``current/`` pointer.
+
+    ``current/<date>.json`` points at the immutable artifact for that day;
+    ``data/<date>.json`` is the fallback for reports written before pointers
+    existed. The pointer target is confined to ``output_dir``.
+    """
+
     current_pointer = output_dir / "current" / f"{date}.json"
-    path = output_dir / "data" / f"{date}.json"
-    if current_pointer.exists():
-        pointer = orjson.loads(current_pointer.read_bytes())
-        relative_path = pointer.get("json") if isinstance(pointer, dict) else None
-        if not isinstance(relative_path, str):
-            raise ValueError(f"invalid report pointer: {current_pointer}")
-        candidate = (output_dir / relative_path).resolve()
-        output_root = output_dir.resolve()
-        if not candidate.is_relative_to(output_root):
-            raise ValueError(
-                f"report pointer escapes output directory: {current_pointer}"
-            )
-        path = candidate
+    if not current_pointer.exists():
+        return output_dir / "data" / f"{date}.json"
+    pointer = orjson.loads(current_pointer.read_bytes())
+    relative_path = pointer.get("json") if isinstance(pointer, dict) else None
+    if not isinstance(relative_path, str):
+        raise ValueError(f"invalid report pointer: {current_pointer}")
+    candidate = (output_dir / relative_path).resolve()
+    if not candidate.is_relative_to(output_dir.resolve()):
+        raise ValueError(f"report pointer escapes output directory: {current_pointer}")
+    return candidate
+
+
+def load_run_json(output_dir: Path, date: str) -> NewsRun:
+    path = resolve_run_json_path(output_dir, date)
     payload = orjson.loads(path.read_bytes())
     return NewsRun.model_validate(payload)
 

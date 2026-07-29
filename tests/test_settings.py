@@ -301,6 +301,50 @@ def test_reasoning_effort_is_range_checked(project_root):
         load_project_settings(project_root)
 
 
+def test_admin_token_must_meet_minimum_length(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_ADMIN_TOKEN=short\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="at least 16 characters"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+def test_admin_token_enables_the_dashboard(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_ADMIN_TOKEN=  panel-secret-0123456789abcdef  \n",
+        encoding="utf-8",
+    )
+
+    settings = load_project_settings(project_root, require_openai_key=False)
+
+    assert settings.admin_token == "panel-secret-0123456789abcdef"
+
+
+def test_empty_admin_token_disables_the_dashboard(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_ADMIN_TOKEN=\n",
+        encoding="utf-8",
+    )
+
+    assert load_project_settings(project_root, require_openai_key=False).admin_token is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_strict_env_permission_policy_covers_the_admin_token(project_root):
+    env_path = project_root / ".env"
+    env_path.write_text(
+        "AUTO_NEWS_ADMIN_TOKEN=panel-secret-0123456789abcdef\n"
+        "AUTO_NEWS_ENV_PERMISSION_POLICY=strict\n",
+        encoding="utf-8",
+    )
+    env_path.chmod(0o644)
+
+    with pytest.raises(ConfigError, match="chmod 600"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
 def test_strict_env_permission_policy_rejects_exposed_secret(project_root):
     env_path = project_root / ".env"

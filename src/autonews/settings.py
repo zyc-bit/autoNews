@@ -22,7 +22,11 @@ SENSITIVE_ENV_KEYS = {
     "OPENAI_API_KEY",
     "OPENAI_WEB_SEARCH_API_KEY",
     "BRAVE_SEARCH_API_KEY",
+    "AUTO_NEWS_ADMIN_TOKEN",
 }
+
+# 管理员面板口令的最小长度：口令是面板的唯一凭据，短口令可被在线枚举。
+MIN_ADMIN_TOKEN_LENGTH = 16
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +59,9 @@ class AppSettings(BaseSettings):
     # 本地业务库（网页/API 数据底座）：与用户反馈、画像、评论等同库。
     local_web_db_path: Path = Field(default=Path(".runtime/autonews_web.sqlite3"))
     web_static_dir: Path = Field(default=Path("web/out"))
+    # 管理员只读监控面板（/admin）的口令。为 None 时面板整体关闭，
+    # 所有 /api/admin/* 返回 404，不暴露该功能是否存在。
+    admin_token: str | None = None
     # 每日追加到报告末尾的探索位条数（0 关闭）。
     web_explore_slots: int = Field(default=2, ge=0, le=20)
     # 个人订阅源通道：每位用户每日最多抓取的个人信息源数（0 关闭个人通道）。
@@ -304,6 +311,15 @@ def load_project_settings(
             "AUTO_NEWS_LARK_BASE_TOKEN and AUTO_NEWS_LARK_TABLE_ID must be configured together."
         )
 
+    admin_token = (raw_env.get("AUTO_NEWS_ADMIN_TOKEN") or "").strip() or None
+    if admin_token is not None and len(admin_token) < MIN_ADMIN_TOKEN_LENGTH:
+        raise ConfigError(
+            "AUTO_NEWS_ADMIN_TOKEN must be at least "
+            f"{MIN_ADMIN_TOKEN_LENGTH} characters long, or left empty to disable "
+            "the admin dashboard. Generate one with "
+            '`python -c "import secrets; print(secrets.token_urlsafe(32))"`.'
+        )
+
     return AppSettings(
         project_root=root,
         env_path=env_path,
@@ -343,6 +359,7 @@ def load_project_settings(
             raw_env.get("AUTO_NEWS_LOCAL_WEB_DB") or ".runtime/autonews_web.sqlite3"
         ),
         web_static_dir=Path(raw_env.get("AUTO_NEWS_WEB_STATIC_DIR") or "web/out"),
+        admin_token=admin_token,
         web_explore_slots=int(raw_env.get("AUTO_NEWS_WEB_EXPLORE_SLOTS") or 2),
         personal_sources_per_user=int(
             raw_env.get("AUTO_NEWS_PERSONAL_SOURCES_PER_USER") or 10

@@ -1,0 +1,423 @@
+"use client";
+
+// 管理员只读监控面板（/admin）。隐藏路由：不在任何导航里出现。
+//
+// 三态：
+//   404 → 本站未启用面板（.env 没配 AUTO_NEWS_ADMIN_TOKEN）
+//   401 → 已启用但未登录，显示口令输入
+//   200 → 渲染仪表盘
+//
+// 版式是「铺满宽屏的三栏」，不是居中的单列：
+//   左栏（常驻）= 告警中心 + 系统健康  →「有没有出问题」
+//   中栏（按 tab 切换）= 概览/管线/用户/信源/配置  →「细节」
+//   右栏（常驻）= 评论流 + 待处理请求 + 互动排行  →「现在有人在用吗」
+// 两侧栏在 tab 之间不重渲内容，所以切分区时上下文不丢；宽表全部留在中栏，
+// 那里才有横向空间。
+//
+// 刷新是手动的（顶栏按钮 + 上次刷新时间），不做轮询：面板是运维视图，
+// 什么时候看数据由人决定，后台静默轮询只会让 SQLite 白挨查询。
+//
+// 静态导出友好的纯 client page：数据全部在浏览器侧经 /api/admin/* 拉取。
+// 图表全部是纯 SVG/CSS（见 components/admin/Primitives.tsx），量级不同的指标
+// 一律分开画（small multiples），不做双轴。
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { motion, type Variants } from "framer-motion";
+import * as adminApi from "@/lib/adminApi";
+import type { AdminOverview, AdminUserDetail, AdminUserSummary } from "@/lib/adminApi";
+import { isApiError } from "@/lib/api";
+import { buildAlerts, countBySeverity } from "@/lib/adminAlerts";
+import { ADMIN_TABS, tabFromHash, type AdminTab } from "@/lib/adminTabs";
+import { formatDateTime } from "@/lib/format";
+import AmbientBackground from "@/components/AmbientBackground";
+import DataError from "@/components/DataError";
+import ThemeToggle from "@/components/ThemeToggle";
+import AlertRail from "@/components/admin/AlertRail";
+import ConfigTab from "@/components/admin/ConfigTab";
+import LiveRail from "@/components/admin/LiveRail";
+import OverviewTab from "@/components/admin/OverviewTab";
+import PipelineTab from "@/components/admin/PipelineTab";
+import SourcesTab from "@/components/admin/SourcesTab";
+import UserDetail from "@/components/admin/UserDetail";
+import UsersTab from "@/components/admin/UsersTab";
+
+const FOCUS_RING =
+  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand";
+
+const container: Variants = {
+  hidden: {},
+  show: { transition: { staggerChildren: 0.06, delayChildren: 0.04 } },
+};
+const item: Variants = {
+  hidden: { opacity: 0, y: 12 },
+  show: { opacity: 1, y: 0, transition: { duration: 0.45, ease: [0.16, 1, 0.3, 1] } },
+};
+
+type Gate = "loading" | "disabled" | "locked" | "ready";
+
+// ---------------------------------------------------------------------------
+// 口令登录
+// ---------------------------------------------------------------------------
+
+function LoginCard({ onSuccess }: { onSuccess: () => void }) {
+  const [token, setToken] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!token || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await adminApi.adminLogin(token);
+      setToken("");
+      onSuccess();
+    } catch (cause) {
+      if (isApiError(cause, 429)) {
+        setError("尝试过于频繁，请稍后再试。");
+      } else if (isApiError(cause, 401)) {
+        setError("口令不正确。");
+      } else {
+        setError(cause instanceof Error ? cause.message : "登录失败");
+      }
+      setBusy(false);
+    }
+  }
+
+  return (
+    <motion.form
+      onSubmit={submit}
+      initial={{ opacity: 0, scale: 0.97, y: 10 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+      className="relative mx-auto mt-16 flex max-w-md flex-col overflow-hidden rounded-pop border border-line bg-surface/80 px-8 py-10 shadow-pop backdrop-blur-md"
+    >
+      <span
+        aria-hidden="true"
+        className="bg-grid-fade pointer-events-none absolute inset-0"
+      />
+      <p className="relative font-data text-[10px] uppercase tracking-[0.3em] text-brand/75">
+        Operator Access
+      </p>
+      <h1 className="relative mt-3 font-display text-xl font-semibold text-ink">
+        管理员监控面板
+      </h1>
+      <p className="relative mt-1.5 text-[13px] leading-relaxed text-ink-3">
+        输入 <code className="font-data text-[12px]">AUTO_NEWS_ADMIN_TOKEN</code>{" "}
+        配置的口令。面板只读，不会修改任何数据。
+      </p>
+      <input
+        type="password"
+        value={token}
+        onChange={(event) => setToken(event.target.value)}
+        autoFocus
+        autoComplete="current-password"
+        placeholder="管理员口令"
+        aria-label="管理员口令"
+        className={`relative mt-6 w-full rounded-lg border border-line-2/70 bg-surface-2/60 px-3.5 py-2.5 font-data text-[13px] text-ink placeholder:text-ink-3 focus:border-brand/60 focus:outline-none ${FOCUS_RING}`}
+      />
+      {error ? (
+        <p role="alert" className="relative mt-2.5 text-[12px] text-danger">
+          {error}
+        </p>
+      ) : null}
+      <button
+        type="submit"
+        disabled={!token || busy}
+        className={`relative mt-5 rounded-chip bg-brand px-6 py-2 text-sm font-semibold text-canvas transition-all duration-150 hover:glow-brand disabled:opacity-45 ${FOCUS_RING}`}
+      >
+        {busy ? "校验中…" : "进入面板"}
+      </button>
+      <p className="relative mt-4 text-[11px] leading-relaxed text-ink-3">
+        连续失败会触发退避限制；登录记录会写入服务日志。
+      </p>
+    </motion.form>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 主页面
+// ---------------------------------------------------------------------------
+
+export default function AdminPage() {
+  const [gate, setGate] = useState<Gate>("loading");
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [users, setUsers] = useState<AdminUserSummary[]>([]);
+  const [detail, setDetail] = useState<AdminUserDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState<AdminTab>("overview");
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadedAt, setLoadedAt] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    setRefreshing(true);
+    try {
+      const [overviewData, userData] = await Promise.all([
+        adminApi.getAdminOverview(),
+        adminApi.listAdminUsers(),
+      ]);
+      setOverview(overviewData);
+      setUsers(userData.users);
+      setLoadedAt(new Date().toISOString());
+      setGate("ready");
+    } catch (cause) {
+      if (isApiError(cause, 404)) {
+        setGate("disabled");
+      } else if (isApiError(cause, 401)) {
+        setGate("locked");
+      } else {
+        setGate("ready");
+        setError(cause instanceof Error ? cause.message : "加载失败");
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // 挂载时回读 hash，让「刷新页面还停在同一个分区」成立。静态导出没有真实
+  // 路由，所以只用 hash + replaceState，不产生历史记录堆积。还监听 hashchange：
+  // 直接把 /admin/#pipeline 粘到已经打开的面板地址栏里也要能切过去。
+  useEffect(() => {
+    const sync = () => setTab(tabFromHash(window.location.hash));
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+
+  const selectTab = useCallback((next: AdminTab) => {
+    setTab(next);
+    setDetail(null);
+    window.history.replaceState(null, "", `#${next}`);
+  }, []);
+
+  const alerts = useMemo(
+    () => (overview ? buildAlerts(overview, users) : []),
+    [overview, users],
+  );
+  const severity = useMemo(() => countBySeverity(alerts), [alerts]);
+
+  const openUser = useCallback(async (userId: number) => {
+    setDetailLoading(true);
+    try {
+      setDetail(await adminApi.getAdminUser(userId));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "加载用户详情失败");
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
+
+  async function logout() {
+    try {
+      await adminApi.adminLogout();
+    } finally {
+      setOverview(null);
+      setUsers([]);
+      setDetail(null);
+      setGate("locked");
+    }
+  }
+
+  return (
+    <div className="app-shell relative isolate min-h-screen bg-canvas text-ink">
+      <AmbientBackground />
+
+      <header className="command-bar panel-glass sticky top-0 z-30 border-x-0 border-t-0">
+        <div className="mx-auto flex max-w-[1800px] flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 xl:px-6">
+          <a
+            href="/"
+            className={`rounded-chip px-2.5 py-1 text-[13px] font-medium text-brand-ink transition-colors duration-150 hover:bg-brand-soft ${FOCUS_RING}`}
+          >
+            ← 返回首页
+          </a>
+          <span className="hidden font-data text-[11px] uppercase tracking-[0.2em] text-ink-3 sm:inline">
+            Ops Console · 只读
+          </span>
+
+          {gate === "ready" && overview ? (
+            <nav
+              aria-label="面板分区"
+              className="order-last flex w-full flex-wrap items-center gap-1 sm:order-none sm:w-auto"
+            >
+              {ADMIN_TABS.map((entry) => (
+                <button
+                  key={entry.key}
+                  type="button"
+                  onClick={() => selectTab(entry.key)}
+                  aria-current={tab === entry.key ? "page" : undefined}
+                  className={`rounded-chip px-2.5 py-1 text-[13px] transition-colors duration-150 ${
+                    tab === entry.key
+                      ? "bg-brand-soft font-medium text-brand-ink"
+                      : "text-ink-3 hover:text-ink-2"
+                  } ${FOCUS_RING}`}
+                >
+                  {entry.label}
+                </button>
+              ))}
+            </nav>
+          ) : null}
+
+          <div className="ml-auto flex items-center gap-1.5">
+            {gate === "ready" ? (
+              <>
+                {severity.critical + severity.warning > 0 ? (
+                  <span
+                    className="hidden items-center gap-1.5 font-data text-[11px] sm:flex"
+                    title="告警数量（详见左栏）"
+                  >
+                    {severity.critical > 0 ? (
+                      <span className="text-danger">■ {severity.critical}</span>
+                    ) : null}
+                    {severity.warning > 0 ? (
+                      <span className="text-gold">▲ {severity.warning}</span>
+                    ) : null}
+                  </span>
+                ) : null}
+                <span className="hidden font-data text-[10px] text-ink-3 md:inline">
+                  {loadedAt ? `更新于 ${formatDateTime(loadedAt)}` : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void load()}
+                  disabled={refreshing}
+                  className={`rounded-chip border border-line-2/60 px-2.5 py-1 text-[12px] text-ink-2 transition-colors hover:border-brand/60 hover:text-brand-ink disabled:opacity-50 ${FOCUS_RING}`}
+                >
+                  {refreshing ? "刷新中…" : "↻ 刷新"}
+                </button>
+                <button
+                  type="button"
+                  onClick={logout}
+                  className={`rounded-chip px-2 py-1 text-[12px] text-ink-3 transition-colors hover:text-ink-2 ${FOCUS_RING}`}
+                >
+                  退出
+                </button>
+              </>
+            ) : null}
+            <ThemeToggle compact />
+          </div>
+        </div>
+      </header>
+
+      <main className="relative z-10 mx-auto max-w-[1800px] px-4 py-4 xl:px-6">
+        {gate === "loading" ? (
+          <p
+            role="status"
+            className="flex items-center justify-center gap-2.5 py-20 text-sm text-ink-3"
+          >
+            <span aria-hidden="true" className="size-2 animate-blink rounded-full bg-brand" />
+            面板数据接入中…
+          </p>
+        ) : gate === "disabled" ? (
+          <div className="mx-auto mt-16 max-w-md rounded-pop border border-line bg-surface/80 px-8 py-10 text-center shadow-pop backdrop-blur-md">
+            <p className="font-data text-[10px] uppercase tracking-[0.3em] text-ink-3">
+              Not Enabled
+            </p>
+            <p className="mt-3 text-[15px] font-semibold text-ink">本站未启用管理面板</p>
+            <p className="mt-2 text-[13px] leading-relaxed text-ink-3">
+              在项目根 <code className="font-data text-[12px]">.env</code> 配置
+              <code className="font-data text-[12px]"> AUTO_NEWS_ADMIN_TOKEN</code>
+              （至少 16 位）后重启 web 服务即可开启。
+            </p>
+          </div>
+        ) : gate === "locked" ? (
+          <LoginCard onSuccess={() => void load()} />
+        ) : (
+          <motion.div variants={container} initial="hidden" animate="show">
+            {error ? (
+              <motion.div variants={item} className="mb-4">
+                <DataError message={error} onRetry={() => void load()} compact />
+              </motion.div>
+            ) : null}
+
+            {overview ? (
+              <div
+                className={`grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)] xl:grid-cols-[300px_minmax(0,1fr)_300px] ${
+                  refreshing ? "opacity-70 transition-opacity" : ""
+                }`}
+              >
+                {/* 左栏：告警 + 健康 */}
+                <motion.aside
+                  variants={item}
+                  aria-label="告警与系统健康"
+                  className="signal-list-scroll lg:sticky lg:top-[60px] lg:max-h-[calc(100vh-76px)] lg:overflow-y-auto lg:pr-1"
+                >
+                  <AlertRail overview={overview} alerts={alerts} onJump={selectTab} />
+                </motion.aside>
+
+                {/* 中栏：分区内容或单用户下钻 */}
+                <motion.div variants={item} className="min-w-0">
+                  {detail ? (
+                    <UserDetail detail={detail} onClose={() => setDetail(null)} />
+                  ) : (
+                    <>
+                      {tab === "overview" ? (
+                        <OverviewTab
+                          overview={overview}
+                          users={users}
+                          onJump={selectTab}
+                        />
+                      ) : null}
+                      {tab === "pipeline" ? <PipelineTab runs={overview.runs} /> : null}
+                      {tab === "users" ? (
+                        <UsersTab
+                          users={users}
+                          pendingRequests={overview.pendingSourceRequests}
+                          totalsByStatus={{
+                            sources: overview.totals.userSourcesByStatus,
+                            interests: overview.totals.interestsByStatus,
+                            requests: overview.totals.sourceRequestsByStatus,
+                          }}
+                          onSelect={(id) => void openUser(id)}
+                        />
+                      ) : null}
+                      {tab === "sources" ? (
+                        <SourcesTab
+                          sourceHealth={overview.sourceHealth}
+                          runs={overview.runs}
+                          canonicalSources={overview.totals.canonicalSources}
+                        />
+                      ) : null}
+                      {tab === "config" ? (
+                        <ConfigTab config={overview.config} site={overview.site} />
+                      ) : null}
+                    </>
+                  )}
+                  {detailLoading ? (
+                    <p role="status" className="mt-2 text-[11px] text-ink-3">
+                      正在加载用户详情…
+                    </p>
+                  ) : null}
+                  <p className="mt-4 pb-2 text-center text-[11px] leading-relaxed text-ink-3">
+                    面板为只读视图，不会修改任何数据 · 日期均为 UTC 日历日，时刻按北京时间显示
+                  </p>
+                </motion.div>
+
+                {/* 右栏：实时流 + 排行。lg 只有两栏时它落到内容下方、横排三格。 */}
+                <motion.aside
+                  variants={item}
+                  aria-label="实时流与排行"
+                  className="signal-list-scroll lg:col-span-2 xl:col-span-1 xl:sticky xl:top-[60px] xl:max-h-[calc(100vh-76px)] xl:overflow-y-auto xl:pl-1"
+                >
+                  <LiveRail
+                    comments={overview.recentComments}
+                    requests={overview.pendingSourceRequests}
+                    users={users}
+                    onSelectUser={(id) => void openUser(id)}
+                    className="grid items-start gap-3 lg:grid-cols-3 xl:grid-cols-1"
+                  />
+                </motion.aside>
+              </div>
+            ) : null}
+          </motion.div>
+        )}
+      </main>
+    </div>
+  );
+}

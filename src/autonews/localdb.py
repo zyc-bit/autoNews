@@ -15,7 +15,7 @@ import logging
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -2470,3 +2470,436 @@ async def is_complete_user_edition(
 
     status = await get_user_edition_status(db_path, report_date, user_id)
     return bool(status and status["is_complete"])
+
+
+# ---------------------------------------------------------------------------
+# Admin dashboard (read-only aggregates)
+# ---------------------------------------------------------------------------
+#
+# 这些查询只服务于 /admin 监控面板，全部只读。它们从不 SELECT
+# ``users.token``：那是用户的登录凭据，不能出现在任何面板响应里。
+# ``feedback``/``comments``/``favorites`` 的 ``created_at`` 与 ``report_date``
+# 同为 UTC 日历日（见 ``storage.report_date``），所以按 ``substr(created_at,1,10)``
+# 切片可以和日报日期直接对齐。
+
+# 面板列表类查询的默认上限，避免库变大后一次性拉全表。
+ADMIN_RUNS_LIMIT = 30
+ADMIN_COMMENTS_LIMIT = 30
+ADMIN_TOP_ITEMS_LIMIT = 15
+ADMIN_ACTIVITY_DAYS = 14
+
+_ADMIN_USER_COLUMNS = """
+    u.id, u.nickname, u.created_at, u.profile_updated_at,
+    CASE
+        WHEN u.profile_text IS NOT NULL AND TRIM(u.profile_text) <> '' THEN 1
+        ELSE 0
+    END AS has_profile
+"""
+
+
+async def admin_get_user(db_path: Path, user_id: int) -> dict[str, Any] | None:
+    """Return one user's non-secret columns, or None when the id is unknown."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            f"SELECT {_ADMIN_USER_COLUMNS}, u.profile_text, u.profile_feedback_cursor"
+            " FROM users u WHERE u.id = ?",
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        return None
+    user = dict(row)
+    user["has_profile"] = bool(user["has_profile"])
+    return user
+
+
+async def admin_totals(db_path: Path) -> dict[str, Any]:
+    """Site-wide row counts, including per-status breakdowns."""
+
+    async def scalar(db: aiosqlite.Connection, query: str) -> int:
+        cursor = await db.execute(query)
+        row = await cursor.fetchone()
+        return int(row[0] if row else 0)
+
+    async def grouped(db: aiosqlite.Connection, query: str) -> dict[str, int]:
+        cursor = await db.execute(query)
+        return {str(row[0]): int(row[1]) for row in await cursor.fetchall()}
+
+    async with _connect(db_path) as db:
+        totals: dict[str, Any] = {
+            "users": await scalar(db, "SELECT COUNT(*) FROM users"),
+            "items": await scalar(db, "SELECT COUNT(*) FROM items"),
+            "runs": await scalar(db, "SELECT COUNT(*) FROM runs"),
+            "edition_items": await scalar(db, "SELECT COUNT(*) FROM edition_items"),
+            "favorites": await scalar(db, "SELECT COUNT(*) FROM favorites"),
+            "comments": await scalar(db, "SELECT COUNT(*) FROM comments"),
+            "notifications": await scalar(db, "SELECT COUNT(*) FROM notifications"),
+            "canonical_sources": await scalar(
+                db, "SELECT COUNT(*) FROM canonical_sources"
+            ),
+            "user_editions": await scalar(db, "SELECT COUNT(*) FROM user_editions"),
+            "topic_weights": await scalar(
+                db, "SELECT COUNT(*) FROM user_topic_weights"
+            ),
+            "feedback_by_signal": await grouped(
+                db, "SELECT signal, COUNT(*) FROM feedback GROUP BY signal"
+            ),
+            "user_sources_by_status": await grouped(
+                db, "SELECT status, COUNT(*) FROM user_sources GROUP BY status"
+            ),
+            "interests_by_status": await grouped(
+                db,
+                "SELECT status, COUNT(*) FROM user_interest_subscriptions"
+                " GROUP BY status",
+            ),
+            "source_requests_by_status": await grouped(
+                db, "SELECT status, COUNT(*) FROM source_requests GROUP BY status"
+            ),
+        }
+    totals["feedback"] = sum(totals["feedback_by_signal"].values())
+    return totals
+
+
+async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
+    """Per-user activity aggregates in one pass (no N+1 over ``user_stats``).
+
+    ``last_active_at`` is the newest of that user's feedback, favorite, and
+    comment timestamps; SQLite's multi-argument ``MAX`` is scalar, and the
+    ``''`` fallbacks sort below any ISO timestamp, so an entirely inactive
+    user yields ``''`` which is normalised to ``None`` here.
+    """
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            f"""
+            SELECT {_ADMIN_USER_COLUMNS},
+                   COALESCE(fb.like_count, 0) AS like_count,
+                   COALESCE(fb.dislike_count, 0) AS dislike_count,
+                   COALESCE(fb.click_count, 0) AS click_count,
+                   COALESCE(fav.n, 0) AS favorite_count,
+                   COALESCE(cm.n, 0) AS comment_count,
+                   COALESCE(src.n, 0) AS source_count,
+                   COALESCE(isub.n, 0) AS interest_count,
+                   COALESCE(sr.n, 0) AS source_request_count,
+                   COALESCE(sr.pending, 0) AS pending_source_request_count,
+                   COALESCE(tw.n, 0) AS topic_weight_count,
+                   ed.report_date AS latest_edition_date,
+                   ed.item_count AS latest_edition_item_count,
+                   ed.is_complete AS latest_edition_complete,
+                   MAX(
+                       COALESCE(fb.last_at, ''),
+                       COALESCE(fav.last_at, ''),
+                       COALESCE(cm.last_at, '')
+                   ) AS last_active_at
+            FROM users u
+            LEFT JOIN (
+                SELECT user_id,
+                       SUM(CASE WHEN signal = 'like' THEN 1 ELSE 0 END) AS like_count,
+                       SUM(CASE WHEN signal = 'dislike' THEN 1 ELSE 0 END)
+                           AS dislike_count,
+                       SUM(CASE WHEN signal = 'click' THEN 1 ELSE 0 END)
+                           AS click_count,
+                       MAX(created_at) AS last_at
+                FROM feedback GROUP BY user_id
+            ) fb ON fb.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, COUNT(*) AS n, MAX(created_at) AS last_at
+                FROM favorites GROUP BY user_id
+            ) fav ON fav.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, COUNT(*) AS n, MAX(created_at) AS last_at
+                FROM comments GROUP BY user_id
+            ) cm ON cm.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, COUNT(*) AS n FROM user_sources
+                WHERE status = 'active' GROUP BY user_id
+            ) src ON src.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, COUNT(*) AS n FROM user_interest_subscriptions
+                WHERE status = 'active' GROUP BY user_id
+            ) isub ON isub.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, COUNT(*) AS n,
+                       SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending
+                FROM source_requests GROUP BY user_id
+            ) sr ON sr.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id, COUNT(*) AS n FROM user_topic_weights
+                GROUP BY user_id
+            ) tw ON tw.user_id = u.id
+            LEFT JOIN user_editions ed
+                ON ed.user_id = u.id
+               AND ed.report_date = (
+                    SELECT MAX(report_date) FROM user_editions e2
+                    WHERE e2.user_id = u.id
+                )
+            ORDER BY u.id ASC
+            """
+        )
+        rows = await cursor.fetchall()
+    users = []
+    for row in rows:
+        user = dict(row)
+        user["has_profile"] = bool(user["has_profile"])
+        user["last_active_at"] = user["last_active_at"] or None
+        if user["latest_edition_complete"] is not None:
+            user["latest_edition_complete"] = bool(user["latest_edition_complete"])
+        user["feedback_count"] = (
+            user["like_count"] + user["dislike_count"] + user["click_count"]
+        )
+        users.append(user)
+    return users
+
+
+async def admin_daily_activity(
+    db_path: Path, *, days: int = ADMIN_ACTIVITY_DAYS
+) -> list[dict[str, Any]]:
+    """Per-day edition size and engagement over the last ``days`` UTC days.
+
+    The returned list always covers the full calendar window in ascending
+    date order, so days without a run appear with ``has_run=False`` instead of
+    being silently skipped.
+    """
+
+    today = datetime.now(UTC).date()
+    window = [
+        (today - timedelta(days=offset)).isoformat()
+        for offset in range(days - 1, -1, -1)
+    ]
+    since = window[0]
+
+    async def by_date(db: aiosqlite.Connection, query: str) -> dict[str, Any]:
+        cursor = await db.execute(query, (since,))
+        return {str(row[0]): row for row in await cursor.fetchall()}
+
+    async with _connect(db_path) as db:
+        editions = await by_date(
+            db,
+            "SELECT report_date, COUNT(*) FROM edition_items"
+            " WHERE report_date >= ? GROUP BY report_date",
+        )
+        runs = await by_date(
+            db,
+            "SELECT report_date, run_id, generated_at FROM runs"
+            " WHERE report_date >= ?",
+        )
+        feedback = await by_date(
+            db,
+            "SELECT substr(created_at, 1, 10) AS day, COUNT(*),"
+            " COUNT(DISTINCT user_id) FROM feedback"
+            " WHERE substr(created_at, 1, 10) >= ? GROUP BY day",
+        )
+        comments = await by_date(
+            db,
+            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) FROM comments"
+            " WHERE substr(created_at, 1, 10) >= ? GROUP BY day",
+        )
+        personal = await by_date(
+            db,
+            "SELECT report_date, COUNT(*),"
+            " SUM(CASE WHEN is_complete = 1 THEN 1 ELSE 0 END)"
+            " FROM user_editions WHERE report_date >= ? GROUP BY report_date",
+        )
+
+    activity = []
+    for date in window:
+        run_row = runs.get(date)
+        feedback_row = feedback.get(date)
+        personal_row = personal.get(date)
+        activity.append(
+            {
+                "date": date,
+                "has_run": run_row is not None,
+                "run_id": run_row[1] if run_row else None,
+                "generated_at": run_row[2] if run_row else None,
+                "edition_items": int(editions[date][1]) if date in editions else 0,
+                "feedback": int(feedback_row[1]) if feedback_row else 0,
+                "active_users": int(feedback_row[2]) if feedback_row else 0,
+                "comments": int(comments[date][1]) if date in comments else 0,
+                "personal_editions": int(personal_row[1]) if personal_row else 0,
+                "complete_personal_editions": (
+                    int(personal_row[2] or 0) if personal_row else 0
+                ),
+            }
+        )
+    return activity
+
+
+async def admin_list_runs(
+    db_path: Path, *, limit: int = ADMIN_RUNS_LIMIT
+) -> list[dict[str, Any]]:
+    """Recent pipeline runs with decoded metadata and their edition size.
+
+    ``summary_markdown`` is deliberately not selected (it is the whole daily
+    report); only its length is reported so the panel can flag empty output.
+    """
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT r.report_date, r.run_id, r.generated_at, r.metadata_json,
+                   LENGTH(COALESCE(r.summary_markdown, '')) AS markdown_length,
+                   LENGTH(COALESCE(r.brief_zh, '')) AS brief_length,
+                   (
+                       SELECT COUNT(*) FROM edition_items e
+                       WHERE e.report_date = r.report_date
+                   ) AS edition_items
+            FROM runs r
+            ORDER BY r.report_date DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = await cursor.fetchall()
+    return [decode_run_row(row) for row in rows]
+
+
+async def admin_recent_comments(
+    db_path: Path, *, limit: int = ADMIN_COMMENTS_LIMIT
+) -> list[dict[str, Any]]:
+    """Newest comments across the whole site, with author and item titles."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT c.id, c.user_id, c.item_id, c.parent_id, c.body, c.created_at,
+                   u.nickname, i.title, i.title_zh
+            FROM comments c
+            LEFT JOIN users u ON u.id = c.user_id
+            LEFT JOIN items i ON i.id = c.item_id
+            ORDER BY c.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def admin_top_items(
+    db_path: Path, *, limit: int = ADMIN_TOP_ITEMS_LIMIT
+) -> list[dict[str, Any]]:
+    """Items with the most crowd engagement, ignoring items nobody touched."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT i.id, i.title, i.title_zh, i.source, i.url, i.total_score,
+                   COALESCE(fb.likes, 0) AS likes,
+                   COALESCE(fb.dislikes, 0) AS dislikes,
+                   COALESCE(fb.clicks, 0) AS clicks,
+                   COALESCE(fav.n, 0) AS favorites,
+                   COALESCE(cm.n, 0) AS comments,
+                   (
+                       SELECT MAX(report_date) FROM edition_items e
+                       WHERE e.item_id = i.id
+                   ) AS report_date
+            FROM items i
+            LEFT JOIN (
+                SELECT item_id,
+                       SUM(CASE WHEN signal = 'like' THEN 1 ELSE 0 END) AS likes,
+                       SUM(CASE WHEN signal = 'dislike' THEN 1 ELSE 0 END) AS dislikes,
+                       SUM(CASE WHEN signal = 'click' THEN 1 ELSE 0 END) AS clicks
+                FROM feedback GROUP BY item_id
+            ) fb ON fb.item_id = i.id
+            LEFT JOIN (
+                SELECT item_id, COUNT(*) AS n FROM favorites GROUP BY item_id
+            ) fav ON fav.item_id = i.id
+            LEFT JOIN (
+                SELECT item_id, COUNT(*) AS n FROM comments GROUP BY item_id
+            ) cm ON cm.item_id = i.id
+            WHERE COALESCE(fb.likes, 0) + COALESCE(fb.dislikes, 0)
+                + COALESCE(fb.clicks, 0) + COALESCE(fav.n, 0)
+                + COALESCE(cm.n, 0) > 0
+            ORDER BY (likes * 3 + favorites * 3 + comments * 2 + clicks) DESC,
+                     dislikes ASC, i.total_score DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def admin_list_source_requests(
+    db_path: Path, *, status: str | None = None, limit: int = 50
+) -> list[dict[str, Any]]:
+    """Source requests across all users, newest first, with author nicknames."""
+
+    query = """
+        SELECT s.*, u.nickname
+        FROM source_requests s
+        LEFT JOIN users u ON u.id = s.user_id
+    """
+    params: list[Any] = []
+    if status is not None:
+        query += " WHERE s.status = ?"
+        params.append(status)
+    query += " ORDER BY s.id DESC LIMIT ?"
+    params.append(limit)
+    async with _connect(db_path) as db:
+        cursor = await db.execute(query, params)
+        rows = await cursor.fetchall()
+    return [_decode_source_request_row(row) for row in rows]
+
+
+async def admin_user_comments(
+    db_path: Path, user_id: int, *, limit: int = 50
+) -> list[dict[str, Any]]:
+    """One user's newest comments joined with the commented item's titles."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT c.id, c.item_id, c.parent_id, c.body, c.created_at,
+                   i.title, i.title_zh
+            FROM comments c
+            LEFT JOIN items i ON i.id = c.item_id
+            WHERE c.user_id = ?
+            ORDER BY c.id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def admin_user_edition_history(
+    db_path: Path, user_id: int, *, limit: int = ADMIN_ACTIVITY_DAYS
+) -> list[dict[str, Any]]:
+    """Per-day materialized personal editions with their origin breakdown."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT e.report_date, e.is_complete, e.item_count, e.generated_at,
+                   e.base_run_id,
+                   SUM(CASE WHEN x.origin = 'core' THEN 1 ELSE 0 END) AS core_count,
+                   SUM(CASE WHEN x.origin = 'profile' THEN 1 ELSE 0 END)
+                       AS profile_count,
+                   SUM(CASE WHEN x.origin = 'source' THEN 1 ELSE 0 END)
+                       AS source_count,
+                   SUM(CASE WHEN x.origin = 'interest' THEN 1 ELSE 0 END)
+                       AS interest_count,
+                   SUM(CASE WHEN x.origin = 'explore' THEN 1 ELSE 0 END)
+                       AS explore_count
+            FROM user_editions e
+            LEFT JOIN user_edition_items x
+                ON x.user_id = e.user_id AND x.report_date = e.report_date
+            WHERE e.user_id = ?
+            GROUP BY e.report_date
+            ORDER BY e.report_date DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        )
+        rows = await cursor.fetchall()
+    history = []
+    for row in rows:
+        entry = dict(row)
+        entry["is_complete"] = bool(entry["is_complete"])
+        history.append(entry)
+    return history
+
