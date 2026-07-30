@@ -24,7 +24,7 @@ import * as api from "./api";
 import LoginDialog from "@/components/LoginDialog";
 import type { FeedbackSignal } from "./types";
 
-export type AuthUser = { id: string; nickname: string; createdAt: string };
+export type AuthUser = api.ApiUser;
 
 export type FeedbackState = {
   my: FeedbackSignal[];

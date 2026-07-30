@@ -466,6 +466,14 @@ export default function UsersTab({
                     >
                       {user.nickname}
                     </span>
+                    {user.isAdmin ? (
+                      <span
+                        className="font-data text-[9px] font-semibold text-brand-ink"
+                        title="管理员用户"
+                      >
+                        ADMIN
+                      </span>
+                    ) : null}
                     {user.hasProfile ? (
                       <span
                         className="font-data text-[9px] text-accent"

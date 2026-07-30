@@ -1,19 +1,21 @@
 """Admin monitoring and user-management panel: auth and payload assembly.
 
 The panel (``/admin``) is an operator view over the same SQLite business
-database that backs the public site. Its only management write is permanent
-user deletion; monitoring, configuration, and source-request views remain
-read-only. The panel is **disabled unless**
+database that backs the public site. Its management writes are registration
+review and permanent user deletion; monitoring, configuration, and
+source-request views remain read-only. The panel is **disabled unless**
 ``AUTO_NEWS_ADMIN_TOKEN`` is set in the project root ``.env``. When the token
 is unset, ``webapi`` answers every ``/api/admin/*`` path with 404 so the
 feature's existence is not observable.
 
-Authentication is deliberately independent of the nickname login: nickname
-login is password-less, so it can never carry an authorization decision. The
-admin credential is a single shared secret; the browser stores a
-``sha256`` digest of it (see :func:`session_value`) in the separate
-``autonews_admin`` HttpOnly cookie, so the plaintext token never rides in a
-cookie and the check stays stateless across restarts and workers.
+The configured shared secret remains the feature gate and recovery credential.
+Operators may authenticate either with its short-lived ``autonews_admin``
+cookie or with a user account explicitly marked as an administrator. Ordinary
+nickname login is password-less, so administrator accounts are protected from
+nickname-only token reissuance and their user token is rotated on promotion.
+The shared-secret cookie stores a ``sha256`` digest (see :func:`session_value`),
+so the plaintext token never rides in a cookie and the check stays stateless
+across restarts and workers.
 
 Unlike the rest of the JSON API, this module builds its **camelCase payloads
 directly** rather than returning snake_case rows for ``webapi`` to serialize.
@@ -594,6 +596,7 @@ def _user_summary(row: dict[str, Any], *, now: datetime) -> dict[str, Any]:
     return {
         "id": row["id"],
         "nickname": row["nickname"],
+        "isAdmin": bool(row["is_admin"]),
         "createdAt": row["created_at"],
         "lastActiveAt": row["last_active_at"],
         "lastActiveAgeHours": _age_hours(row["last_active_at"], now=now),

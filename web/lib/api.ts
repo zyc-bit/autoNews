@@ -55,7 +55,12 @@ export async function request<T>(method: string, path: string, body?: unknown): 
 
 // ---------- 契约 DTO（与后端字段名完全一致） ----------
 
-export type ApiUser = { id: string; nickname: string; createdAt: string };
+export type ApiUser = {
+  id: string;
+  nickname: string;
+  isAdmin: boolean;
+  createdAt: string;
+};
 export type ApiUserStats = { feedbackCount: number; favoriteCount: number };
 export type ApiMeResponse = { user: ApiUser; stats: ApiUserStats };
 

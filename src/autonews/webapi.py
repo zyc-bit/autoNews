@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -123,6 +124,7 @@ def _user_payload(user: dict[str, Any], stats: dict[str, int]) -> dict[str, Any]
         "user": {
             "id": user["id"],
             "nickname": user["nickname"],
+            "isAdmin": bool(user.get("is_admin", False)),
             "createdAt": user["created_at"],
         },
         "stats": {
@@ -328,6 +330,24 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="unauthenticated")
         return user
 
+    def has_shared_admin_session(request: Request) -> bool:
+        configured = app.state.settings.admin_token
+        cookie = request.cookies.get(admin.COOKIE_NAME)
+        return bool(
+            configured
+            and cookie
+            and admin.verify_session(configured, cookie)
+        )
+
+    def owns_user_session(request: Request, user: dict[str, Any]) -> bool:
+        cookie = request.cookies.get(COOKIE_NAME)
+        if not cookie:
+            return False
+        return secrets.compare_digest(
+            str(user["token"]).encode(),
+            cookie.encode(),
+        )
+
     def client_host(request: Request) -> str:
         return request.client.host if request.client else "unknown"
 
@@ -436,6 +456,24 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 user = await localdb.create_or_get_user(
                     db_path, payload.nickname, token=localdb.new_user_token()
                 )
+        if (
+            user.get("is_admin")
+            and not owns_user_session(request, user)
+            and not has_shared_admin_session(request)
+        ):
+            # Nicknames are otherwise passwordless.  Once an account carries
+            # administrator privileges, knowing its public nickname must not
+            # be enough to obtain its long-lived user token.  A valid existing
+            # user session may renew itself; recovery on a new device first
+            # authenticates through the shared administrator password.
+            logger.warning(
+                "blocked passwordless administrator nickname login from %s",
+                client_host(request),
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="管理员账号不能通过昵称免密登录，请先使用管理员共享口令",
+            )
         login = await localdb.record_user_login(
             db_path,
             user["id"],
@@ -877,11 +915,15 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="not found")
         return token
 
-    def require_admin(request: Request) -> None:
+    async def require_admin(request: Request) -> None:
         configured = require_admin_enabled()
         cookie = request.cookies.get(admin.COOKIE_NAME)
-        if not cookie or not admin.verify_session(configured, cookie):
-            raise HTTPException(status_code=401, detail="admin authentication required")
+        if cookie and admin.verify_session(configured, cookie):
+            return
+        user = await current_user(request)
+        if user is not None and user.get("is_admin"):
+            return
+        raise HTTPException(status_code=401, detail="admin authentication required")
 
     @app.post("/api/admin/session")
     async def admin_login(
@@ -928,19 +970,19 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.get("/api/admin/overview")
     async def admin_overview(request: Request) -> dict:
-        require_admin(request)
+        await require_admin(request)
         db_path = await ensure_db()
         return await admin.build_overview(app.state.settings, db_path)
 
     @app.get("/api/admin/users")
     async def admin_users(request: Request) -> dict:
-        require_admin(request)
+        await require_admin(request)
         db_path = await ensure_db()
         return await admin.build_user_list(db_path)
 
     @app.get("/api/admin/registration-requests")
     async def admin_registration_requests(request: Request) -> dict:
-        require_admin(request)
+        await require_admin(request)
         db_path = await ensure_db()
         rows = await localdb.list_pending_registration_requests(db_path)
         return {
@@ -952,7 +994,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def resolve_registration_request(
         request_id: int, request: Request, *, approve: bool
     ) -> dict:
-        require_admin(request)
+        await require_admin(request)
         db_path = await ensure_db()
         try:
             if approve:
@@ -999,7 +1041,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.get("/api/admin/users/{user_id}")
     async def admin_user(user_id: int, request: Request) -> dict:
-        require_admin(request)
+        await require_admin(request)
         db_path = await ensure_db()
         detail = await admin.build_user_detail(db_path, user_id)
         if detail is None:
@@ -1010,7 +1052,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def admin_delete_user(
         user_id: int, request: Request, response: Response
     ) -> dict:
-        require_admin(request)
+        await require_admin(request)
         db_path = await ensure_db()
         browser_user = await current_user(request)
         if not await localdb.delete_user(db_path, user_id):

@@ -4,7 +4,8 @@
 // 运维视图，字段多、嵌套深，且只有 /admin 页面消费。请求原语复用 api.ts 的
 // request()，因此错误语义（ApiError、status=0 表示网络失败）与全站一致。
 //
-// 身份靠独立的 HttpOnly cookie autonews_admin（见后端 src/autonews/admin.py）。
+// 身份可来自管理员用户的 autonews_token，或共享口令签发的独立 HttpOnly
+// cookie autonews_admin（见后端 src/autonews/admin.py）。
 // 两个关键状态码约定：
 //   404 = 本站未启用管理面板（.env 未配置 AUTO_NEWS_ADMIN_TOKEN）
 //   401 = 已启用但未登录/会话失效
@@ -195,6 +196,7 @@ export type AdminOverview = {
 export type AdminUserSummary = {
   id: number;
   nickname: string;
+  isAdmin: boolean;
   createdAt: string;
   lastActiveAt: string | null;
   lastActiveAgeHours: number | null;

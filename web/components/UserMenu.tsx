@@ -1,7 +1,7 @@
 "use client";
 
 // 顶栏/侧栏的用户入口：未登录显示「登录」按钮（唤起昵称登录框）；
-// 已登录显示昵称 + 小菜单（我的画像 / 切换账号——切换即再以新昵称登录一次）。
+// 已登录显示昵称 + 小菜单（我的画像 / 管理后台 / 切换账号）。
 // 身份状态来自 useUser()（/api/me 判定），本组件不持有状态。
 // compact 用于顶栏（菜单向下展开），否则用于侧栏底部（菜单向上展开）。
 
@@ -74,6 +74,11 @@ export default function UserMenu({ compact = false }: { compact?: boolean }) {
             <a href="/profile" role="menuitem" className={itemCls} onClick={() => setMenuOpen(false)}>
               我的画像
             </a>
+            {user.isAdmin ? (
+              <a href="/admin" role="menuitem" className={itemCls} onClick={() => setMenuOpen(false)}>
+                管理后台
+              </a>
+            ) : null}
             <button
               type="button"
               role="menuitem"

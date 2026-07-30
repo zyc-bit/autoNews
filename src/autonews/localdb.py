@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS users (
     profile_text TEXT,
     profile_updated_at TEXT,
     profile_feedback_cursor INTEGER NOT NULL DEFAULT 0,
+    is_admin INTEGER NOT NULL DEFAULT 0 CHECK(is_admin IN (0, 1)),
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_login_history (
@@ -440,6 +441,14 @@ async def _init_web_db_locked(db_path: Path) -> None:
             ON items (last_seen_date)
             """
         )
+
+        cursor = await db.execute("PRAGMA table_info(users)")
+        user_columns = {row["name"] for row in await cursor.fetchall()}
+        if "is_admin" not in user_columns:
+            await db.execute(
+                "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL "
+                "DEFAULT 0 CHECK(is_admin IN (0, 1))"
+            )
 
         cursor = await db.execute("PRAGMA table_info(comments)")
         columns = {row["name"] for row in await cursor.fetchall()}
@@ -1103,6 +1112,7 @@ async def create_user(db_path: Path, nickname: str, *, token: str) -> dict[str, 
         "id": user_id,
         "nickname": nickname,
         "token": token,
+        "is_admin": False,
         "created_at": created_at,
     }
 
@@ -1153,6 +1163,7 @@ async def create_or_get_user(
                 "profile_text": None,
                 "profile_updated_at": None,
                 "profile_feedback_cursor": 0,
+                "is_admin": False,
                 "created_at": created_at,
             }
         except BaseException:
@@ -1161,7 +1172,9 @@ async def create_or_get_user(
 
 
 def _decode_user_row(row: aiosqlite.Row) -> dict[str, Any]:
-    return dict(row)
+    user = dict(row)
+    user["is_admin"] = bool(user.get("is_admin", 0))
+    return user
 
 
 async def get_user_by_token(db_path: Path, token: str) -> dict[str, Any] | None:
@@ -1185,6 +1198,55 @@ async def list_users(db_path: Path) -> list[dict[str, Any]]:
         cursor = await db.execute("SELECT * FROM users ORDER BY id ASC")
         rows = await cursor.fetchall()
     return [_decode_user_row(row) for row in rows]
+
+
+async def set_user_admin(
+    db_path: Path,
+    user_id: int,
+    *,
+    is_admin: bool,
+    rotate_token_on_promotion: bool = True,
+) -> dict[str, Any] | None:
+    """Change one user's administrator role and return the updated row.
+
+    Promoting an account rotates its ordinary login token by default.  The
+    nickname login endpoint deliberately refuses to reissue an administrator's
+    token unless the caller already owns that user session or has first
+    authenticated with the shared administrator password.  Rotating here
+    therefore invalidates any nickname-only sessions that may have been issued
+    before the account carried elevated privileges.
+    """
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return None
+
+            was_admin = bool(row["is_admin"])
+            rotate_token = is_admin and not was_admin and rotate_token_on_promotion
+            if rotate_token:
+                await db.execute(
+                    "UPDATE users SET is_admin = 1, token = ? WHERE id = ?",
+                    (new_user_token(), user_id),
+                )
+            else:
+                await db.execute(
+                    "UPDATE users SET is_admin = ? WHERE id = ?",
+                    (int(is_admin), user_id),
+                )
+
+            cursor = await db.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+            updated = await cursor.fetchone()
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return _decode_user_row(updated)
 
 
 _REGISTRATION_REQUEST_COLUMNS = """
@@ -3583,7 +3645,7 @@ ADMIN_TOP_ITEMS_LIMIT = 15
 ADMIN_ACTIVITY_DAYS = 14
 
 _ADMIN_USER_COLUMNS = """
-    u.id, u.nickname, u.created_at, u.profile_updated_at,
+    u.id, u.nickname, u.is_admin, u.created_at, u.profile_updated_at,
     CASE
         WHEN u.profile_text IS NOT NULL AND TRIM(u.profile_text) <> '' THEN 1
         ELSE 0
@@ -3604,6 +3666,7 @@ async def admin_get_user(db_path: Path, user_id: int) -> dict[str, Any] | None:
     if row is None:
         return None
     user = dict(row)
+    user["is_admin"] = bool(user["is_admin"])
     user["has_profile"] = bool(user["has_profile"])
     return user
 
@@ -3735,6 +3798,7 @@ async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
     users = []
     for row in rows:
         user = dict(row)
+        user["is_admin"] = bool(user["is_admin"])
         user["has_profile"] = bool(user["has_profile"])
         user["last_active_at"] = user["last_active_at"] or None
         if user["latest_edition_complete"] is not None:

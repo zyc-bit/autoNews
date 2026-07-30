@@ -109,8 +109,9 @@ function LoginCard({ onSuccess }: { onSuccess: () => void }) {
         管理员监控面板
       </h1>
       <p className="relative mt-1.5 text-[13px] leading-relaxed text-ink-3">
-        输入 <code className="font-data text-[12px]">AUTO_NEWS_ADMIN_TOKEN</code>{" "}
-        配置的口令。登录后可查看运行状态并管理用户。
+        管理员用户会凭当前账号直接进入；也可输入
+        <code className="font-data text-[12px]"> AUTO_NEWS_ADMIN_TOKEN</code>{" "}
+        配置的共享口令。
       </p>
       <input
         type="password"
@@ -255,15 +256,16 @@ export default function AdminPage() {
     [load],
   );
 
-  async function logout() {
+  async function clearSharedSession() {
     try {
       await adminApi.adminLogout();
-    } finally {
       setOverview(null);
       setUsers([]);
       setRegistrationRequests([]);
       setDetail(null);
-      setGate("locked");
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "清除共享口令会话失败");
     }
   }
 
@@ -335,10 +337,10 @@ export default function AdminPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={logout}
+                  onClick={clearSharedSession}
                   className={`rounded-chip px-2 py-1 text-[12px] text-ink-3 transition-colors hover:text-ink-2 ${FOCUS_RING}`}
                 >
-                  退出
+                  清除口令会话
                 </button>
               </>
             ) : null}

@@ -81,6 +81,11 @@ export default function UserDetail({
               <h2 className="font-display text-lg font-semibold text-ink">
                 {user?.nickname ?? "未知用户"}
               </h2>
+              {user?.isAdmin ? (
+                <p className="mt-0.5 font-data text-[10px] font-semibold uppercase tracking-[0.16em] text-brand-ink">
+                  Administrator
+                </p>
+              ) : null}
               <p className="mt-0.5 text-[11px] text-ink-3">
                 注册于 {formatDateTime(user?.createdAt ?? null)}
                 {user?.lastActiveAt
