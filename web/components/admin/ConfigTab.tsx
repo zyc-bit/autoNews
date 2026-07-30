@@ -37,6 +37,7 @@ const CONFIGURED_LABELS: Record<string, string> = {
 /** 个人版配额键 → 中文标签。 */
 const PERSONAL_LABELS: Record<string, string> = {
   dailyLimit: "每日条数上限",
+  candidateLookbackHours: "候选回溯小时",
   coreSlots: "全员核心位",
   explicitSlots: "显式订阅位",
   exploreSlots: "探索位",

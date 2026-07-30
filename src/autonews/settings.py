@@ -71,6 +71,9 @@ class AppSettings(BaseSettings):
     personal_items_per_user: int = Field(default=3, ge=0)
     # 「我的专属内容」每日完整版本的目标条数。候选不足时可少于该值。
     personal_daily_limit: int = Field(default=30, ge=1, le=100)
+    # 个人推荐候选的最小回溯窗口。公共日报仍由 CLI 的 --since 控制；
+    # 当 --since 更长时，个人候选不会反向缩短。
+    personal_candidate_lookback_hours: int = Field(default=48, ge=1, le=720)
     # 全员共享的当日重要内容保底位。
     personal_core_slots: int = Field(default=8, ge=0, le=100)
     # 用户明确订阅的信息源或自然语言检索命中保留位。
@@ -369,6 +372,9 @@ def load_project_settings(
         ),
         personal_daily_limit=int(
             raw_env.get("AUTO_NEWS_PERSONAL_DAILY_LIMIT") or 30
+        ),
+        personal_candidate_lookback_hours=int(
+            raw_env.get("AUTO_NEWS_PERSONAL_CANDIDATE_LOOKBACK_HOURS") or 48
         ),
         personal_core_slots=int(
             raw_env.get("AUTO_NEWS_PERSONAL_CORE_SLOTS") or 8

@@ -417,6 +417,143 @@ async def test_no_ai_workflow_applies_arxiv_soft_cap(project_root, monkeypatch):
     assert run.metadata["max_arxiv_ratio_target"] == 0.4
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_ai", [False, True])
+async def test_personal_candidates_use_48h_while_public_run_stays_24h(
+    project_root, monkeypatch, tmp_path, use_ai
+):
+    settings = load_project_settings(project_root, require_openai_key=False)
+    topics = load_topics(settings.topics_path)
+    sources = load_sources(settings.sources_path)
+    settings.local_web_db_path = tmp_path / "personal-window.sqlite3"
+    settings.personal_daily_limit = 3
+    settings.personal_core_slots = 0
+    settings.personal_explicit_slots = 0
+    settings.personal_explore_slots = 0
+
+    user = await localdb.create_user(
+        settings.local_web_db_path,
+        "window-user",
+        token="window-token",
+    )
+    await localdb.add_feedback(
+        settings.local_web_db_path,
+        user["id"],
+        "profile-seed",
+        "like",
+    )
+    await localdb.apply_topic_weight(
+        settings.local_web_db_path,
+        user["id"],
+        "ai4s",
+        1.0,
+        ema_lambda=0.2,
+    )
+
+    anchor = datetime(2026, 7, 30, 8, tzinfo=UTC)
+    monkeypatch.setattr(workflow, "utc_now", lambda: anchor)
+
+    records = [
+        SourceRecord(
+            id="recent-12h",
+            title="AI for science recent protein design",
+            summary="Scientific discovery inside the public daily window.",
+            url="https://example.org/recent-12h",
+            source="Example",
+            source_type="rss",
+            published_at=anchor - timedelta(hours=12),
+        ),
+        SourceRecord(
+            id="personal-36h",
+            title="AI for science materials discovery update",
+            summary="Protein design candidate inside the personal window.",
+            url="https://example.org/personal-36h",
+            source="Example",
+            source_type="rss",
+            published_at=anchor - timedelta(hours=36),
+        ),
+        SourceRecord(
+            id="stale-49h",
+            title="AI for science stale discovery update",
+            summary="Protein design candidate outside the personal window.",
+            url="https://example.org/stale-49h",
+            source="Example",
+            source_type="rss",
+            published_at=anchor - timedelta(hours=49),
+        ),
+    ]
+    fetch_windows: list[timedelta] = []
+
+    async def fake_fetch(*_args, **kwargs):
+        fetch_windows.append(kwargs["since_delta"])
+        return FetchResult(
+            records=records,
+            stats=[SourceStat(name="example", source_type="rss", status="ok", count=3)],
+        )
+
+    pipeline_urls: list[str] = []
+
+    async def fake_pipeline(self, *, items, since, limit, on_progress=None):
+        pipeline_urls.extend(item.url for item in items)
+        selected = items[:limit]
+        return SimpleNamespace(
+            items=selected,
+            brief_zh="",
+            stage_stats={},
+            themes=[],
+            selected_item_ids=[item.id for item in selected],
+            risk_flags=[],
+        )
+
+    monkeypatch.setattr(workflow, "fetch_all_sources", fake_fetch)
+    monkeypatch.setattr(
+        workflow.OpenAINewsOrchestrator,
+        "run_pipeline",
+        fake_pipeline,
+    )
+    monkeypatch.setattr(
+        workflow.OpenAINewsOrchestrator,
+        "analyze_items",
+        _passthrough_analyze,
+    )
+
+    run = await run_news_workflow(
+        settings=settings,
+        topics=topics,
+        sources=sources,
+        since="24h",
+        limit=3,
+        dry_run=False,
+        use_ai=use_ai,
+    )
+
+    assert fetch_windows == [timedelta(hours=48)]
+    assert [item.url for item in run.items] == ["https://example.org/recent-12h"]
+    if use_ai:
+        assert pipeline_urls == ["https://example.org/recent-12h"]
+    assert run.since == "24h"
+    assert run.metadata["records_collected"] == 1
+    assert run.metadata["records_by_type"] == {"rss": 1}
+    assert run.metadata["personal_candidate_lookback_hours"] == 48
+    assert run.metadata["personal_candidate_records_collected"] == 2
+
+    personal_items = await localdb.list_user_edition_items(
+        settings.local_web_db_path,
+        run.generated_at.date().isoformat(),
+        user["id"],
+    )
+    assert {item["url"] for item in personal_items} == {
+        "https://example.org/recent-12h",
+        "https://example.org/personal-36h",
+    }
+    older_item = next(
+        item
+        for item in personal_items
+        if item["url"] == "https://example.org/personal-36h"
+    )
+    assert older_item["origin"] == "profile"
+
+
 # ---------------------------------------------------------------------------
 # 个人订阅源通道（_run_personal_sources）
 # ---------------------------------------------------------------------------
@@ -501,9 +638,11 @@ async def test_personal_sources_writes_user_edition_items(
     await _upsert_personal_source(db_path, user2["id"], "https://u2.example/feed")
 
     fetched_urls: list[list[str]] = []
+    fetched_windows: list[timedelta] = []
 
-    async def fake_fetch(rss_sources, **_kwargs):
+    async def fake_fetch(rss_sources, **kwargs):
         fetched_urls.append([source.url for source in rss_sources])
+        fetched_windows.append(kwargs["since_delta"])
         return _fetch_ok([source.url for source in rss_sources])
 
     analyzed: list[list[str]] = []
@@ -526,13 +665,14 @@ async def test_personal_sources_writes_user_edition_items(
         public_candidates=[],
         global_items=[],
         public_source_urls=set(),
-        since_delta=timedelta(hours=24),
+        since_delta=timedelta(hours=48),
         report_date_str="2026-07-24",
         run_ai=True,
     )
 
     # 过期源未被抓取；两位用户的 URL 并集只抓一次、去重条目只分析一次。
     assert len(fetched_urls) == 1
+    assert fetched_windows == [timedelta(hours=48)]
     assert set(fetched_urls[0]) == {
         "https://u1.example/feed",
         "https://u2.example/feed",
@@ -1104,6 +1244,7 @@ async def test_identical_saved_query_runs_once_and_fans_out(
         )
 
     calls: list[str] = []
+    query_windows: list[timedelta] = []
     record = SourceRecord(
         id="neurips-paper",
         title="Efficient Test-time Agents",
@@ -1115,8 +1256,9 @@ async def test_identical_saved_query_runs_once_and_fans_out(
         metadata={"venue": "39th NeurIPS 2026", "content_type": "paper"},
     )
 
-    async def fake_academic(query, **_kwargs):
+    async def fake_academic(query, **kwargs):
         calls.append(query)
+        query_windows.append(kwargs["since_delta"])
         return FetchResult(
             records=[record],
             stats=[SourceStat(name="OpenAlex", source_type="openalex", status="ok", count=1)],
@@ -1131,12 +1273,13 @@ async def test_identical_saved_query_runs_once_and_fans_out(
         public_candidates=[],
         global_items=[],
         public_source_urls=set(),
-        since_delta=timedelta(hours=24),
+        since_delta=timedelta(hours=48),
         report_date_str="2026-07-27",
         run_ai=False,
     )
 
     assert len(calls) == 1
+    assert query_windows == [timedelta(hours=48)]
     for user in users:
         rows = await localdb.list_user_edition_items(
             settings.local_web_db_path, "2026-07-27", user["id"]
@@ -1182,6 +1325,7 @@ async def test_identical_general_direction_searches_live_web_once_and_fans_out(
         )
 
     calls: list[str] = []
+    query_windows: list[timedelta] = []
     record = SourceRecord(
         id="general-live-result",
         title="Atlas unveils R1",
@@ -1192,8 +1336,9 @@ async def test_identical_general_direction_searches_live_web_once_and_fans_out(
         published_at=datetime.now(UTC),
     )
 
-    async def fake_general(query, **_kwargs):
+    async def fake_general(query, **kwargs):
         calls.append(query)
+        query_windows.append(kwargs["since_delta"])
         return FetchResult(records=[record])
 
     monkeypatch.setattr(workflow, "fetch_general_query", fake_general)
@@ -1205,12 +1350,13 @@ async def test_identical_general_direction_searches_live_web_once_and_fans_out(
         public_candidates=[],
         global_items=[],
         public_source_urls=set(),
-        since_delta=timedelta(hours=24),
+        since_delta=timedelta(hours=48),
         report_date_str="2026-07-27",
         run_ai=False,
     )
 
     assert len(calls) == 1
+    assert query_windows == [timedelta(hours=48)]
     assert '"embodied AI startup product launch"' in calls[0]
     for user in users:
         rows = await localdb.list_user_edition_items(

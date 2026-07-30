@@ -141,6 +141,7 @@ def test_timeout_defaults_are_relaxed(project_root):
     assert settings.agent_reasoning_effort is None
     assert settings.lark_timeout == 300
     assert settings.personal_daily_limit == 30
+    assert settings.personal_candidate_lookback_hours == 48
     assert settings.personal_core_slots == 8
     assert settings.personal_explicit_slots == 9
     assert settings.personal_explore_slots == 3
@@ -157,6 +158,7 @@ def test_timeout_defaults_are_relaxed(project_root):
 def test_personal_edition_quota_settings(project_root):
     (project_root / ".env").write_text(
         "AUTO_NEWS_PERSONAL_DAILY_LIMIT=24\n"
+        "AUTO_NEWS_PERSONAL_CANDIDATE_LOOKBACK_HOURS=72\n"
         "AUTO_NEWS_PERSONAL_CORE_SLOTS=6\n"
         "AUTO_NEWS_PERSONAL_EXPLICIT_SLOTS=10\n"
         "AUTO_NEWS_PERSONAL_EXPLORE_SLOTS=2\n"
@@ -174,6 +176,7 @@ def test_personal_edition_quota_settings(project_root):
     settings = load_project_settings(project_root, require_openai_key=False)
 
     assert settings.personal_daily_limit == 24
+    assert settings.personal_candidate_lookback_hours == 72
     assert settings.personal_core_slots == 6
     assert settings.personal_explicit_slots == 10
     assert settings.personal_explore_slots == 2
@@ -191,6 +194,17 @@ def test_personal_edition_quota_settings(project_root):
 def test_personal_query_concurrency_is_range_checked(project_root, value):
     (project_root / ".env").write_text(
         f"AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY={value}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+@pytest.mark.parametrize("value", [0, 721])
+def test_personal_candidate_lookback_is_range_checked(project_root, value):
+    (project_root / ".env").write_text(
+        f"AUTO_NEWS_PERSONAL_CANDIDATE_LOOKBACK_HOURS={value}\n",
         encoding="utf-8",
     )
 

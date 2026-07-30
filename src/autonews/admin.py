@@ -417,6 +417,7 @@ def _config_payload(settings: AppSettings) -> dict[str, Any]:
         "larkTimezone": settings.lark_timezone,
         "personal": {
             "dailyLimit": settings.personal_daily_limit,
+            "candidateLookbackHours": settings.personal_candidate_lookback_hours,
             "coreSlots": settings.personal_core_slots,
             "explicitSlots": settings.personal_explicit_slots,
             "exploreSlots": settings.personal_explore_slots,

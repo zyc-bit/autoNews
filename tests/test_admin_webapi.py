@@ -510,6 +510,7 @@ async def test_overview_config_is_non_secret_only(settings, make_client):
     assert config["configured"]["larkBase"] is True
     assert config["configured"]["larkWiki"] is False
     assert config["configured"]["httpProxy"] is False
+    assert config["personal"]["candidateLookbackHours"] == 48
 
 
 # ---------------------------------------------------------------------------

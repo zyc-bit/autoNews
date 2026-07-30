@@ -123,13 +123,20 @@ def sample_records(now: datetime | None = None) -> list[SourceRecord]:
     return records
 
 
-def _summarize_sources(fetch_result: FetchResult) -> dict[str, object]:
+def _summarize_sources(
+    fetch_result: FetchResult,
+    *,
+    records: list[SourceRecord] | None = None,
+) -> dict[str, object]:
     """把逐源健康统计压缩成可入库的运行元数据。"""
 
     by_type = Counter()
-    for stat in fetch_result.stats:
-        if stat.status == "ok":
-            by_type[stat.source_type] += stat.count
+    if records is None:
+        for stat in fetch_result.stats:
+            if stat.status == "ok":
+                by_type[stat.source_type] += stat.count
+    else:
+        by_type.update(record.source_type for record in records)
     return {
         "sources_total": len(fetch_result.stats),
         "sources_ok": fetch_result.ok_sources,
@@ -723,37 +730,76 @@ async def run_news_workflow(
             on_progress(message)
 
     since_delta = parse_duration(since)
+    personal_since_delta = max(
+        since_delta,
+        timedelta(hours=settings.personal_candidate_lookback_hours),
+    )
     _progress("初始化本地数据库…")
     await init_db(settings.database_path)
     seen_keys = await load_seen_keys(settings.database_path)
     _progress(f"加载历史去重键 {len(seen_keys)} 条")
 
-    metadata: dict[str, object] = {"seen_keys_loaded": len(seen_keys)}
+    metadata: dict[str, object] = {
+        "seen_keys_loaded": len(seen_keys),
+        "personal_candidate_lookback_hours": round(
+            personal_since_delta.total_seconds() / 3600,
+            2,
+        ),
+    }
+    personal_public_records: list[SourceRecord]
 
     if dry_run:
         records = sample_records()
+        personal_public_records = records
         _progress(f"dry-run:使用样例数据 {len(records)} 条")
     else:
-        _progress(f"抓取信源中(回溯窗口 {since},{len(sources.active)} 个启用源并行)…")
+        collection_started_at = utc_now()
+        _progress(
+            f"抓取信源中(公共窗口 {since}，个人候选窗口 "
+            f"{personal_since_delta.total_seconds() / 3600:g}h，"
+            f"{len(sources.active)} 个启用源并行)…"
+        )
         fetch_result = await fetch_all_sources(
             topics.topics,
             sources.active,
-            since_delta=since_delta,
-            per_topic_limit=max(10, limit),
+            # 公共源只抓一次宽池，随后在内存中切出公共版原窗口，避免为
+            # 个人推荐重复请求 RSS 和学术 API。
+            since_delta=personal_since_delta,
+            # Semantic Scholar caps one search response at 100 results.
+            per_topic_limit=min(100, max(10, limit, settings.triage_cap)),
             proxy=settings.http_proxy,
             contact_email=settings.contact_email,
             semantic_scholar_api_key=settings.semantic_scholar_api_key,
             timeout=settings.fetch_timeout,
         )
-        records = fetch_result.records
-        metadata.update(_summarize_sources(fetch_result))
+        personal_cutoff = collection_started_at - personal_since_delta
+        public_cutoff = collection_started_at - since_delta
+        personal_public_records = [
+            record
+            for record in fetch_result.records
+            if record.published_at >= personal_cutoff
+        ]
+        records = [
+            record
+            for record in personal_public_records
+            if record.published_at >= public_cutoff
+        ]
+        metadata["personal_candidate_records_collected"] = len(
+            personal_public_records
+        )
+        metadata.update(_summarize_sources(fetch_result, records=records))
         failed = fetch_result.failed_sources
         _progress(
-            f"抓取完成:{len(records)} 条原始记录,来源 {fetch_result.ok_sources} 成功"
+            f"抓取完成:{len(records)} 条公共窗口记录、"
+            f"{len(personal_public_records)} 条个人候选记录，"
+            f"来源 {fetch_result.ok_sources} 成功"
             + (f",{len(failed)} 失败({', '.join(s.name for s in failed[:4])}…)" if failed else "")
         )
         try:
-            _enforce_publication_gate(fetch_result, settings)
+            _enforce_publication_gate(
+                FetchResult(records=records, stats=fetch_result.stats),
+                settings,
+            )
         except PublicationGateError as exc:
             _progress(f"停止发布并保留上一正式版本:{exc}")
             raise
@@ -765,7 +811,6 @@ async def run_news_workflow(
 
     run_ai = use_ai and not dry_run
     explore_pool: list[CandidateItem] = []
-    public_candidates: list[CandidateItem] = []
     if run_ai:
         # 软预筛：保留关键词命中的边缘条目，交给 triage 智能体做语义判断。
         candidates = score_and_dedupe(
@@ -796,7 +841,6 @@ async def run_news_workflow(
         if brief_zh:
             metadata["brief_zh"] = brief_zh
         explore_pool = candidates
-        public_candidates = candidates
     else:
         # 严格路径（--no-ai / dry-run）：按 min_score 硬阈值确定最终报告。
         # 该路径保持完全确定性，不追加探索位（探索位只挂在 AI 管线路径上）。
@@ -811,7 +855,6 @@ async def run_news_workflow(
         _progress(f"筛选出 {len(items)} 条入选信号")
         metadata["items_selected"] = len(items)
         metadata["records_collected"] = len(records)
-        public_candidates = list(items)
 
         # ``--no-ai`` still deserves the same visual metadata. Only final
         # selected items that lack an RSS/API thumbnail are fetched, once,
@@ -922,19 +965,29 @@ async def run_news_workflow(
         and run.metadata.get("localdb") == "synced"
         and settings.personal_daily_limit > 0
     ):
+        # 个人画像补位也必须来自完整的宽窗口公共池；仅放宽个人 URL 和
+        # 保存检索会让普通公共候选仍停留在公共日报的较短窗口。
+        personal_public_candidates = score_and_dedupe(
+            personal_public_records,
+            topics.topics,
+            seen_keys,
+            limit=settings.triage_cap,
+            soft=run_ai,
+            max_arxiv_ratio=settings.max_arxiv_ratio,
+        )
         # 为所有用户物化完整个人日报：公共抓取结果直接复用，个人 URL
         # 与保存检索分别求并集去重后 fan-out；失败不影响全局日报。
         await _run_personal_editions(
             settings,
             topics,
             seen_keys=seen_keys,
-            public_records=records,
-            public_candidates=public_candidates,
+            public_records=personal_public_records,
+            public_candidates=personal_public_candidates,
             global_items=items,
             public_source_urls={
                 canonicalize_source_url(source.url) for source in sources.active
             },
-            since_delta=since_delta,
+            since_delta=personal_since_delta,
             report_date_str=report_date(run),
             base_run_id=run.id,
             run_ai=run_ai,
