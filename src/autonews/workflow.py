@@ -51,6 +51,12 @@ from autonews.scoring import (
     score_explicit_records,
 )
 from autonews.settings import AppSettings
+from autonews.source_notifications import (
+    SourceFetchEvidence,
+    configured_source_evidence,
+    notify_sources_without_updates,
+    previous_local_day_window,
+)
 from autonews.sources import RssSource, SourcesConfig
 from autonews.storage import (
     init_db,
@@ -63,6 +69,7 @@ from autonews.storage import (
 )
 from autonews.timeutils import parse_duration
 from autonews.topics import TopicsConfig
+from autonews.url_safety import configure_allowed_special_networks
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +330,7 @@ async def _run_personal_editions(
     since_delta: timedelta,
     report_date_str: str,
     base_run_id: str | None = None,
+    public_source_evidence: dict[str, SourceFetchEvidence] | None = None,
     run_ai: bool,
     on_progress: Callable[[str], None] | None = None,
 ) -> None:
@@ -339,7 +347,8 @@ async def _run_personal_editions(
 
     try:
         db = settings.local_web_db_path
-        now_iso = utc_now().isoformat()
+        notification_now = utc_now()
+        now_iso = notification_now.isoformat()
         await localdb.mark_user_sources_expired(db, now_iso=now_iso)
         await localdb.mark_interest_subscriptions_expired(db, now_iso=now_iso)
         users = await localdb.list_users(db)
@@ -390,11 +399,31 @@ async def _run_personal_editions(
         )
 
         personal_fetch = FetchResult()
+        # ``since_delta`` is primarily a recommendation candidate window and
+        # can be configured as low as one hour.  URL-source notices need the
+        # whole previous local calendar day, so widen this fetch just enough to
+        # cover that boundary.  This is recalculated here because the public AI
+        # pipeline may have been running for hours before personal sources begin.
+        source_fetch_reference = utc_now()
+        notification_window = previous_local_day_window(
+            source_fetch_reference,
+            timezone_name=settings.mailbox_timezone,
+        )
+        notification_lookback = (
+            source_fetch_reference.astimezone(UTC) - notification_window.start
+        )
+        personal_source_since_delta = max(
+            since_delta,
+            # The fetcher records its exact cutoff, and the notifier verifies it.
+            # A small transport/scheduling margin makes ordinary calls complete
+            # while retaining a conservative skip if an unusual delay exceeds it.
+            notification_lookback + timedelta(seconds=5),
+        )
         if unique_sources:
             try:
                 personal_fetch = await fetch_configured_sources(
                     list(unique_sources.values()),
-                    since_delta=since_delta,
+                    since_delta=personal_source_since_delta,
                     per_rss_limit=max(10, settings.personal_daily_limit),
                     # User-submitted URLs use direct egress so the validated
                     # public IP can be pinned to the actual TCP connection.
@@ -412,6 +441,41 @@ async def _run_personal_editions(
             key = _record_source_key(record)
             if key:
                 records_by_source[key].append(record)
+
+        # A no-update message requires positive evidence that this exact source
+        # was attempted successfully.  Public configured sources reuse their
+        # main-pass status; private sources use the bounded union status.  Rows
+        # outside either budget and error stats have no qualifying evidence.
+        attempted_sources = {
+            **dict(public_source_evidence or {}),
+            **configured_source_evidence(personal_fetch),
+        }
+        # Subscription state can change while external sources are in flight.
+        # Deliver only to rows that existed in the start snapshot and are still
+        # active now; this excludes both mid-fetch removals/expiry and brand-new
+        # subscriptions that were never part of this run's fetch plan.
+        initial_source_row_ids = {int(row["id"]) for row in source_rows}
+        delivery_now = utc_now()
+        current_source_rows = [
+            row
+            for row in await localdb.list_active_user_sources(
+                db, now_iso=delivery_now.isoformat()
+            )
+            if int(row["id"]) in initial_source_row_ids
+        ]
+        notice_result = await notify_sources_without_updates(
+            db,
+            current_source_rows,
+            records=[*public_records, *personal_fetch.records],
+            attempted_sources=attempted_sources,
+            now=delivery_now,
+            timezone_name=settings.mailbox_timezone,
+        )
+        if notice_result.created or notice_result.existing:
+            _progress(
+                f"订阅源无更新通知：新增 {notice_result.created} 封，"
+                f"幂等复用 {notice_result.existing} 封"
+            )
 
         # Persistent natural-language subscriptions. General directions are
         # matched against the changing source union; academic/venue plans also
@@ -725,14 +789,29 @@ async def run_news_workflow(
     use_ai: bool = True,
     on_progress: Callable[[str], None] | None = None,
 ) -> NewsRun:
+    # TUN fake-IP handling is a runtime network policy, not a dotenv parsing
+    # side effect. Apply it explicitly at the workflow boundary.
+    configure_allowed_special_networks(settings.tun_fake_ip_cidrs)
+
     def _progress(message: str) -> None:
         if on_progress is not None:
             on_progress(message)
 
     since_delta = parse_duration(since)
+    workflow_started_at = utc_now()
+    mailbox_window = previous_local_day_window(
+        workflow_started_at,
+        timezone_name=settings.mailbox_timezone,
+    )
+    mailbox_lookback = (
+        workflow_started_at.astimezone(UTC)
+        - mailbox_window.start
+        + timedelta(minutes=5)
+    )
     personal_since_delta = max(
         since_delta,
         timedelta(hours=settings.personal_candidate_lookback_hours),
+        mailbox_lookback,
     )
     _progress("初始化本地数据库…")
     await init_db(settings.database_path)
@@ -747,6 +826,7 @@ async def run_news_workflow(
         ),
     }
     personal_public_records: list[SourceRecord]
+    public_source_evidence: dict[str, SourceFetchEvidence] = {}
 
     if dry_run:
         records = sample_records()
@@ -772,6 +852,7 @@ async def run_news_workflow(
             semantic_scholar_api_key=settings.semantic_scholar_api_key,
             timeout=settings.fetch_timeout,
         )
+        public_source_evidence = configured_source_evidence(fetch_result)
         personal_cutoff = collection_started_at - personal_since_delta
         public_cutoff = collection_started_at - since_delta
         personal_public_records = [
@@ -990,6 +1071,7 @@ async def run_news_workflow(
             since_delta=personal_since_delta,
             report_date_str=report_date(run),
             base_run_id=run.id,
+            public_source_evidence=public_source_evidence,
             run_ai=run_ai,
             on_progress=_progress,
         )

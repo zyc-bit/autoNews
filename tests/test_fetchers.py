@@ -7,10 +7,15 @@ import pytest
 
 from autonews import fetchers
 from autonews.fetchers import (
+    ConfiguredSourceDiagnostics,
     _record_from_feed_entry,
+    fetch_anthropic_news_source,
+    fetch_html_news_source,
+    fetch_rss_source,
     parse_anthropic_news_records,
     parse_html_news_records,
 )
+from autonews.sources import RssSource
 
 
 def test_parse_anthropic_news_records():
@@ -38,6 +43,7 @@ def test_parse_anthropic_news_records():
     assert records[0].source == "Anthropic News"
     assert records[0].source_type == "anthropic_news"
     assert records[0].published_at == datetime(2026, 7, 2, tzinfo=UTC)
+    assert records[0].metadata["published_calendar_date"] == "2026-07-02"
 
 
 def test_parse_html_news_records_requires_same_site_and_date():
@@ -74,6 +80,7 @@ def test_parse_html_news_records_requires_same_site_and_date():
     assert records[0].url == "https://example.com/news/esm-update"
     assert records[0].source_type == "html_news"
     assert records[0].published_at == datetime(2026, 7, 8, tzinfo=UTC)
+    assert records[0].metadata["published_calendar_date"] == "2026-07-08"
 
 
 def test_parse_html_news_records_rejects_navigation_and_future_dates():
@@ -113,6 +120,219 @@ def test_parse_html_news_records_bounds_many_unclosed_anchors():
     )
 
     assert len(records) <= fetchers.MAX_HTML_PARSE_ANCHORS
+
+
+@pytest.mark.asyncio
+async def test_rss_http_200_challenge_is_not_a_successful_empty_source():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="<html><title>Just a moment...</title><body>Verify you are human</body></html>",
+            request=request,
+        )
+
+    source = RssSource(name="Challenged feed", url="https://feeds.example/rss")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="not a valid empty feed"):
+            await fetch_rss_source(
+                client,
+                source,
+                since=datetime(2026, 7, 1, tzinfo=UTC),
+            )
+
+
+@pytest.mark.asyncio
+async def test_rss_non_feed_payload_without_parser_version_is_a_parse_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": "not a feed"}, request=request)
+
+    source = RssSource(name="JSON endpoint", url="https://feeds.example/data")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="not a valid empty feed"):
+            await fetch_rss_source(
+                client,
+                source,
+                since=datetime(2026, 7, 1, tzinfo=UTC),
+            )
+
+
+@pytest.mark.asyncio
+async def test_syntactically_valid_empty_rss_is_a_true_empty_source():
+    rss = b"""<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>Quiet feed</title>
+    <link>https://quiet.example/</link><description>No posts yet</description>
+    </channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=rss, request=request)
+
+    source = RssSource(name="Quiet feed", url="https://quiet.example/rss")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        records = await fetch_rss_source(
+            client,
+            source,
+            since=datetime(2026, 7, 1, tzinfo=UTC),
+        )
+
+    assert records == []
+
+
+@pytest.mark.asyncio
+async def test_rss_diagnostics_observe_history_before_since_filter():
+    rss = b"""<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>Bounded history</title>
+      <item><title>Today item</title><link>https://publisher.example/today</link>
+        <pubDate>Thu, 30 Jul 2026 10:00:00 GMT</pubDate></item>
+      <item><title>Old history anchor</title><link>https://publisher.example/old</link>
+        <pubDate>Wed, 01 Jul 2026 10:00:00 GMT</pubDate></item>
+    </channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=rss, request=request)
+
+    diagnostics = ConfiguredSourceDiagnostics()
+    source = RssSource(name="Bounded history", url="https://feeds.example/rss")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        records = await fetch_rss_source(
+            client,
+            source,
+            since=datetime(2026, 7, 29, tzinfo=UTC),
+            diagnostics=diagnostics,
+        )
+
+    assert [record.url for record in records] == ["https://publisher.example/today"]
+    assert diagnostics.oldest_observed_at == datetime(
+        2026, 7, 1, 10, tzinfo=UTC
+    )
+
+
+@pytest.mark.asyncio
+async def test_rss_date_only_evidence_survives_negative_timezone_since_filter():
+    rss = b"""<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>Date only</title>
+      <item><title>Calendar dated item</title>
+        <link>https://publisher.example/calendar</link>
+        <pubDate>2026-07-30</pubDate></item>
+    </channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=rss, request=request)
+
+    diagnostics = ConfiguredSourceDiagnostics()
+    source = RssSource(name="Date only", url="https://feeds.example/date-only")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        records = await fetch_rss_source(
+            client,
+            source,
+            # July 30 midnight UTC is before July 30 begins in Los Angeles.
+            since=datetime(2026, 7, 30, 7, tzinfo=UTC),
+            diagnostics=diagnostics,
+        )
+
+    assert records == []
+    assert diagnostics.observed_date_only_dates == {"2026-07-30"}
+
+
+@pytest.mark.asyncio
+async def test_html_date_only_evidence_is_collected_before_filtering():
+    html = """
+    <article>
+      <a href="/news/calendar-update">带自然日但不带时刻的新闻更新条目</a>
+      <time>2026-07-30</time>
+    </article>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=html, request=request)
+
+    diagnostics = ConfiguredSourceDiagnostics()
+    source = RssSource(
+        name="Date-only HTML",
+        url="https://static.example/news",
+        source_type="html_news",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        records = await fetch_html_news_source(
+            client,
+            source,
+            since=datetime(2026, 7, 30, 7, tzinfo=UTC),
+            diagnostics=diagnostics,
+        )
+
+    assert records == []
+    assert diagnostics.observed_date_only_dates == {"2026-07-30"}
+
+
+@pytest.mark.asyncio
+async def test_html_challenge_is_not_empty_but_old_dated_history_is():
+    responses = iter(
+        (
+            "<html><body><h1>Access verification required</h1></body></html>",
+            """
+            <article>
+              <a href="/news/old-update">这是一个具有完整日期的历史新闻条目</a>
+              <time>2026-06-01</time>
+            </article>
+            """,
+        )
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=next(responses), request=request)
+
+    source = RssSource(
+        name="Static news",
+        url="https://static.example/news",
+        source_type="html_news",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="no parseable dated history"):
+            await fetch_html_news_source(
+                client,
+                source,
+                since=datetime(2026, 7, 1, tzinfo=UTC),
+            )
+        assert await fetch_html_news_source(
+            client,
+            source,
+            since=datetime(2026, 7, 1, tzinfo=UTC),
+        ) == []
+
+
+@pytest.mark.asyncio
+async def test_anthropic_challenge_is_not_empty_but_old_dated_history_is():
+    responses = iter(
+        (
+            "<html><body>Security challenge</body></html>",
+            """
+            <a href="/news/historical-update">
+              <h2>Historical research announcement</h2>
+              <time>Jun 1, 2026</time>
+            </a>
+            """,
+        )
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=next(responses), request=request)
+
+    source = RssSource(
+        name="Anthropic News",
+        url="https://www.anthropic.com/news",
+        source_type="anthropic_news",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="no parseable dated history"):
+            await fetch_anthropic_news_source(
+                client,
+                source,
+                since=datetime(2026, 7, 1, tzinfo=UTC),
+            )
+        assert await fetch_anthropic_news_source(
+            client,
+            source,
+            since=datetime(2026, 7, 1, tzinfo=UTC),
+        ) == []
 
 
 def test_rss_entry_retained_fields_are_bounded():

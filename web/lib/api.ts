@@ -131,9 +131,18 @@ export type ApiComment = {
   replyToNickname: string | null;
 };
 
-/** 站内通知（目前只有 comment_reply 一种：有人回复了我的评论）。 */
-export type ApiNotification = {
+type ApiNotificationBase = {
   id: number;
+  title: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  /** 未读为 null；已读为读取时刻。 */
+  readAt: string | null;
+};
+
+/** 评论回复通知：保留条目和评论定位字段，点击后可回到原信号。 */
+export type ApiCommentReplyNotification = ApiNotificationBase & {
   type: "comment_reply";
   itemId: string;
   itemTitle: string | null;
@@ -143,10 +152,20 @@ export type ApiNotification = {
   excerpt: string;
   /** 触发通知的那条回复评论 id。 */
   commentId: number;
-  createdAt: string;
-  /** 未读为 null；已读为读取时刻。 */
-  readAt: string | null;
 };
+
+/** 系统投递的信箱消息：管理员公告或订阅源无更新提醒。 */
+export type ApiSystemNotification = ApiNotificationBase & {
+  type: "announcement" | "source_no_update";
+  itemId: null;
+  itemTitle: null;
+  fromNickname: null;
+  excerpt: null;
+  commentId: null;
+};
+
+/** 站内信箱的可辨识联合，type 决定可用的定位字段。 */
+export type ApiNotification = ApiCommentReplyNotification | ApiSystemNotification;
 
 export type ApiSignalDetail = ApiSignalSummary & {
   bodyZh: string | null;
@@ -298,9 +317,26 @@ export function postComment(
   return request("POST", "/api/comments", { itemId, body, parentId: parentId ?? null });
 }
 
-/** 我的站内通知（最新在前，最多 50 条）与未读数。需登录。 */
-export function listNotifications(): Promise<{ notifications: ApiNotification[]; unreadCount: number }> {
-  return request("GET", "/api/notifications");
+/** 我的站内信（最新在前）与未读数，使用不透明游标翻页。需登录。 */
+export function listNotifications(options?: {
+  cursor?: string | null;
+  limit?: number;
+}): Promise<{
+  notifications: ApiNotification[];
+  unreadCount: number;
+  /** 兼容旧空信箱响应：首页为空时服务端可省略该键。 */
+  nextCursor?: string | null;
+}> {
+  const params = new URLSearchParams();
+  if (options?.cursor) params.set("cursor", options.cursor);
+  if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
+  return request("GET", `/api/notifications${query ? `?${query}` : ""}`);
+}
+
+/** 只拉取未读数，供顶栏角标低成本轮询。需登录。 */
+export function getNotificationsUnreadCount(): Promise<{ unreadCount: number }> {
+  return request("GET", "/api/notifications/unread-count");
 }
 
 /** 通知标已读；不传 ids 表示全部标已读。需登录。 */

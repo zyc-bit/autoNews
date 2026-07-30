@@ -107,6 +107,32 @@ async def test_fetch_hf_daily_papers_parses_json():
     assert record.image_source == "hf_thumbnail"
 
 
+@pytest.mark.asyncio
+async def test_hf_daily_papers_rejects_non_list_but_accepts_empty_list():
+    payloads = iter(({"message": "challenge"}, []))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(payloads), request=request)
+
+    source = RssSource(
+        name="HF Daily Papers",
+        url="https://huggingface.co/api/daily_papers",
+        source_type="hf_papers",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="must be a list"):
+            await fetch_hf_daily_papers(
+                client,
+                source,
+                since=datetime(2026, 7, 1, tzinfo=UTC),
+            )
+        assert await fetch_hf_daily_papers(
+            client,
+            source,
+            since=datetime(2026, 7, 1, tzinfo=UTC),
+        ) == []
+
+
 def test_soft_prescreen_keeps_borderline_items():
     # 高阈值主题：单关键词命中的低相关记录在严格路径被淘汰，soft 路径保留交给 triage。
     topic = TopicConfig(

@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import socket
 import zlib
+from collections.abc import Iterable
 from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -23,10 +24,56 @@ _LOCAL_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost"}
 _PINNED_TARGETS: ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = ContextVar(
     "autonews_pinned_targets", default=None
 )
+# RFC 2544 benchmarking space is the default fake-IP pool used by common TUN
+# implementations.  It is never a legitimate Internet origin, which lets an
+# operator explicitly identify a locally intercepted pool without permitting
+# RFC1918, loopback, link-local, or an accidentally broad 0.0.0.0/0 override.
+_TUN_FAKE_IP_SUPERNET = ipaddress.ip_network("198.18.0.0/15")
+_ALLOWED_SPECIAL_NETWORKS: tuple[
+    ipaddress.IPv4Network | ipaddress.IPv6Network, ...
+] = ()
 
 
 class UnsafeUrlError(ValueError):
     """Raised when a user URL could reach a non-public network address."""
+
+
+def configure_allowed_special_networks(
+    cidrs: Iterable[str],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Allow explicitly configured RFC 2544 TUN fake-IP ranges process-wide.
+
+    This only relaxes the ``is_global`` address check; scheme, credential,
+    local-hostname, redirect and DNS-pinning rules still apply. Literal fake-IP
+    URLs remain forbidden. Invalid or unsafe CIDRs raise ``ValueError`` so a
+    typo cannot silently disable the SSRF boundary at startup.
+    """
+
+    global _ALLOWED_SPECIAL_NETWORKS
+    parsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw_cidr in cidrs:
+        cidr = raw_cidr.strip()
+        if not cidr:
+            continue
+        network = ipaddress.ip_network(cidr, strict=False)
+        if not isinstance(network, ipaddress.IPv4Network) or not network.subnet_of(
+            _TUN_FAKE_IP_SUPERNET
+        ):
+            raise ValueError(
+                "TUN fake-IP CIDRs must be IPv4 subnets of 198.18.0.0/15"
+            )
+        parsed.append(network)
+    networks = tuple(parsed)
+    _ALLOWED_SPECIAL_NETWORKS = networks
+    return networks
+
+
+def is_allowed_special_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Return whether an address belongs to the configured TUN fake-IP pool."""
+
+    return any(ip in network for network in _ALLOWED_SPECIAL_NETWORKS)
 
 
 class _PinnedNetworkBackend:
@@ -130,6 +177,7 @@ async def _validated_public_target(
         raise UnsafeUrlError("local network hosts are not allowed")
 
     addresses: set[str]
+    is_literal_host = False
     try:
         literal = ipaddress.ip_address(hostname)
     except ValueError:
@@ -142,6 +190,7 @@ async def _validated_public_target(
         except OSError as exc:
             raise UnsafeUrlError("source hostname could not be resolved") from exc
     else:
+        is_literal_host = True
         addresses = {str(literal)}
     if not addresses:
         raise UnsafeUrlError("source hostname returned no addresses")
@@ -150,7 +199,9 @@ async def _validated_public_target(
             ip = ipaddress.ip_address(address)
         except ValueError as exc:
             raise UnsafeUrlError("source hostname returned an invalid address") from exc
-        if not ip.is_global:
+        if not ip.is_global and (
+            is_literal_host or not is_allowed_special_address(ip)
+        ):
             raise UnsafeUrlError("private or special-use network addresses are not allowed")
     return value, hostname, port or (
         443 if parsed.scheme.casefold() == "https" else 80
@@ -376,6 +427,8 @@ __all__ = [
     "MAX_SAFE_REDIRECTS",
     "MAX_SOURCE_RESPONSE_BYTES",
     "UnsafeUrlError",
+    "configure_allowed_special_networks",
     "ensure_public_http_url",
     "get_public_http_url",
+    "is_allowed_special_address",
 ]

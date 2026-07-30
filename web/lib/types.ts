@@ -21,18 +21,31 @@ export type ItemComment = {
   reply_to_nickname?: string | null; // 被回复者昵称；顶层评论为 null
 };
 
-/** 站内通知（有人回复了我的评论）。 */
-export type Notification = {
+type NotificationBase = {
   id: number;
+  title: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  created_at: string; // 精确时刻（ISO）
+  read_at: string | null; // 未读为 null
+};
+
+/** 回复提醒：可回到触发通知的信号条目。 */
+export type CommentReplyNotification = NotificationBase & {
   type: "comment_reply";
   item_id: string;
   item_title: string | null;
   from_nickname: string; // 回复者昵称
   excerpt: string; // 回复正文摘要
   comment_id: number; // 触发通知的回复评论 id
-  created_at: string; // 精确时刻（ISO）
-  read_at: string | null; // 未读为 null
 };
+
+/** 系统投递的公告或订阅状态消息。 */
+export type SystemNotification = NotificationBase & {
+  type: "announcement" | "source_no_update";
+};
+
+export type Notification = CommentReplyNotification | SystemNotification;
 
 export type Item = {
   id: string;

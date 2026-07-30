@@ -17,6 +17,7 @@ from autonews.enrich import (
 from autonews.fetchers import fetch_rss_source
 from autonews.models import CandidateItem
 from autonews.sources import RssSource
+from autonews.url_safety import configure_allowed_special_networks
 
 
 @pytest.mark.asyncio
@@ -45,6 +46,25 @@ async def test_enrichment_rejects_hostname_resolving_to_private_ip(monkeypatch):
 
     with pytest.raises(ValueError, match="non-public address"):
         await _validate_public_http_url("https://internal.example/article")
+
+
+@pytest.mark.asyncio
+async def test_enrichment_accepts_configured_tun_fake_ip_but_not_literal(monkeypatch):
+    async def resolve_fake_ip(_hostname: str, _port: int) -> set[str]:
+        return {"198.18.0.29"}
+
+    monkeypatch.setattr(enrich, "_resolve_host_addresses", resolve_fake_ip)
+    configure_allowed_special_networks(("198.18.0.0/15",))
+    try:
+        await _validate_public_http_url("https://public.example/article")
+        for url in (
+            "https://198.18.0.29/article",
+            "https://198.18.0.29./article",
+        ):
+            with pytest.raises(ValueError, match="non-public address"):
+                await _validate_public_http_url(url)
+    finally:
+        configure_allowed_special_networks(())
 
 
 @pytest.mark.asyncio

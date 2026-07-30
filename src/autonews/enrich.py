@@ -21,7 +21,11 @@ import httpx
 
 from autonews.fetchers import make_client
 from autonews.models import CandidateItem
-from autonews.url_safety import UnsafeUrlError, get_public_http_url
+from autonews.url_safety import (
+    UnsafeUrlError,
+    get_public_http_url,
+    is_allowed_special_address,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -495,6 +499,11 @@ async def _validate_public_http_url(url: str) -> None:
         raise ValueError(f"enrichment URL has an invalid port: {exc}") from exc
 
     try:
+        literal_host = ipaddress.ip_address(parsed.hostname.rstrip("."))
+    except ValueError:
+        literal_host = None
+
+    try:
         async with asyncio.timeout(ENRICH_DNS_TIMEOUT):
             addresses = await _resolve_host_addresses(parsed.hostname, port)
     except TimeoutError as exc:
@@ -510,7 +519,9 @@ async def _validate_public_http_url(url: str) -> None:
             raise ValueError(
                 f"enrichment host {parsed.hostname!r} resolved to invalid address {address!r}"
             ) from exc
-        if not ip.is_global:
+        if not ip.is_global and (
+            literal_host is not None or not is_allowed_special_address(ip)
+        ):
             raise ValueError(
                 f"enrichment host {parsed.hostname!r} resolves to non-public address {ip}"
             )

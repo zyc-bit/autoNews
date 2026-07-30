@@ -155,11 +155,17 @@ CREATE INDEX IF NOT EXISTS comments_item_id_idx ON comments (item_id, created_at
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('comment_reply')),
-    item_id TEXT NOT NULL,
-    comment_id INTEGER NOT NULL,
-    actor_nickname TEXT NOT NULL,
-    excerpt TEXT NOT NULL,
+    type TEXT NOT NULL
+        CHECK(type IN ('comment_reply', 'announcement', 'source_no_update')),
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    item_id TEXT,
+    comment_id INTEGER,
+    actor_nickname TEXT,
+    excerpt TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    dedupe_key TEXT,
+    broadcast_id TEXT,
     created_at TEXT NOT NULL,
     read_at TEXT
 );
@@ -397,12 +403,98 @@ async def init_web_db(db_path: Path) -> None:
                 await asyncio.sleep(_INIT_RETRY_DELAYS[attempt])
 
 
+async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
+    """Detect/rebuild the inbox schema while the caller holds a write lock.
+
+    The detection must not happen before ``BEGIN IMMEDIATE``: process-local
+    asyncio locks do not serialize separate workers, and a waiter must inspect
+    the schema again after the winning worker commits its migration.
+    """
+
+    if not db.in_transaction:
+        raise RuntimeError("notification schema migration requires a transaction")
+    cursor = await db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'"
+    )
+    notification_schema_row = await cursor.fetchone()
+    notification_schema = (
+        str(notification_schema_row["sql"] or "")
+        if notification_schema_row is not None
+        else ""
+    )
+    if "source_no_update" not in notification_schema:
+        await db.execute("DROP INDEX IF EXISTS notifications_user_idx")
+        await db.execute(
+            "ALTER TABLE notifications RENAME TO notifications_legacy"
+        )
+        await db.execute(
+            """
+            CREATE TABLE notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                type TEXT NOT NULL CHECK(type IN (
+                    'comment_reply', 'announcement', 'source_no_update'
+                )),
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                item_id TEXT,
+                comment_id INTEGER,
+                actor_nickname TEXT,
+                excerpt TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                dedupe_key TEXT,
+                broadcast_id TEXT,
+                created_at TEXT NOT NULL,
+                read_at TEXT
+            )
+            """
+        )
+        await db.execute(
+            """
+            INSERT INTO notifications (
+                id, user_id, type, title, content, item_id, comment_id,
+                actor_nickname, excerpt, metadata_json, created_at, read_at
+            )
+            SELECT id, user_id, type, '收到新回复', excerpt, item_id,
+                   comment_id, actor_nickname, excerpt, '{}', created_at, read_at
+            FROM notifications_legacy
+            """
+        )
+        await db.execute("DROP TABLE notifications_legacy")
+    await db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS notifications_user_idx
+        ON notifications (user_id, id DESC)
+        """
+    )
+    await db.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS notifications_user_dedupe_idx
+        ON notifications (user_id, dedupe_key)
+        WHERE dedupe_key IS NOT NULL
+        """
+    )
+
+
 async def _init_web_db_locked(db_path: Path) -> None:
     """Initialize/migrate one database while its per-path lock is held."""
 
     async with _connect(db_path) as db:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.executescript(SCHEMA_DDL)
+        # ``notifications`` originally only supported comment replies and its
+        # CHECK constraint cannot be widened with ALTER TABLE.  Rebuild it once
+        # so announcements and source-update notices share the existing inbox
+        # endpoint without losing historical reply notifications. Acquire the
+        # cross-process SQLite write lock *before* detection, then re-check and
+        # conditionally swap the table in the same crash-safe transaction.
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await _ensure_notification_schema_locked(db)
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
         # 平滑迁移：CREATE TABLE IF NOT EXISTS 不会给老表加列，缺列时 ALTER TABLE 补齐
         cursor = await db.execute("PRAGMA table_info(items)")
         item_columns = {row["name"] for row in await cursor.fetchall()}
@@ -2218,8 +2310,52 @@ async def list_comments(db_path: Path, item_id: str) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Notifications（回复提醒等站内通知）
+# Notifications（回复提醒、公告与系统站内信）
 # ---------------------------------------------------------------------------
+
+
+SYSTEM_NOTIFICATION_TYPES = {"announcement", "source_no_update"}
+
+
+@dataclass(frozen=True, slots=True)
+class SystemNotificationDraft:
+    """One requested system-inbox delivery for the batch writer."""
+
+    user_id: int
+    type: str
+    title: str
+    content: str
+    dedupe_key: str
+    metadata: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SystemNotificationWriteResult:
+    """Per-draft outcome; ``row=None`` means the recipient no longer exists."""
+
+    row: dict[str, Any] | None
+    created: bool
+
+
+def _notification_from_row(row: aiosqlite.Row | dict[str, Any]) -> dict[str, Any]:
+    notification = dict(row)
+    if notification.get("type") == "comment_reply":
+        notification["title"] = notification.get("title") or "收到新回复"
+        notification["content"] = (
+            notification.get("content") or notification.get("excerpt") or ""
+        )
+    raw_metadata = notification.pop("metadata_json", None)
+    if isinstance(raw_metadata, str) and raw_metadata:
+        try:
+            parsed_metadata = orjson.loads(raw_metadata)
+        except orjson.JSONDecodeError:
+            parsed_metadata = {}
+    else:
+        parsed_metadata = {}
+    notification["metadata"] = (
+        parsed_metadata if isinstance(parsed_metadata, dict) else {}
+    )
+    return notification
 
 
 async def add_notification(
@@ -2233,9 +2369,13 @@ async def add_notification(
     excerpt: str,
     require_item: bool = False,
 ) -> dict[str, Any]:
-    """给 user_id 写入一条通知并返回该行。"""
+    """写入一条评论回复通知，保留旧调用方的参数契约。"""
+
+    if type != "comment_reply":
+        raise ValueError("add_notification only accepts comment_reply")
 
     created_at = _utc_now()
+    title = "收到新回复"
     async with _connect(db_path) as db:
         if require_item:
             await db.execute("BEGIN IMMEDIATE")
@@ -2243,10 +2383,21 @@ async def add_notification(
         cursor = await db.execute(
             """
             INSERT INTO notifications
-                (user_id, type, item_id, comment_id, actor_nickname, excerpt, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (user_id, type, title, content, item_id, comment_id,
+                 actor_nickname, excerpt, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
             """,
-            (user_id, type, item_id, comment_id, actor_nickname, excerpt, created_at),
+            (
+                user_id,
+                type,
+                title,
+                excerpt,
+                item_id,
+                comment_id,
+                actor_nickname,
+                excerpt,
+                created_at,
+            ),
         )
         await db.commit()
         notification_id = cursor.lastrowid
@@ -2254,42 +2405,252 @@ async def add_notification(
         "id": notification_id,
         "user_id": user_id,
         "type": type,
+        "title": title,
+        "content": excerpt,
         "item_id": item_id,
         "comment_id": comment_id,
         "actor_nickname": actor_nickname,
         "excerpt": excerpt,
+        "metadata": {},
+        "dedupe_key": None,
+        "broadcast_id": None,
         "created_at": created_at,
         "read_at": None,
     }
 
 
+def _prepare_system_notification(
+    draft: SystemNotificationDraft,
+) -> tuple[int, str, str, str, str, str]:
+    if type(draft.user_id) is not int or draft.user_id < 1:
+        raise ValueError("notification user_id must be a positive integer")
+    if draft.type not in SYSTEM_NOTIFICATION_TYPES:
+        raise ValueError(f"unsupported system notification type: {draft.type}")
+    title = draft.title.strip()
+    content = draft.content.strip()
+    dedupe_key = draft.dedupe_key.strip()
+    if not title or len(title) > 100:
+        raise ValueError("notification title must contain 1..100 characters")
+    if not content or len(content) > 5000:
+        raise ValueError("notification content must contain 1..5000 characters")
+    if not dedupe_key or len(dedupe_key) > 500:
+        raise ValueError("notification dedupe_key must contain 1..500 characters")
+    return (
+        draft.user_id,
+        draft.type,
+        title,
+        content,
+        dedupe_key,
+        _json_dumps(draft.metadata or {}),
+    )
+
+
+async def add_system_notifications(
+    db_path: Path,
+    drafts: list[SystemNotificationDraft],
+) -> list[SystemNotificationWriteResult]:
+    """Create an idempotent batch with one initialization and write transaction.
+
+    Results retain input order. A concurrently deleted/nonexistent recipient
+    produces ``row=None`` without rolling back deliveries to valid users. The
+    per-user ``dedupe_key`` unique index makes retries and duplicate drafts in
+    the same batch safe.
+    """
+
+    if not drafts:
+        return []
+    # Validate and serialize every draft before opening the write transaction;
+    # malformed input must not leave a partially delivered batch.
+    prepared = [_prepare_system_notification(draft) for draft in drafts]
+    created_at = _utc_now()
+
+    await init_web_db(db_path)
+    results: list[SystemNotificationWriteResult] = []
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            for (
+                user_id,
+                notification_type,
+                title,
+                content,
+                dedupe_key,
+                metadata_json,
+            ) in prepared:
+                cursor = await db.execute(
+                    """
+                    INSERT OR IGNORE INTO notifications (
+                        user_id, type, title, content, metadata_json,
+                        dedupe_key, created_at
+                    )
+                    SELECT id, ?, ?, ?, ?, ?, ? FROM users WHERE id = ?
+                    """,
+                    (
+                        notification_type,
+                        title,
+                        content,
+                        metadata_json,
+                        dedupe_key,
+                        created_at,
+                        user_id,
+                    ),
+                )
+                created = cursor.rowcount == 1
+                cursor = await db.execute(
+                    """
+                    SELECT * FROM notifications
+                    WHERE user_id = ? AND dedupe_key = ?
+                    """,
+                    (user_id, dedupe_key),
+                )
+                row = await cursor.fetchone()
+                results.append(
+                    SystemNotificationWriteResult(
+                        row=_notification_from_row(row) if row is not None else None,
+                        created=created,
+                    )
+                )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return results
+
+
+async def add_system_notification(
+    db_path: Path,
+    user_id: int,
+    *,
+    type: str,
+    title: str,
+    content: str,
+    dedupe_key: str,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Compatibility wrapper for one idempotent system inbox entry."""
+
+    result = (
+        await add_system_notifications(
+            db_path,
+            [
+                SystemNotificationDraft(
+                    user_id=user_id,
+                    type=type,
+                    title=title,
+                    content=content,
+                    dedupe_key=dedupe_key,
+                    metadata=metadata,
+                )
+            ],
+        )
+    )[0]
+    if result.row is None:
+        raise ValueError(f"notification recipient not found: {user_id}")
+    return result.row, result.created
+
+
+async def broadcast_announcement(
+    db_path: Path,
+    *,
+    title: str,
+    content: str,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically deliver an administrator announcement to every current user."""
+
+    title = title.strip()
+    content = content.strip()
+    if not title or len(title) > 100:
+        raise ValueError("announcement title must contain 1..100 characters")
+    if not content or len(content) > 5000:
+        raise ValueError("announcement content must contain 1..5000 characters")
+    metadata_json = _json_dumps(metadata or {})
+    broadcast_id = uuid4().hex
+    created_at = _utc_now()
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await db.execute(
+                """
+                INSERT INTO notifications (
+                    user_id, type, title, content, metadata_json,
+                    broadcast_id, created_at
+                )
+                SELECT id, 'announcement', ?, ?, ?, ?, ?
+                FROM users
+                """,
+                (title, content, metadata_json, broadcast_id, created_at),
+            )
+            cursor = await db.execute("SELECT changes() AS n")
+            count_row = await cursor.fetchone()
+            recipient_count = int(count_row["n"] if count_row else 0)
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return {
+        "broadcast_id": broadcast_id,
+        "recipient_count": recipient_count,
+        "created_at": created_at,
+    }
+
+
 async def list_notifications(
-    db_path: Path, user_id: int, *, limit: int = 50
+    db_path: Path,
+    user_id: int,
+    *,
+    before_id: int | None = None,
+    limit: int = 50,
 ) -> tuple[list[dict[str, Any]], int]:
-    """某用户的通知（最新在前，附条目标题）与未读数。"""
+    """某用户的通知（按 id 倒序游标分页）与全部未读数。"""
 
     async with _connect(db_path) as db:
-        cursor = await db.execute(
-            """
-            SELECT n.*, i.title AS item_title
-            FROM notifications n LEFT JOIN items i ON i.id = n.item_id
-            WHERE n.user_id = ?
-            ORDER BY n.id DESC
-            LIMIT ?
-            """,
-            (user_id, limit),
-        )
-        rows = await cursor.fetchall()
-        cursor = await db.execute(
-            """
-            SELECT COUNT(*) AS n FROM notifications
-            WHERE user_id = ? AND read_at IS NULL
-            """,
-            (user_id,),
-        )
-        unread_row = await cursor.fetchone()
-    unread = unread_row["n"] if unread_row else 0
-    return [dict(row) for row in rows], unread
+        # Pin both SELECTs to one WAL snapshot. Without an explicit read
+        # transaction, another tab could mark everything read between them and
+        # produce rows with read_at=NULL alongside unread=0.
+        await db.execute("BEGIN")
+        try:
+            cursor = await db.execute(
+                """
+                SELECT n.*, i.title AS item_title
+                FROM notifications n LEFT JOIN items i ON i.id = n.item_id
+                WHERE n.user_id = ?
+                  AND (? IS NULL OR n.id < ?)
+                ORDER BY n.id DESC
+                LIMIT ?
+                """,
+                (user_id, before_id, before_id, limit),
+            )
+            rows = await cursor.fetchall()
+            unread = await _count_unread_notifications(db, user_id)
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return [_notification_from_row(row) for row in rows], unread
+
+
+async def _count_unread_notifications(
+    db: aiosqlite.Connection, user_id: int
+) -> int:
+    cursor = await db.execute(
+        """
+        SELECT COUNT(*) AS n FROM notifications
+        WHERE user_id = ? AND read_at IS NULL
+        """,
+        (user_id,),
+    )
+    row = await cursor.fetchone()
+    return int(row["n"] if row else 0)
+
+
+async def count_unread_notifications(db_path: Path, user_id: int) -> int:
+    """Return the user's unread inbox badge count without loading a page."""
+
+    async with _connect(db_path) as db:
+        return await _count_unread_notifications(db, user_id)
 
 
 async def mark_notifications_read(

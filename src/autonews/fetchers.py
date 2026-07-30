@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
@@ -19,6 +19,10 @@ import feedparser
 import httpx
 
 from autonews.models import SourceRecord, stable_hash, utc_now
+from autonews.networking import (
+    DEFAULT_HTTP_HEADERS,
+    DEFAULT_USER_AGENT as SHARED_DEFAULT_USER_AGENT,
+)
 from autonews.sources import RssSource
 from autonews.topics import TopicConfig, build_topic_query
 from autonews.url_safety import get_public_http_url
@@ -33,12 +37,9 @@ GDELT_DOC_API_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 ANTHROPIC_NEWS_URL = "https://www.anthropic.com/news"
 HF_DAILY_PAPERS_URL = "https://huggingface.co/api/daily_papers"
 
-# 桌面浏览器 UA：部分站点对默认 httpx UA 返回 403/挑战页。
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-)
-DEFAULT_HEADERS = {"User-Agent": DEFAULT_USER_AGENT}
+# Backward-compatible module aliases used by callers and tests.
+DEFAULT_USER_AGENT = SHARED_DEFAULT_USER_AGENT
+DEFAULT_HEADERS = DEFAULT_HTTP_HEADERS
 
 # RSS/网页正文抽取时的存储上限，避免把整篇长文塞进 summary。
 SUMMARY_CHAR_CAP = 4000
@@ -124,6 +125,92 @@ class SourceStat:
     status: str = "ok"  # ok / empty / error
     count: int = 0
     error: str | None = None
+    # Configured source identity.  Query/API stats leave this unset.  Keeping
+    # it on the stat (rather than inferring from a display name) lets the daily
+    # personal channel distinguish a successfully empty source from one that
+    # failed or was not fetched because of the global budget. It follows all
+    # original stat fields to preserve their positional compatibility.
+    canonical_url: str | None = None
+    # ``count == limit`` cannot prove that the result set contained every item
+    # in the requested interval. Daily no-update notices therefore treat a
+    # possibly capped source as unverifiable instead of claiming it was quiet.
+    possibly_truncated: bool = False
+    # Exact evidence window for configured sources. Despite the compact field
+    # name, ``coverage_ended_at`` is a conservative freshness upper bound: the
+    # instant immediately *before* the first request attempt, not parse/task
+    # completion. A response obtained before local midnight but parsed after it
+    # cannot prove coverage through midnight, so that run must be skipped.
+    coverage_started_at: datetime | None = None
+    coverage_ended_at: datetime | None = None
+    # Oldest valid timestamp visible in the source's raw response, measured
+    # before applying the run's ``since`` filter. This proves whether a short
+    # source-side history actually reaches across yesterday's start.
+    oldest_observed_at: datetime | None = None
+    # Calendar-only publication labels observed in the raw response. They are
+    # compared as dates in the inbox timezone instead of being misinterpreted
+    # as UTC midnight (notably for negative-offset zones).
+    observed_date_only_dates: tuple[str, ...] = ()
+
+
+@dataclass
+class ConfiguredSourceDiagnostics:
+    """Mutable evidence populated by one configured-source parser."""
+
+    oldest_observed_at: datetime | None = None
+    observed_date_only_dates: set[str] = field(default_factory=set)
+
+
+def _observe_source_datetime(
+    diagnostics: ConfiguredSourceDiagnostics | None,
+    value: datetime,
+) -> None:
+    if diagnostics is None:
+        return
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    oldest = diagnostics.oldest_observed_at
+    if oldest is None or aware.astimezone(UTC) < oldest.astimezone(UTC):
+        diagnostics.oldest_observed_at = aware
+
+
+def _observe_source_record(
+    diagnostics: ConfiguredSourceDiagnostics | None,
+    record: SourceRecord,
+) -> None:
+    _observe_source_datetime(diagnostics, record.published_at)
+    if diagnostics is None:
+        return
+    calendar_date = record.metadata.get("published_calendar_date")
+    if isinstance(calendar_date, str) and calendar_date:
+        diagnostics.observed_date_only_dates.add(calendar_date)
+
+
+def _reset_source_diagnostics(
+    diagnostics: ConfiguredSourceDiagnostics | None,
+) -> None:
+    if diagnostics is not None:
+        diagnostics.oldest_observed_at = None
+        diagnostics.observed_date_only_dates.clear()
+
+
+def _date_only_iso(value: Any) -> str | None:
+    """Return a validated ISO calendar date only when no time is present."""
+
+    text = str(value or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return None
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def _entry_calendar_date(entry: Any) -> str | None:
+    for attr in ("published", "updated", "created"):
+        if attr not in entry:
+            continue
+        if calendar_date := _date_only_iso(entry.get(attr)):
+            return calendar_date
+    return None
 
 
 @dataclass
@@ -182,6 +269,8 @@ async def _get_configured_source(
 
 def _entry_datetime(entry: Any) -> datetime:
     for attr in ("published", "updated", "created"):
+        if attr not in entry:
+            continue
         value = entry.get(attr)
         if not value:
             continue
@@ -575,6 +664,9 @@ def _record_from_feed_entry(
         if include_image
         else (None, None, None)
     )
+    retained_metadata: dict[str, Any] = {"raw_id": raw_id}
+    if calendar_date := _entry_calendar_date(entry):
+        retained_metadata["published_calendar_date"] = calendar_date
     return SourceRecord(
         id=stable_hash(item_id),
         title=title,
@@ -590,9 +682,9 @@ def _record_from_feed_entry(
         image_alt=image_alt,
         image_source=image_source,
         metadata=_metadata_with_weight(
-            _configured_source_metadata(source_url, {"raw_id": raw_id})
+            _configured_source_metadata(source_url, retained_metadata)
             if source_url
-            else {"raw_id": raw_id},
+            else retained_metadata,
             source_weight,
         ),
     )
@@ -604,12 +696,21 @@ async def fetch_rss_source(
     *,
     since: datetime,
     limit: int = 50,
+    diagnostics: ConfiguredSourceDiagnostics | None = None,
 ) -> list[SourceRecord]:
+    _reset_source_diagnostics(diagnostics)
     response = await _get_configured_source(client, source)
     response.raise_for_status()
     feed = feedparser.parse(response.content)
+    entries = list(feed.entries or [])
+    if not entries and (not feed.get("version") or feed.get("bozo")):
+        # HTTP 200 challenge/login/error pages and malformed feeds must not be
+        # reported as a successfully quiet source. A syntactically valid empty
+        # RSS/Atom document has a version and no bozo parse error and remains a
+        # legitimate empty result.
+        raise ValueError("configured RSS response is not a valid empty feed")
     records: list[SourceRecord] = []
-    for entry in feed.entries[:MAX_FEED_ENTRIES_SCANNED]:
+    for entry in entries[:MAX_FEED_ENTRIES_SCANNED]:
         record = _record_from_feed_entry(
             entry,
             source.name,
@@ -618,6 +719,7 @@ async def fetch_rss_source(
             source.url,
             include_image=not source.untrusted,
         )
+        _observe_source_record(diagnostics, record)
         if record.published_at >= since:
             records.append(record)
     # 先按时间过滤再截断，避免头部旧条目挤掉窗口内的新条目。
@@ -631,15 +733,18 @@ async def fetch_hf_daily_papers(
     *,
     since: datetime,
     limit: int = 60,
+    diagnostics: ConfiguredSourceDiagnostics | None = None,
 ) -> list[SourceRecord]:
     """Hugging Face Daily Papers：社区精选论文 JSON API。"""
 
+    _reset_source_diagnostics(diagnostics)
     response = await _get_configured_source(client, source)
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, list):
-        return []
+        raise ValueError("Hugging Face Daily Papers response must be a list")
     records: list[SourceRecord] = []
+    valid_dated_items = 0
     for entry in payload:
         paper = entry.get("paper") if isinstance(entry, dict) else None
         if not isinstance(paper, dict):
@@ -651,18 +756,18 @@ async def fetch_hf_daily_papers(
         published_raw = (
             paper.get("publishedAt") or entry.get("publishedAt") or entry.get("date")
         )
+        if not published_raw:
+            continue
+        published_calendar_date = _date_only_iso(published_raw)
         try:
-            published_at = (
-                datetime.fromisoformat(str(published_raw).replace("Z", "+00:00"))
-                if published_raw
-                else since
+            published_at = datetime.fromisoformat(
+                str(published_raw).replace("Z", "+00:00")
             )
             if published_at.tzinfo is None:
                 published_at = published_at.replace(tzinfo=UTC)
         except ValueError:
-            published_at = since
-        if published_at < since:
             continue
+        valid_dated_items += 1
         authors = [
             a.get("name")
             for a in paper.get("authors", []) or []
@@ -674,36 +779,42 @@ async def fetch_hf_daily_papers(
             image_url = _absolute_image_url(
                 entry.get("thumbnail"), base_url=source.url
             )
-        records.append(
-            SourceRecord(
-                id=stable_hash(f"arxiv:{arxiv_id}" if arxiv_id else url),
-                title=_clean_text(paper.get("title")) or url,
-                summary=_clean_text(paper.get("summary"))[:SUMMARY_CHAR_CAP],
-                url=url,
-                source=source.name,
-                source_type="hf_papers",
-                published_at=published_at,
-                authors=authors,
-                arxiv_id=arxiv_id,
-                image_url=image_url,
-                image_alt=(
-                    (_clean_text(paper.get("title")) or url)[:IMAGE_ALT_CHAR_CAP]
-                    if image_url
-                    else None
+        retained_metadata = {
+            "upvotes": upvotes,
+            "num_comments": paper.get("numComments"),
+        }
+        if published_calendar_date:
+            retained_metadata["published_calendar_date"] = published_calendar_date
+        record = SourceRecord(
+            id=stable_hash(f"arxiv:{arxiv_id}" if arxiv_id else url),
+            title=_clean_text(paper.get("title")) or url,
+            summary=_clean_text(paper.get("summary"))[:SUMMARY_CHAR_CAP],
+            url=url,
+            source=source.name,
+            source_type="hf_papers",
+            published_at=published_at,
+            authors=authors,
+            arxiv_id=arxiv_id,
+            image_url=image_url,
+            image_alt=(
+                (_clean_text(paper.get("title")) or url)[:IMAGE_ALT_CHAR_CAP]
+                if image_url
+                else None
+            ),
+            image_source="hf_thumbnail" if image_url else None,
+            metadata=_metadata_with_weight(
+                _configured_source_metadata(
+                    source.url,
+                    retained_metadata,
                 ),
-                image_source="hf_thumbnail" if image_url else None,
-                metadata=_metadata_with_weight(
-                    _configured_source_metadata(
-                        source.url,
-                        {
-                            "upvotes": upvotes,
-                            "num_comments": paper.get("numComments"),
-                        },
-                    ),
-                    source.weight,
-                ),
-            )
+                source.weight,
+            ),
         )
+        _observe_source_record(diagnostics, record)
+        if published_at >= since:
+            records.append(record)
+    if payload and valid_dated_items == 0:
+        raise ValueError("Hugging Face Daily Papers response has no dated papers")
     records.sort(key=lambda item: item.published_at, reverse=True)
     return records[:limit]
 
@@ -740,7 +851,10 @@ def parse_anthropic_news_records(
         if not title:
             continue
         date_text = _first_clean_match(r"<time[^>]*>(.*?)</time>", block)
-        published_at = _parse_anthropic_date(date_text, utc_now())
+        invalid_date = datetime.min.replace(tzinfo=UTC)
+        published_at = _parse_anthropic_date(date_text, invalid_date)
+        if published_at == invalid_date:
+            continue
         if published_at < cutoff:
             continue
         summary = _summary_from_anthropic_block(block, title, date_text)
@@ -756,7 +870,10 @@ def parse_anthropic_news_records(
                 metadata=_metadata_with_weight(
                     _configured_source_metadata(
                         source_url,
-                        {"raw_date": date_text},
+                        {
+                            "raw_date": date_text,
+                            "published_calendar_date": published_at.date().isoformat(),
+                        },
                     ),
                     source_weight,
                 ),
@@ -771,17 +888,26 @@ async def fetch_anthropic_news_source(
     *,
     since: datetime,
     limit: int = 50,
+    diagnostics: ConfiguredSourceDiagnostics | None = None,
 ) -> list[SourceRecord]:
+    _reset_source_diagnostics(diagnostics)
     response = await _get_configured_source(client, source)
     response.raise_for_status()
-    return parse_anthropic_news_records(
+    historical = parse_anthropic_news_records(
         response.text,
         source_name=source.name,
         source_url=source.url,
         source_weight=source.weight,
-        since=since,
-        limit=limit,
+        since=datetime.min.replace(tzinfo=UTC),
+        limit=MAX_FEED_ENTRIES_SCANNED,
     )
+    if not historical:
+        # A legitimate but quiet news page still exposes older dated entries.
+        # No parseable history usually means a challenge/error/template change.
+        raise ValueError("Anthropic news response has no parseable dated history")
+    for record in historical:
+        _observe_source_record(diagnostics, record)
+    return [record for record in historical if record.published_at >= since][:limit]
 
 
 def _coerce_date(year: int, month: int, day: int) -> datetime | None:
@@ -1044,7 +1170,10 @@ def parse_html_news_records(
                 metadata=_metadata_with_weight(
                     _configured_source_metadata(
                         source_url,
-                        {"source_page": source_url},
+                        {
+                            "source_page": source_url,
+                            "published_calendar_date": published_at.date().isoformat(),
+                        },
                     ),
                     source_weight,
                 ),
@@ -1060,18 +1189,27 @@ async def fetch_html_news_source(
     *,
     since: datetime,
     limit: int = 50,
+    diagnostics: ConfiguredSourceDiagnostics | None = None,
 ) -> list[SourceRecord]:
+    _reset_source_diagnostics(diagnostics)
     response = await _get_configured_source(client, source)
     response.raise_for_status()
-    return parse_html_news_records(
+    historical = parse_html_news_records(
         response.text,
         source_name=source.name,
         source_url=source.url,
         source_type=source.source_type,
         source_weight=source.weight,
-        since=since,
-        limit=limit,
+        since=None,
+        limit=MAX_HTML_PARSE_ANCHORS,
     )
+    if not historical:
+        # Treat an HTTP 200 challenge page or a broken selector as a source
+        # error, not as evidence that the source had no updates.
+        raise ValueError("HTML news response has no parseable dated history")
+    for record in historical:
+        _observe_source_record(diagnostics, record)
+    return [record for record in historical if record.published_at >= since][:limit]
 
 
 async def search_arxiv(
@@ -1308,9 +1446,28 @@ async def fetch_all_sources(
 
     async with make_client(timeout=timeout, proxy=proxy) as client:
 
-        async def run_labeled(name: str, source_type: str, factory, *, retries: int = 1):
+        async def run_labeled(
+            name: str,
+            source_type: str,
+            factory,
+            *,
+            retries: int = 1,
+            canonical_url: str | None = None,
+            result_limit: int | None = None,
+            coverage_started_at: datetime | None = None,
+            diagnostics: ConfiguredSourceDiagnostics | None = None,
+        ):
             async with sem:
-                stat = SourceStat(name=name, source_type=source_type)
+                observed_before_attempt = (
+                    utc_now() if canonical_url is not None else None
+                )
+                stat = SourceStat(
+                    name=name,
+                    source_type=source_type,
+                    canonical_url=canonical_url,
+                    coverage_started_at=coverage_started_at,
+                    coverage_ended_at=observed_before_attempt,
+                )
                 try:
                     records = await _run_with_retry(factory, retries=retries)
                 except (httpx.HTTPError, ValueError) as exc:
@@ -1320,6 +1477,14 @@ async def fetch_all_sources(
                     return stat, []
                 stat.count = len(records)
                 stat.status = "ok" if records else "empty"
+                if diagnostics is not None:
+                    stat.oldest_observed_at = diagnostics.oldest_observed_at
+                    stat.observed_date_only_dates = tuple(
+                        sorted(diagnostics.observed_date_only_dates)
+                    )
+                stat.possibly_truncated = (
+                    result_limit is not None and len(records) >= result_limit
+                )
                 return stat, records
 
         async def strict_call(fetcher, topic, **kwargs):
@@ -1365,11 +1530,22 @@ async def fetch_all_sources(
         # 配置源（RSS / HF papers / Anthropic 页面 / 公众号桥接）。
         for source in deduplicate_rss_sources(rss_sources):
             fetcher = _rss_fetcher_for(source)
+            diagnostics = ConfiguredSourceDiagnostics()
             tasks.append(
                 run_labeled(
                     source.name,
                     source.source_type,
-                    lambda f=fetcher, s=source: f(client, s, since=since, limit=per_rss_limit),
+                    lambda f=fetcher, s=source, d=diagnostics: f(
+                        client,
+                        s,
+                        since=since,
+                        limit=per_rss_limit,
+                        diagnostics=d,
+                    ),
+                    canonical_url=canonicalize_source_url(source.url),
+                    result_limit=per_rss_limit,
+                    coverage_started_at=since,
+                    diagnostics=diagnostics,
                 )
             )
 

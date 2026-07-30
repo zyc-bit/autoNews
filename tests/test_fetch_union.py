@@ -181,6 +181,75 @@ async def test_configured_sources_only_uses_empty_topic_plan_and_unique_urls(mon
 
 
 @pytest.mark.asyncio
+async def test_configured_source_stat_carries_canonical_url(monkeypatch):
+    async def empty_fetch(_client, _source, *, since, limit, diagnostics=None):
+        diagnostics.oldest_observed_at = datetime(2026, 6, 1, tzinfo=UTC)
+        diagnostics.observed_date_only_dates.add("2026-06-01")
+        return []
+
+    monkeypatch.setattr(fetchers, "_rss_fetcher_for", lambda _source: empty_fetch)
+
+    result = await fetch_configured_sources(
+        [
+            RssSource(
+                name="Canonical stat",
+                url="HTTPS://Feeds.Example:443/feed/#fragment",
+            )
+        ],
+        since_delta=timedelta(days=1),
+    )
+
+    assert len(result.stats) == 1
+    assert result.stats[0].status == "empty"
+    assert result.stats[0].canonical_url == "https://feeds.example/feed/"
+    assert result.stats[0].possibly_truncated is False
+    assert result.stats[0].coverage_started_at is not None
+    assert result.stats[0].coverage_ended_at is not None
+    assert result.stats[0].coverage_started_at <= result.stats[0].coverage_ended_at
+    assert result.stats[0].oldest_observed_at == datetime(
+        2026, 6, 1, tzinfo=UTC
+    )
+    assert result.stats[0].observed_date_only_dates == ("2026-06-01",)
+
+
+@pytest.mark.asyncio
+async def test_configured_source_stat_marks_limit_sized_result_as_possibly_truncated(
+    monkeypatch,
+):
+    async def capped_fetch(_client, _source, *, since, limit, diagnostics=None):
+        return [object() for _ in range(limit)]
+
+    monkeypatch.setattr(fetchers, "_rss_fetcher_for", lambda _source: capped_fetch)
+
+    result = await fetch_configured_sources(
+        [RssSource(name="Busy source", url="https://busy.example/feed")],
+        since_delta=timedelta(days=2),
+        per_rss_limit=2,
+    )
+
+    assert len(result.records) == 2
+    assert result.stats[0].status == "ok"
+    assert result.stats[0].possibly_truncated is True
+
+
+@pytest.mark.asyncio
+async def test_configured_source_parse_failure_is_isolated_as_error(monkeypatch):
+    async def invalid_fetch(_client, _source, *, since, limit, diagnostics=None):
+        raise ValueError("challenge page")
+
+    monkeypatch.setattr(fetchers, "_rss_fetcher_for", lambda _source: invalid_fetch)
+
+    result = await fetch_configured_sources(
+        [RssSource(name="Challenged", url="https://challenge.example/feed")],
+        since_delta=timedelta(days=2),
+    )
+
+    assert result.records == []
+    assert result.stats[0].status == "error"
+    assert result.stats[0].error == "ValueError"
+
+
+@pytest.mark.asyncio
 async def test_academic_query_runs_each_provider_once_and_keeps_provider_stats(monkeypatch):
     calls: list[tuple[str, str, int]] = []
 

@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from autonews.exceptions import ConfigError
+from autonews.networking import DEFAULT_HTTP_HEADERS
 
 
 class RssSource(BaseModel):
@@ -96,6 +97,7 @@ async def validate_sources_live(
         timeout=timeout_seconds,
         follow_redirects=True,
         trust_env=False,
+        headers=DEFAULT_HTTP_HEADERS,
         proxy=proxy,
     ) as client:
         async def check(source: RssSource) -> SourceValidationIssue | None:
@@ -108,11 +110,33 @@ async def validate_sources_live(
                         url=source.url,
                         message=f"HTTP {response.status_code}",
                     )
+                challenge = (
+                    response.headers.get("cf-mitigated")
+                    or response.headers.get("x-amzn-waf-action")
+                    or ""
+                ).casefold()
+                if challenge == "challenge":
+                    return SourceValidationIssue(
+                        source=source.name,
+                        url=source.url,
+                        message=f"HTTP {response.status_code} challenge",
+                    )
+                if not response.content:
+                    return SourceValidationIssue(
+                        source=source.name,
+                        url=source.url,
+                        message=f"HTTP {response.status_code} empty response",
+                    )
             except httpx.HTTPError as exc:
+                detail = str(exc).strip()
                 return SourceValidationIssue(
                     source=source.name,
                     url=source.url,
-                    message=str(exc),
+                    message=(
+                        f"{type(exc).__name__}: {detail}"
+                        if detail
+                        else type(exc).__name__
+                    ),
                 )
             return None
 

@@ -25,6 +25,7 @@ import orjson
 from autonews import localdb
 from autonews.fetchers import parse_html_news_records
 from autonews.interests import InterestSpec, build_search_query, normalize_interest_payload
+from autonews.networking import DEFAULT_HTTP_HEADERS
 from autonews.settings import AppSettings, build_openai_env
 from autonews.topics import load_topics
 from autonews.url_safety import UnsafeUrlError, get_public_http_url
@@ -833,6 +834,7 @@ async def _resolve_source_url_unbounded(
             timeout=SOURCE_CHECK_TIMEOUT,
             follow_redirects=False,
             trust_env=False,
+            headers=DEFAULT_HTTP_HEADERS,
             # A forward proxy would resolve the target itself and bypass our
             # checked-IP pin. User-submitted sources therefore validate over a
             # direct connection; trusted configured sources may still proxy.

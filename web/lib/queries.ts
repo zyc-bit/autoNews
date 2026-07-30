@@ -131,17 +131,26 @@ function mapComment(d: ApiComment): ItemComment {
 }
 
 function mapNotification(d: ApiNotification): Notification {
-  return {
+  const common = {
     id: d.id,
-    type: d.type,
-    item_id: d.itemId,
-    item_title: d.itemTitle ?? null,
-    from_nickname: d.fromNickname,
-    excerpt: d.excerpt,
-    comment_id: d.commentId,
+    title: d.title,
+    content: d.content,
+    metadata: d.metadata,
     created_at: d.createdAt,
     read_at: d.readAt ?? null,
   };
+  if (d.type === "comment_reply") {
+    return {
+      ...common,
+      type: d.type,
+      item_id: d.itemId,
+      item_title: d.itemTitle ?? null,
+      from_nickname: d.fromNickname,
+      excerpt: d.excerpt,
+      comment_id: d.commentId,
+    };
+  }
+  return { ...common, type: d.type };
 }
 
 function mapDetail(d: ApiSignalDetail): Item {
@@ -192,16 +201,21 @@ export async function listFavoriteSignals(): Promise<ItemSummary[]> {
   }
 }
 
-/** 我的站内通知（最新在前）与未读数。 */
-export async function listNotifications(): Promise<{
+/** 我的站内信（最新在前）与未读数，cursor 为后续页的不透明游标。 */
+export async function listNotifications(options?: {
+  cursor?: string | null;
+  limit?: number;
+}): Promise<{
   notifications: Notification[];
   unreadCount: number;
+  nextCursor: string | null;
 }> {
   try {
-    const data = await apiListNotifications();
+    const data = await apiListNotifications(options);
     return {
       notifications: data.notifications.map(mapNotification),
       unreadCount: data.unreadCount,
+      nextCursor: data.nextCursor ?? null,
     };
   } catch (error) {
     throw normalizeQueryError(error, "加载通知");

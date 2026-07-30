@@ -9,7 +9,7 @@
 //
 // 版式是「铺满宽屏的三栏」，不是居中的单列：
 //   左栏（常驻）= 告警中心 + 系统健康  →「有没有出问题」
-//   中栏（按 tab 切换）= 概览/管线/用户/信源/配置  →「细节」
+//   中栏（按 tab 切换）= 概览/管线/用户/信源/消息/配置  →「细节」
 //   右栏（常驻）= 评论流 + 待处理请求 + 互动排行  →「现在有人在用吗」
 // 两侧栏在 tab 之间不重渲内容，所以切分区时上下文不丢；宽表全部留在中栏，
 // 那里才有横向空间。
@@ -40,6 +40,7 @@ import ThemeToggle from "@/components/ThemeToggle";
 import AlertRail from "@/components/admin/AlertRail";
 import ConfigTab from "@/components/admin/ConfigTab";
 import LiveRail from "@/components/admin/LiveRail";
+import MessagesTab from "@/components/admin/MessagesTab";
 import OverviewTab from "@/components/admin/OverviewTab";
 import PipelineTab from "@/components/admin/PipelineTab";
 import SourcesTab from "@/components/admin/SourcesTab";
@@ -435,6 +436,9 @@ export default function AdminPage() {
                           runs={overview.runs}
                           canonicalSources={overview.totals.canonicalSources}
                         />
+                      ) : null}
+                      {tab === "messages" ? (
+                        <MessagesTab recipientCount={overview.totals.users} />
                       ) : null}
                       {tab === "config" ? (
                         <ConfigTab config={overview.config} site={overview.site} />

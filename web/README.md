@@ -20,7 +20,7 @@ Node.js 为用户态安装（不在系统 PATH），每个 shell 先导出：
 ```bash
 export PATH="$HOME/tools/node-current/bin:$PATH"
 cd web
-npm ci                  # .npmrc 已配淘宝镜像 + legacy-peer-deps
+npm ci                  # 使用 npm 官方 registry；legacy-peer-deps 由 .npmrc 提供
 npm run build           # 产物在 out/
 ```
 

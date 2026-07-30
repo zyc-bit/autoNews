@@ -42,6 +42,10 @@ class AppSettings(BaseSettings):
     openai_base_url: str | None = None
     openai_model: str = "gpt-5.5"
     http_proxy: str | None = None
+    # Transparent TUN DNS may return an RFC 2544 fake IP instead of the public
+    # origin address. Empty by default; operators must opt in to their exact
+    # local pool so guarded user URLs remain fail-closed elsewhere.
+    tun_fake_ip_cidrs: tuple[str, ...] = ()
     contact_email: str | None = None
     semantic_scholar_api_key: str | None = None
     general_search_provider: Literal["auto", "brave", "openai", "gdelt", "off"] = (
@@ -59,8 +63,9 @@ class AppSettings(BaseSettings):
     # 本地业务库（网页/API 数据底座）：与用户反馈、画像、评论等同库。
     local_web_db_path: Path = Field(default=Path(".runtime/autonews_web.sqlite3"))
     web_static_dir: Path = Field(default=Path("web/out"))
-    # 管理员监控与用户管理面板（/admin）的口令。写操作限于注册审核与
-    # 删除用户；其余运维与配置视图只读。为 None 时所有 /api/admin/* 返回 404。
+    # 管理员监控与用户管理面板（/admin）的口令。写操作限于全员公告、
+    # 注册审核与删除用户；其余运维与配置视图只读。为 None 时所有
+    # /api/admin/* 返回 404。
     admin_token: str | None = None
     # 每日追加到报告末尾的探索位条数（0 关闭）。
     web_explore_slots: int = Field(default=2, ge=0, le=20)
@@ -96,6 +101,9 @@ class AppSettings(BaseSettings):
     # 单次 run 最多送入 analyst 的全员唯一非公共条目数。预算只约束 AI
     # 分析成本；未分到预算的原始条目仍会进入对应用户的个人日报并落库。
     personal_global_analysis_limit: int = Field(default=500, ge=0)
+    # Site inbox calendar.  "Yesterday" source-update notices use a complete
+    # local calendar day in this timezone, independently of UTC report dates.
+    mailbox_timezone: str = "Asia/Shanghai"
     lark_base_token: str | None = None
     lark_table_id: str | None = None
     lark_wiki_parent_url: str | None = None
@@ -149,6 +157,28 @@ class AppSettings(BaseSettings):
             raise ConfigError(f"AUTO_NEWS_ENV_PERMISSION_POLICY must be one of: {options}.")
         return normalized
 
+    @field_validator("tun_fake_ip_cidrs")
+    @classmethod
+    def validate_tun_fake_ip_cidrs(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        benchmark_space = ipaddress.ip_network("198.18.0.0/15")
+        normalized: list[str] = []
+        for cidr in value:
+            try:
+                network = ipaddress.ip_network(cidr.strip(), strict=False)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"AUTO_NEWS_TUN_FAKE_IP_CIDRS contains an invalid CIDR: {cidr}"
+                ) from exc
+            if not isinstance(network, ipaddress.IPv4Network) or not network.subnet_of(
+                benchmark_space
+            ):
+                raise ConfigError(
+                    "AUTO_NEWS_TUN_FAKE_IP_CIDRS only accepts IPv4 subnets of "
+                    "198.18.0.0/15"
+                )
+            normalized.append(str(network))
+        return tuple(normalized)
+
     @field_validator("lark_identity")
     @classmethod
     def validate_lark_identity(cls, value: str) -> str:
@@ -165,15 +195,20 @@ class AppSettings(BaseSettings):
             raise ConfigError("AUTO_NEWS_LARK_CLI_BIN must not be empty.")
         return normalized
 
-    @field_validator("lark_timezone")
+    @field_validator("lark_timezone", "mailbox_timezone")
     @classmethod
-    def validate_lark_timezone(cls, value: str) -> str:
+    def validate_timezone(cls, value: str, info: Any) -> str:
         normalized = value.strip()
         try:
             ZoneInfo(normalized)
         except (ValueError, ZoneInfoNotFoundError) as exc:
+            env_name = (
+                "AUTO_NEWS_MAILBOX_TIMEZONE"
+                if info.field_name == "mailbox_timezone"
+                else "AUTO_NEWS_LARK_TIMEZONE"
+            )
             raise ConfigError(
-                f"AUTO_NEWS_LARK_TIMEZONE is not a valid IANA timezone: {normalized}"
+                f"{env_name} is not a valid IANA timezone: {normalized}"
             ) from exc
         return normalized
 
@@ -334,6 +369,17 @@ def load_project_settings(
             or raw_env.get("AUTONEWS_HTTP_PROXY")
             or None
         ),
+        tun_fake_ip_cidrs=tuple(
+            part
+            for part in (
+                raw_env.get("AUTO_NEWS_TUN_FAKE_IP_CIDRS")
+                or raw_env.get("AUTONEWS_TUN_FAKE_IP_CIDRS")
+                or ""
+            )
+            .replace(",", " ")
+            .split()
+            if part
+        ),
         contact_email=(
             raw_env.get("AUTO_NEWS_CONTACT_EMAIL")
             or raw_env.get("AUTONEWS_CONTACT_EMAIL")
@@ -402,6 +448,9 @@ def load_project_settings(
         ),
         personal_global_analysis_limit=int(
             raw_env.get("AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT") or 500
+        ),
+        mailbox_timezone=(
+            raw_env.get("AUTO_NEWS_MAILBOX_TIMEZONE") or "Asia/Shanghai"
         ),
         lark_base_token=lark_base_token,
         lark_table_id=lark_table_id,

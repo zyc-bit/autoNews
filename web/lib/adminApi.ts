@@ -311,6 +311,16 @@ export type AdminUserDetail = {
   }[];
 };
 
+// ---------- 全员消息 ----------
+
+/** 管理员群发完成后的摘要。recipientCount 是发送时实际写入的用户数。 */
+export type AdminMessageBroadcastResult = {
+  ok: boolean;
+  broadcastId: string;
+  recipientCount: number;
+  createdAt: string;
+};
+
 // ---------- 请求函数 ----------
 
 export function adminLogin(token: string): Promise<{ ok: boolean; expiresIn: number }> {
@@ -353,4 +363,12 @@ export function rejectAdminRegistrationRequest(
   requestId: number,
 ): Promise<{ ok: boolean; registrationRequest: AdminRegistrationRequest }> {
   return request("POST", `/api/admin/registration-requests/${requestId}/reject`);
+}
+
+/** 向当前所有用户的站内信箱投递一条管理员消息。 */
+export function broadcastAdminMessage(body: {
+  title: string;
+  content: string;
+}): Promise<AdminMessageBroadcastResult> {
+  return request("POST", "/api/admin/notifications/broadcast", body);
 }

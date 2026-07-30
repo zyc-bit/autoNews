@@ -12,9 +12,17 @@ from autonews import url_safety
 from autonews.url_safety import (
     MAX_SOURCE_RESPONSE_BYTES,
     UnsafeUrlError,
+    configure_allowed_special_networks,
     ensure_public_http_url,
     get_public_http_url,
 )
+
+
+@pytest.fixture(autouse=True)
+def reset_allowed_special_networks():
+    configure_allowed_special_networks(())
+    yield
+    configure_allowed_special_networks(())
 
 
 @pytest.mark.asyncio
@@ -46,6 +54,44 @@ async def test_rejects_hostname_that_resolves_to_a_private_address(monkeypatch):
 
     with pytest.raises(UnsafeUrlError):
         await ensure_public_http_url("https://attacker.example/feed")
+
+
+@pytest.mark.asyncio
+async def test_explicit_tun_fake_ip_pool_allows_hostname_dns_answer(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.29", 443))
+        ],
+    )
+
+    with pytest.raises(UnsafeUrlError):
+        await ensure_public_http_url("https://public.example/feed")
+
+    configure_allowed_special_networks(("198.18.0.0/15",))
+    assert (
+        await ensure_public_http_url("https://public.example/feed")
+        == "https://public.example/feed"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["198.18.0.29", "198.18.0.29."])
+async def test_literal_tun_fake_ip_remains_forbidden_when_pool_is_allowed(host):
+    configure_allowed_special_networks(("198.18.0.0/15",))
+
+    with pytest.raises(UnsafeUrlError):
+        await ensure_public_http_url(f"https://{host}/feed")
+
+
+@pytest.mark.parametrize(
+    "cidr",
+    ["0.0.0.0/0", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7"],
+)
+def test_tun_fake_ip_pool_rejects_dangerous_cidrs(cidr):
+    with pytest.raises(ValueError, match="198.18.0.0/15"):
+        configure_allowed_special_networks((cidr,))
 
 
 @pytest.mark.asyncio

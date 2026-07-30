@@ -8,9 +8,9 @@
 #   weight:      可信度权重覆盖（不填则按 topics.yaml 里 source_type 的权重）
 #   enabled:     false 表示暂不抓取（列出以便随时启用）
 #
-# 注意：本机直连网络无法访问部分境外站点（OpenAI/Nature/Substack 等）。
-# 配置 .env 的 AUTONEWS_HTTP_PROXY 后可将下方 "需代理" 分组的源改为 enabled: true。
-# 全部源的可达性可用 `uv run autonews sources validate --live` 检查。
+# 本机透明 TUN 已覆盖境外站点；无需为公共源另配应用层 HTTP 代理。
+# 全部源的可达性可用 `uv run autonews sources validate --live` 检查。站点若
+# 主动拒绝自动抓取（例如返回 403）仍保持禁用，不应把它误判成代理故障。
 
 rss:
   # ================= 学术论文（一手来源，最高权重） =================
@@ -122,9 +122,9 @@ rss:
     url: https://science.nasa.gov/earth/recent-news/
     source_type: html_news
     weight: 1.05
-  - name: NOAA Research
-    url: https://research.noaa.gov/
-    source_type: html_news
+  - name: NOAA News
+    url: https://www.noaa.gov/rss.xml
+    source_type: rss
     weight: 1.05
   - name: NSF NCAR and UCAR News
     url: https://news.ucar.edu/
@@ -177,7 +177,8 @@ rss:
     language: zh
     weight: 0.85
   - name: Solidot
-    url: https://www.solidot.org/index.rss
+    # www 当前会命中 TLS 异常的轮询节点；同站移动域名稳定返回相同官方 feed。
+    url: https://m.solidot.org/index.rss
     source_type: rss
     language: zh
     weight: 0.8
@@ -235,35 +236,30 @@ rss:
     language: zh
     weight: 0.85
     enabled: false
-  # ================= 需代理（配置 AUTONEWS_HTTP_PROXY 后可启用） =================
+  # ================= 经 TUN 验证可达的境外来源 =================
   - name: OpenAI News
     url: https://openai.com/news/rss.xml
     source_type: rss
     weight: 1.1
-    enabled: false
   - name: Nature Machine Intelligence
     url: https://www.nature.com/natmachintell.rss
     source_type: rss
     weight: 1.1
-    enabled: false
   - name: Nature Climate Change
     url: https://www.nature.com/nclimate.rss
     source_type: rss
     weight: 1.1
-    enabled: false
   - name: Nature News
     url: https://www.nature.com/nature.rss
     source_type: rss
     weight: 1.05
-    enabled: false
   - name: NVIDIA Developer Blog
     url: https://developer.nvidia.com/blog/feed/
     source_type: rss
-    enabled: false
   - name: Alignment Forum
     url: https://www.alignmentforum.org/feed.xml
     source_type: rss
-    enabled: false
+  # Substack currently returns a challenge page (HTTP 403) to automated clients.
   - name: Import AI (Jack Clark)
     url: https://importai.substack.com/feed
     source_type: rss
@@ -273,6 +269,5 @@ rss:
     source_type: rss
     enabled: false
   - name: Google AI Blog
-    url: https://blog.google/technology/ai/rss/
+    url: https://blog.google/innovation-and-ai/technology/ai/rss/
     source_type: rss
-    enabled: false

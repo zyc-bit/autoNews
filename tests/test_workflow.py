@@ -1165,6 +1165,70 @@ async def test_personal_sources_user_failure_does_not_block_others(
 
 
 @pytest.mark.asyncio
+async def test_personal_source_removed_during_fetch_gets_no_quiet_notice(
+    project_root, monkeypatch, tmp_path
+):
+    settings = load_project_settings(project_root, require_openai_key=False)
+    topics = load_topics(settings.topics_path)
+    db_path = tmp_path / "removed-during-fetch.sqlite3"
+    settings.local_web_db_path = db_path
+    user = await localdb.create_user(db_path, "removed-mid-fetch", token="rmf-token")
+    source = await localdb.upsert_user_source(
+        db_path,
+        user["id"],
+        request_id=None,
+        name="即将退订的源",
+        url="https://remove.example/feed",
+        source_type="rss",
+        language="zh",
+        weight=None,
+        expires_at=None,
+    )
+    key = workflow.canonicalize_source_url(source["url"])
+    fixed_now = datetime(2026, 7, 30, 16, 30, tzinfo=UTC)
+
+    async def unsubscribe_while_fetching(rss_sources, **_kwargs):
+        assert [row.url for row in rss_sources] == [source["url"]]
+        assert await localdb.remove_user_source(
+            db_path, user["id"], source["id"]
+        )
+        return FetchResult(
+            stats=[
+                SourceStat(
+                    name="Personal source",
+                    source_type="rss",
+                    status="empty",
+                    canonical_url=key,
+                    coverage_started_at=datetime(2026, 7, 29, 15, tzinfo=UTC),
+                    coverage_ended_at=fixed_now,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(workflow, "utc_now", lambda: fixed_now)
+    monkeypatch.setattr(
+        workflow, "fetch_configured_sources", unsubscribe_while_fetching
+    )
+
+    await workflow._run_personal_editions(
+        settings,
+        topics,
+        seen_keys=set(),
+        public_records=[],
+        public_candidates=[],
+        global_items=[],
+        public_source_urls=set(),
+        since_delta=timedelta(hours=48),
+        report_date_str="2026-07-30",
+        run_ai=False,
+    )
+
+    notifications, unread = await localdb.list_notifications(db_path, user["id"])
+    assert notifications == []
+    assert unread == 0
+
+
+@pytest.mark.asyncio
 async def test_personal_sources_analyze_failure_keeps_unanalyzed_items(
     project_root, monkeypatch, tmp_path
 ):

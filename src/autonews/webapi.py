@@ -19,12 +19,14 @@ from typing import Any, Literal
 
 import orjson
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from autonews import admin, localdb, nickname_policy, personalize, source_agent
 from autonews.exceptions import StaleContentError
 from autonews.settings import AppSettings, load_project_settings
+from autonews.url_safety import configure_allowed_special_networks
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +83,25 @@ class NotificationsReadRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     # 不传 / null 表示全部标已读
-    ids: list[int] | None = None
+    ids: list[int] | None = Field(default=None, max_length=100)
+
+    @field_validator("ids")
+    @classmethod
+    def _ids_must_be_positive_and_unique(
+        cls, value: list[int] | None
+    ) -> list[int] | None:
+        if value is None:
+            return None
+        if any(notification_id < 1 for notification_id in value):
+            raise ValueError("notification ids must be positive")
+        return list(dict.fromkeys(value))
+
+
+class AdminBroadcastRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str = Field(min_length=1, max_length=100)
+    content: str = Field(min_length=1, max_length=5000)
 
 
 class AdminSessionRequest(BaseModel):
@@ -202,11 +222,14 @@ def _notification_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
         "type": row["type"],
-        "itemId": row["item_id"],
+        "title": row["title"],
+        "content": row["content"],
+        "itemId": row.get("item_id"),
         "itemTitle": row.get("item_title"),
-        "fromNickname": row["actor_nickname"],
-        "excerpt": row["excerpt"],
-        "commentId": row["comment_id"],
+        "fromNickname": row.get("actor_nickname"),
+        "excerpt": row.get("excerpt"),
+        "commentId": row.get("comment_id"),
+        "metadata": row.get("metadata") or {},
         "createdAt": row["created_at"],
         "readAt": row["read_at"],
     }
@@ -283,6 +306,7 @@ def _decode_cursor(raw: str) -> dict[str, Any]:
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
     settings = settings or load_project_settings(require_openai_key=False)
+    configure_allowed_special_networks(settings.tun_fake_ip_cidrs)
     app = FastAPI(title="autonews")
     app.state.settings = settings
     app.state.db_path = settings.local_web_db_path
@@ -842,13 +866,49 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     # ------------------------------------------------------------------
 
     @app.get("/api/notifications")
-    async def list_my_notifications(request: Request) -> dict:
+    async def list_my_notifications(
+        request: Request,
+        cursor: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
+    ) -> dict:
         db_path = await ensure_db()
         user = await require_user(request)
-        rows, unread = await localdb.list_notifications(db_path, user["id"], limit=50)
-        return {
-            "notifications": [_notification_payload(row) for row in rows],
+        before_id = None
+        if cursor is not None:
+            decoded = _decode_cursor(cursor)
+            before_id = decoded.get("n")
+            if type(before_id) is not int or before_id < 1:
+                raise HTTPException(status_code=400, detail="invalid cursor")
+        rows, unread = await localdb.list_notifications(
+            db_path,
+            user["id"],
+            before_id=before_id,
+            limit=limit + 1,
+        )
+        page = rows[:limit]
+        next_cursor = (
+            _encode_cursor({"n": page[-1]["id"]})
+            if len(rows) > limit and page
+            else None
+        )
+        response = {
+            "notifications": [_notification_payload(row) for row in page],
             "unreadCount": unread,
+        }
+        # Keep the historical exact empty response while exposing an opaque
+        # cursor on every non-empty (or explicitly paged) inbox response.
+        if page or cursor is not None:
+            response["nextCursor"] = next_cursor
+        return response
+
+    @app.get("/api/notifications/unread-count")
+    async def unread_notification_count(request: Request) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        return {
+            "unreadCount": await localdb.count_unread_notifications(
+                db_path, user["id"]
+            )
         }
 
     @app.post("/api/notifications/read")
@@ -979,6 +1039,38 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         await require_admin(request)
         db_path = await ensure_db()
         return await admin.build_user_list(db_path)
+
+    @app.post("/api/admin/notifications/broadcast")
+    async def admin_broadcast_notification(request: Request) -> dict:
+        # Authenticate before reading or validating the body. This preserves
+        # the admin panel's concealment contract (disabled -> 404) and avoids
+        # leaking the request schema to unauthenticated probes (-> 401).
+        await require_admin(request)
+        try:
+            raw_payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid JSON body") from exc
+        try:
+            payload = AdminBroadcastRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors(), body=raw_payload) from exc
+        db_path = await ensure_db()
+        result = await localdb.broadcast_announcement(
+            db_path,
+            title=payload.title,
+            content=payload.content,
+        )
+        logger.info(
+            "admin broadcast announcement id=%s recipients=%s",
+            result["broadcast_id"],
+            result["recipient_count"],
+        )
+        return {
+            "ok": True,
+            "broadcastId": result["broadcast_id"],
+            "recipientCount": result["recipient_count"],
+            "createdAt": result["created_at"],
+        }
 
     @app.get("/api/admin/registration-requests")
     async def admin_registration_requests(request: Request) -> dict:

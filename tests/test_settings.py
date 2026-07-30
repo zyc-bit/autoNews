@@ -103,6 +103,7 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
     (project_root / ".env").write_text(
         "OPENAI_API_KEY=project-key\n"
         "AUTO_NEWS_HTTP_PROXY=http://proxy.example:8080\n"
+        "AUTO_NEWS_TUN_FAKE_IP_CIDRS=198.18.0.0/16, 198.19.0.0/16\n"
         "AUTO_NEWS_CONTACT_EMAIL=alerts@example.com\n"
         "SEMANTIC_SCHOLAR_API_KEY=scholar-key\n"
         "AUTO_NEWS_MIN_RECORDS=12\n"
@@ -119,6 +120,7 @@ def test_settings_load_proxy_and_publish_thresholds(project_root):
     settings = load_project_settings(project_root)
 
     assert settings.http_proxy == "http://proxy.example:8080"
+    assert settings.tun_fake_ip_cidrs == ("198.18.0.0/16", "198.19.0.0/16")
     assert settings.contact_email == "alerts@example.com"
     assert settings.semantic_scholar_api_key == "scholar-key"
     assert settings.min_records == 12
@@ -135,6 +137,7 @@ def test_timeout_defaults_are_relaxed(project_root):
     settings = load_project_settings(project_root, require_openai_key=False)
 
     assert settings.fetch_timeout == 45
+    assert settings.tun_fake_ip_cidrs == ()
     assert settings.enrich_timeout == 60
     assert settings.agent_timeout_multiplier == 4
     assert settings.agent_max_tokens == 16_000
@@ -151,6 +154,7 @@ def test_timeout_defaults_are_relaxed(project_root):
     assert settings.personal_global_source_limit == 500
     assert settings.personal_global_query_limit == 200
     assert settings.personal_global_analysis_limit == 500
+    assert settings.mailbox_timezone == "Asia/Shanghai"
     assert settings.general_search_provider == "auto"
     assert settings.openai_web_search_model == "gpt-5.6-luna"
 
@@ -168,6 +172,7 @@ def test_personal_edition_quota_settings(project_root):
         "AUTO_NEWS_PERSONAL_GLOBAL_SOURCE_LIMIT=42\n"
         "AUTO_NEWS_PERSONAL_GLOBAL_QUERY_LIMIT=0\n"
         "AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT=17\n"
+        "AUTO_NEWS_MAILBOX_TIMEZONE=Asia/Tokyo\n"
         "AUTO_NEWS_GENERAL_SEARCH_PROVIDER=brave\n"
         "BRAVE_SEARCH_API_KEY=brave-key\n",
         encoding="utf-8",
@@ -186,8 +191,32 @@ def test_personal_edition_quota_settings(project_root):
     assert settings.personal_global_source_limit == 42
     assert settings.personal_global_query_limit == 0
     assert settings.personal_global_analysis_limit == 17
+    assert settings.mailbox_timezone == "Asia/Tokyo"
     assert settings.general_search_provider == "brave"
     assert settings.brave_search_api_key == "brave-key"
+
+
+def test_mailbox_timezone_must_be_valid_iana_name(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_MAILBOX_TIMEZONE=not/a-zone\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="AUTO_NEWS_MAILBOX_TIMEZONE"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+@pytest.mark.parametrize(
+    "cidr", ["not-a-cidr", "0.0.0.0/0", "10.0.0.0/8", "fc00::/7"]
+)
+def test_tun_fake_ip_cidrs_are_restricted_to_benchmark_space(project_root, cidr):
+    (project_root / ".env").write_text(
+        f"AUTO_NEWS_TUN_FAKE_IP_CIDRS={cidr}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="AUTO_NEWS_TUN_FAKE_IP_CIDRS"):
+        load_project_settings(project_root, require_openai_key=False)
 
 
 @pytest.mark.parametrize("value", [0, 33])
