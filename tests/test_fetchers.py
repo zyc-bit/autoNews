@@ -107,6 +107,152 @@ def test_parse_html_news_records_rejects_navigation_and_future_dates():
     assert records == []
 
 
+def test_parse_html_news_records_accepts_full_year_english_month_dates():
+    html = """
+    <ul>
+      <li>
+        <a href="/research/example-one">
+          <time datetime="2026-07-28">Jul 28, 2026</time><span>Model Safety</span>
+          <span>Research findings improve model reliability</span>
+        </a>
+      </li>
+      <li>
+        <a href="/research/example-two">
+          <time>24th July 2026</time><span>Interpretability</span>
+          <span>Another study explains internal model behavior</span>
+        </a>
+      </li>
+    </ul>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Research",
+        source_url="https://example.com/research",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert [record.url for record in records] == [
+        "https://example.com/research/example-one",
+        "https://example.com/research/example-two",
+    ]
+    assert [record.published_at for record in records] == [
+        datetime(2026, 7, 28, tzinfo=UTC),
+        datetime(2026, 7, 24, tzinfo=UTC),
+    ]
+
+
+def test_english_month_date_uses_a_single_link_semantic_time_context():
+    html = f"""
+    <ul>
+      <li>
+        <a href="/news/long-summary">Long range weather research improves forecasts</a>
+        <p>{"Detailed forecast context. " * 80}</p>
+        <time datetime="00Z">July 22, 2026</time>
+      </li>
+    </ul>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Weather Research",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert len(records) == 1
+    assert records[0].published_at == datetime(2026, 7, 22, tzinfo=UTC)
+
+
+def test_english_month_date_allows_repeated_links_to_one_card_target():
+    html = """
+    <li>
+      <h3><a href="/news/forecast">Long range weather research improves forecasts</a></h3>
+      <p>A detailed summary separates the title from its publication date.</p>
+      <time datetime="00Z">July 22, 2026</time>
+      <a href="/news/forecast">Read Article</a>
+    </li>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Weather Research",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert len(records) == 1
+    assert records[0].published_at == datetime(2026, 7, 22, tzinfo=UTC)
+
+
+def test_english_month_date_is_not_borrowed_across_neighboring_links():
+    html = """
+    <article>
+      <a href="/news/first">First research article has enough words</a>
+      <time>July 28, 2026</time>
+      <a href="/news/second">Second research article has enough words</a>
+      <time>July 24, 2026</time>
+    </article>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Unsafe shared container",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert records == []
+
+
+def test_conflicting_time_attribute_and_visible_english_date_is_rejected():
+    html = """
+    <li>
+      <a href="/news/example">A sufficiently descriptive research article title</a>
+      <time datetime="2026-07-27">July 28, 2026</time>
+    </li>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Ambiguous date",
+        source_url="https://example.com/news",
+        since=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+
+    assert records == []
+
+
+@pytest.mark.parametrize(
+    "date_text",
+    [
+        "July 28",
+        "February 30, 2026",
+        "December 31, 2099",
+        "Jul 282026",
+        "28 Jul2026",
+        "xJuly 28, 2026",
+        "July 28, 2026draft",
+    ],
+)
+def test_english_month_date_requires_valid_full_non_future_date(date_text):
+    html = f"""
+    <li>
+      <a href="/news/example">A sufficiently descriptive research article title</a>
+      <time>{date_text}</time>
+    </li>
+    """
+
+    records = parse_html_news_records(
+        html,
+        source_name="Invalid date",
+        source_url="https://example.com/news",
+        since=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    assert records == []
+
+
 def test_parse_html_news_records_bounds_many_unclosed_anchors():
     malformed = ("<a href='/news/unclosed'>unfinished headline " * 30_000) + (
         "2026-07-20"

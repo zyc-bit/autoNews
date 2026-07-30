@@ -917,7 +917,7 @@ def _coerce_date(year: int, month: int, day: int) -> datetime | None:
         return None
 
 
-def _date_from_html_context(text: str) -> datetime | None:
+def _date_from_numeric_html_context(text: str) -> datetime | None:
     cleaned = _clean_text(text)
     patterns = (
         # 2026-07-09 / 2026.07.09 / 2026年07月09日
@@ -938,11 +938,67 @@ def _date_from_html_context(text: str) -> datetime | None:
     return None
 
 
+_ENGLISH_MONTH_PATTERN = (
+    r"January|February|March|April|May|June|July|August|September|Sept|"
+    r"October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+)
+_ENGLISH_MONTH_NUMBERS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+
+
+def _date_from_english_html_context(text: str) -> datetime | None:
+    """Parse an explicit English month date only when a full year is present."""
+
+    cleaned = _clean_text(text)
+    patterns = (
+        (
+            rf"(?<![A-Za-z0-9])(?P<month>{_ENGLISH_MONTH_PATTERN})\.?\s+"
+            r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:\s*,\s*|\s+)"
+            r"(?P<year>20\d{2})(?![A-Za-z0-9])"
+        ),
+        (
+            r"(?<![A-Za-z0-9])(?P<day>\d{1,2})(?:st|nd|rd|th)?\s+"
+            rf"(?P<month>{_ENGLISH_MONTH_PATTERN})\.?(?:\s*,\s*|\s+)"
+            r"(?P<year>20\d{2})(?![A-Za-z0-9])"
+        ),
+    )
+    for pattern in patterns:
+        match = re.search(pattern, cleaned, flags=re.I)
+        if not match:
+            continue
+        month = _ENGLISH_MONTH_NUMBERS[match.group("month")[:3].casefold()]
+        parsed = _coerce_date(
+            int(match.group("year")), month, int(match.group("day"))
+        )
+        if parsed:
+            return parsed
+    return None
+
+
+def _date_from_html_context(text: str) -> datetime | None:
+    return _date_from_numeric_html_context(text) or _date_from_english_html_context(
+        text
+    )
+
+
 @dataclass(slots=True)
 class _ParsedHtmlLink:
     href: str
     title: str
     context: str
+    semantic_date_values: tuple[str, ...] = ()
 
 
 class _DatedLinkParser(HTMLParser):
@@ -975,8 +1031,11 @@ class _DatedLinkParser(HTMLParser):
         self._tags = 0
         self._anchors = 0
         self._active: dict[str, Any] | None = None
-        self._raw_links: list[tuple[str, str, int, int, dict[str, Any] | None]] = []
+        self._raw_links: list[
+            tuple[str, str, int, int, dict[str, Any] | None, tuple[str, ...]]
+        ] = []
         self._context_frames: list[dict[str, Any]] = []
+        self._time_captures: list[dict[str, Any]] = []
         self.stopped = False
 
     def _append(self, value: str) -> None:
@@ -987,6 +1046,28 @@ class _DatedLinkParser(HTMLParser):
         self._length += len(value)
         if self._active is not None and len(self._active["label"]) < 512:
             self._active["label"] += value[: 512 - len(self._active["label"])]
+        for capture in self._time_captures:
+            if len(capture["text"]) < 256:
+                capture["text"] += value[: 256 - len(capture["text"])]
+
+    def _finish_time(self) -> None:
+        if not self._time_captures:
+            return
+        capture = self._time_captures.pop()
+        frame = capture["frame"]
+        active = capture["active"]
+        values = tuple(
+            value
+            for value in (
+                _clean_text(capture["datetime"]),
+                _clean_text(capture["text"]),
+            )
+            if value
+        )
+        if frame is not None:
+            frame["time_values"].extend(values)
+        if active is not None:
+            active["time_values"].extend(values)
 
     def _finish_anchor(self) -> None:
         if self._active is None:
@@ -999,6 +1080,7 @@ class _DatedLinkParser(HTMLParser):
                 self._active["start"],
                 self._length,
                 self._active["frame"],
+                tuple(self._active["time_values"]),
             )
         )
         self._active = None
@@ -1017,12 +1099,29 @@ class _DatedLinkParser(HTMLParser):
         attr_map = {key.casefold(): value or "" for key, value in attrs}
         if lowered in self._CONTEXT_TAGS:
             self._context_frames.append(
-                {"tag": lowered, "start": self._length, "end": None}
+                {
+                    "tag": lowered,
+                    "start": self._length,
+                    "end": None,
+                    "hrefs": set(),
+                    "time_values": [],
+                }
             )
         if lowered in self._BOUNDARY_TAGS:
             self._append(" ")
-        if lowered == "time" and attr_map.get("datetime"):
-            self._append(f" {attr_map['datetime']} ")
+        if lowered == "time":
+            if attr_map.get("datetime"):
+                self._append(f" {attr_map['datetime']} ")
+            self._time_captures.append(
+                {
+                    "frame": self._context_frames[-1]
+                    if self._context_frames
+                    else None,
+                    "active": self._active,
+                    "datetime": attr_map.get("datetime", ""),
+                    "text": "",
+                }
+            )
         if lowered != "a" or self._anchors >= MAX_HTML_PARSE_ANCHORS:
             return
         self._finish_anchor()
@@ -1030,6 +1129,9 @@ class _DatedLinkParser(HTMLParser):
         if not href:
             return
         self._anchors += 1
+        frame = self._context_frames[-1] if self._context_frames else None
+        if frame is not None:
+            frame["hrefs"].add(href)
         self._active = {
             "href": href,
             "fallback": _clean_text(
@@ -1037,7 +1139,8 @@ class _DatedLinkParser(HTMLParser):
             ),
             "label": "",
             "start": self._length,
-            "frame": self._context_frames[-1] if self._context_frames else None,
+            "frame": frame,
+            "time_values": [],
         }
 
     def handle_startendtag(
@@ -1050,6 +1153,8 @@ class _DatedLinkParser(HTMLParser):
         lowered = tag.casefold()
         if lowered == "a":
             self._finish_anchor()
+        if lowered == "time":
+            self._finish_time()
         if lowered in self._BOUNDARY_TAGS:
             self._append(" ")
         if lowered in self._CONTEXT_TAGS:
@@ -1066,6 +1171,8 @@ class _DatedLinkParser(HTMLParser):
 
     def links(self) -> list[_ParsedHtmlLink]:
         self._finish_anchor()
+        while self._time_captures:
+            self._finish_time()
         document = "".join(self._parts)
         return [
             _ParsedHtmlLink(
@@ -1078,8 +1185,22 @@ class _DatedLinkParser(HTMLParser):
                     if frame is not None and frame["end"] is not None
                     else document[max(0, start - 120) : min(len(document), end + 120)]
                 ),
+                semantic_date_values=tuple(
+                    dict.fromkeys(
+                        [
+                            *anchor_time_values,
+                            *(
+                                frame["time_values"]
+                                if frame is not None
+                                and frame["end"] is not None
+                                and len(frame["hrefs"]) == 1
+                                else []
+                            ),
+                        ]
+                    )
+                ),
             )
-            for href, title, start, end, frame in self._raw_links
+            for href, title, start, end, frame, anchor_time_values in self._raw_links
         ]
 
 
@@ -1145,7 +1266,22 @@ def parse_html_news_records(
         if not _looks_like_news_title(title):
             continue
         context = link.context
-        published_at = _date_from_html_context(context)
+        # English month dates are accepted only from a semantic <time> inside
+        # this anchor or a one-link article/list/table row. This prevents a
+        # broad nearby-text scan from borrowing a neighboring card's date on
+        # modern div-based grids.
+        semantic_dates = {
+            parsed
+            for value in link.semantic_date_values
+            if (parsed := _date_from_html_context(value)) is not None
+        }
+        if len(semantic_dates) == 1:
+            published_at = next(iter(semantic_dates))
+        elif semantic_dates:
+            # Conflicting machine-readable/visible dates are ambiguous.
+            published_at = None
+        else:
+            published_at = _date_from_numeric_html_context(context)
         # A future date is usually a copyright/navigation timestamp or bad page
         # markup. Without this upper bound such a false item can stay selected
         # for months or years.
