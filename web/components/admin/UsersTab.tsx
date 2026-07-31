@@ -21,6 +21,7 @@ import {
   subscriptionBuckets,
 } from "@/lib/adminMetrics";
 import { formatDateTime, relativeTime } from "@/lib/format";
+import UserAvatar from "@/components/UserAvatar";
 import {
   BucketBars,
   compactNumber,
@@ -454,12 +455,13 @@ export default function UsersTab({
               <tr key={user.id}>
                 <Td>
                   <span className="flex items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="flex size-5 shrink-0 items-center justify-center rounded-full bg-gradient-brand text-[10px] font-semibold text-white"
-                    >
-                      {user.nickname.slice(0, 1)}
-                    </span>
+                    <UserAvatar
+                      userId={user.id}
+                      nickname={user.nickname}
+                      version={user.avatarVersion}
+                      className="size-5"
+                      badgeClassName="bg-gradient-brand text-[10px] font-semibold text-white"
+                    />
                     <span
                       className="max-w-[160px] truncate text-ink"
                       title={user.nickname}

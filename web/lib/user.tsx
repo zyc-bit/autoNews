@@ -48,6 +48,11 @@ type UserContextValue = {
   login: (nickname: string) => Promise<api.ApiLoginResponse>;
   /** 打开登录框（需要登录的操作在未登录时调用）。 */
   requestLogin: () => void;
+  /**
+   * 头像上传/删除后就地更新身份里的版本号（顶栏与画像页同时刷新）。
+   * userId 与当前身份不一致时忽略：上传途中切了账号，不能把 A 的头像写到 B 上。
+   */
+  applyAvatarVersion: (userId: AuthUser["id"], version: string | null) => void;
   favorites: Set<string>;
   favoritesLoaded: boolean;
   toggleFavorite: (itemId: string) => void;
@@ -146,6 +151,16 @@ export function UserProvider({ children }: { children: ReactNode }) {
   );
 
   const requestLogin = useCallback(() => setLoginOpen(true), []);
+
+  // 不重新拉 /api/me：上传/删除的响应已带权威版本号，省一个往返。
+  const applyAvatarVersion = useCallback(
+    (userId: AuthUser["id"], version: string | null) => {
+      setUser((prev) =>
+        prev && prev.id === userId ? { ...prev, avatarVersion: version } : prev,
+      );
+    },
+    [],
+  );
 
   const toggleFavorite = useCallback(
     (itemId: string) => {
@@ -257,6 +272,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
       authLoading,
       login,
       requestLogin,
+      applyAvatarVersion,
       favorites,
       favoritesLoaded,
       toggleFavorite,
@@ -269,6 +285,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
       authLoading,
       login,
       requestLogin,
+      applyAvatarVersion,
       favorites,
       favoritesLoaded,
       toggleFavorite,

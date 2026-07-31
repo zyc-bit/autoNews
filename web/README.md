@@ -11,7 +11,8 @@ Next.js (App Router) 前端，**静态导出 + 客户端取数**：`npm run buil
 - 昵称免密登录（内网信任环境，同昵称幂等）
 - 👍/👎 反馈、⭐ 收藏（服务端存储）、原文点击追踪、评论区
 - 「全局 / 我的专属内容」排序切换（personal 排序按个人画像重排，需登录）
-- `/profile` 个人画像页：统计、偏好画像文本、主题权重、最近反馈
+- `/profile` 个人画像页：统计、偏好画像文本、主题权重、最近反馈、**上传/删除头像**
+- 自定义头像：浏览器侧居中裁方 + 256×256 + WebP 归一化后上传；每人一张，上传即覆盖
 
 ## 构建并部署（内网）
 
@@ -49,12 +50,19 @@ NEXT_PUBLIC_API_BASE=http://10.1.52.95:8000
 ## 页面
 
 - `/` — 每日速递、信号列表（全局/我的专属内容）、领域筛选、收藏、详情 + 反馈/评论
-- `/profile` — 个人画像（统计 / 偏好文本 / 主题权重 / 最近反馈）
+- `/profile` — 个人画像（统计 / 偏好文本 / 主题权重 / 最近反馈）+ 头像上传入口
 
 ## 数据层约定
 
 - `lib/api.ts`：唯一后端访问层，DTO 类型与后端 API 契约逐字段对齐（camelCase）。
 - `lib/queries.ts`：组件侧查询函数，把契约字段映射为前端视图模型（snake_case）。
 - `lib/user.tsx`：身份 / 收藏 / 反馈的 React context（`app/layout.tsx` 挂载）。
+  `applyAvatarVersion` 让上传/删除头像后顶栏与画像页就地同步，不必重拉 `/api/me`。
+- `lib/avatarImage.ts`：头像的浏览器侧归一化（EXIF 方向修正 → 居中裁方 →
+  256×256 → WebP，不支持时退化 JPEG 并铺白底）。这是控制服务器空间的主要手段。
+- `components/UserAvatar.tsx`：全站唯一头像组件，有版本号渲染同源 `<img>`、
+  否则渲染昵称首字徽章，加载失败自动回落。头像 URL 由 `lib/api.ts` 的
+  `avatarUrl()` 依 `API_BASE` 拼出，**不能**走 `RemoteImage` 的 `safeRemoteImageUrl`
+  （那个校验要求绝对 https 且拒绝字面 IP，会拒掉同源 `/api` 地址）。
 - 已读状态仍在浏览器 localStorage（`autonews.read.v1`）；旧本地收藏键
   `autonews.starred.v1` 在首次登录时一次性合并上传后删除。

@@ -100,7 +100,25 @@ CREATE TABLE IF NOT EXISTS users (
     profile_updated_at TEXT,
     profile_feedback_cursor INTEGER NOT NULL DEFAULT 0,
     is_admin INTEGER NOT NULL DEFAULT 0 CHECK(is_admin IN (0, 1)),
+    -- 头像存在标记 + 内容寻址版本（sha256 前缀）；NULL 表示未设置头像。
+    -- 图片真身在 user_avatars，这里只是让 users 的序列化不必 JOIN 大字段。
+    avatar_version TEXT,
     created_at TEXT NOT NULL
+);
+-- 每用户至多一张头像：PRIMARY KEY(user_id) 让「只允许一个」由 schema 保证，
+-- 上传走 ON CONFLICT DO UPDATE，天然覆盖旧图，不需要任何清理阶段。
+-- 列序有意义，不要重排：SQLite 只把行尾溢出到 overflow page，byte_size /
+-- version 排在 data 之前，管理面板的 SUM(byte_size) 与 ETag 读取就不必走
+-- BLOB 溢出页链。content_type 的 CHECK 是第二道独立防线，保证未经字节嗅探
+-- 的类型不可能落库（见 autonews.avatars）。
+CREATE TABLE IF NOT EXISTS user_avatars (
+    user_id INTEGER PRIMARY KEY,
+    content_type TEXT NOT NULL
+        CHECK(content_type IN ('image/png', 'image/jpeg', 'image/webp')),
+    byte_size INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    data BLOB NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_login_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -541,6 +559,8 @@ async def _init_web_db_locked(db_path: Path) -> None:
                 "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL "
                 "DEFAULT 0 CHECK(is_admin IN (0, 1))"
             )
+        if "avatar_version" not in user_columns:
+            await db.execute("ALTER TABLE users ADD COLUMN avatar_version TEXT")
 
         cursor = await db.execute("PRAGMA table_info(comments)")
         columns = {row["name"] for row in await cursor.fetchall()}
@@ -1256,6 +1276,7 @@ async def create_or_get_user(
                 "profile_updated_at": None,
                 "profile_feedback_cursor": 0,
                 "is_admin": False,
+                "avatar_version": None,
                 "created_at": created_at,
             }
         except BaseException:
@@ -1339,6 +1360,118 @@ async def set_user_admin(
             await db.rollback()
             raise
     return _decode_user_row(updated)
+
+
+async def set_user_avatar(
+    db_path: Path,
+    user_id: int,
+    *,
+    data: bytes,
+    content_type: str,
+    version: str,
+) -> str | None:
+    """Store this user's single avatar, replacing any previous one.
+
+    Returns the stored version, or None when the account no longer exists (an
+    administrator may delete it between authentication and this write).  The
+    blob row and the ``users.avatar_version`` hint are written in one
+    transaction, so the hint can never advertise a blob that is absent.
+    """
+
+    await init_web_db(db_path)
+    updated_at = _utc_now()
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,))
+            if await cursor.fetchone() is None:
+                await db.rollback()
+                return None
+            await db.execute(
+                """
+                INSERT INTO user_avatars
+                    (user_id, content_type, byte_size, version, data, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    content_type = excluded.content_type,
+                    byte_size = excluded.byte_size,
+                    version = excluded.version,
+                    data = excluded.data,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, content_type, len(data), version, data, updated_at),
+            )
+            await db.execute(
+                "UPDATE users SET avatar_version = ? WHERE id = ?",
+                (version, user_id),
+            )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return version
+
+
+async def get_user_avatar(db_path: Path, user_id: int) -> dict[str, Any] | None:
+    """Return one user's avatar for serving, or None when unset.
+
+    ``user_avatars`` is the sole source of truth here: the
+    ``users.avatar_version`` hint is deliberately not consulted, so a drifted
+    hint degrades to a 404 (the frontend falls back to its initial-letter
+    badge) instead of serving bytes under a version that does not describe
+    them.
+    """
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT content_type, byte_size, version, data, updated_at
+            FROM user_avatars WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        return None
+    avatar = dict(row)
+    avatar["data"] = bytes(avatar["data"])
+    return avatar
+
+
+async def delete_user_avatar(db_path: Path, user_id: int) -> bool:
+    """Remove this user's avatar; False when there was nothing to remove."""
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "DELETE FROM user_avatars WHERE user_id = ?", (user_id,)
+            )
+            removed = cursor.rowcount == 1
+            # 无条件清标记：即使 blob 本来就不存在，也顺手修好残留的脏标记。
+            await db.execute(
+                "UPDATE users SET avatar_version = NULL WHERE id = ?", (user_id,)
+            )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return removed
+
+
+async def avatar_storage_totals(db_path: Path) -> dict[str, int]:
+    """Avatar count and total stored bytes, for the admin panel."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT COUNT(*) AS avatars, COALESCE(SUM(byte_size), 0) AS avatar_bytes
+            FROM user_avatars
+            """
+        )
+        row = await cursor.fetchone()
+    return {"avatars": int(row["avatars"]), "avatar_bytes": int(row["avatar_bytes"])}
 
 
 _REGISTRATION_REQUEST_COLUMNS = """
@@ -1747,6 +1880,7 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
                 "user_edition_items",
                 "user_editions",
                 "user_login_history",
+                "user_avatars",
             ):
                 await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
 
@@ -2294,7 +2428,8 @@ async def list_comments(db_path: Path, item_id: str) -> list[dict[str, Any]]:
     async with _connect(db_path) as db:
         cursor = await db.execute(
             """
-            SELECT c.id, c.body, c.created_at, c.parent_id, u.nickname,
+            SELECT c.id, c.user_id, c.body, c.created_at, c.parent_id,
+                   u.nickname, u.avatar_version,
                    pu.nickname AS reply_to_nickname
             FROM comments c
             JOIN users u ON u.id = c.user_id
@@ -4007,6 +4142,7 @@ ADMIN_ACTIVITY_DAYS = 14
 
 _ADMIN_USER_COLUMNS = """
     u.id, u.nickname, u.is_admin, u.created_at, u.profile_updated_at,
+    u.avatar_version,
     CASE
         WHEN u.profile_text IS NOT NULL AND TRIM(u.profile_text) <> '' THEN 1
         ELSE 0

@@ -460,6 +460,7 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
 
     now = datetime.now(UTC)
     totals = await localdb.admin_totals(db_path)
+    avatar_totals = await localdb.avatar_storage_totals(db_path)
     activity = await localdb.admin_daily_activity(db_path)
     runs = await localdb.admin_list_runs(db_path)
     source_health = await personalize.build_source_health_digest(db_path)
@@ -499,6 +500,9 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
         },
         "totals": {
             "users": totals["users"],
+            # 头像占用：需求要求「防止占用服务器空间」，这两个数就是约束成立的证据。
+            "avatars": avatar_totals["avatars"],
+            "avatarBytes": avatar_totals["avatar_bytes"],
             "items": totals["items"],
             "runs": totals["runs"],
             "editionItems": totals["edition_items"],
@@ -597,6 +601,7 @@ def _user_summary(row: dict[str, Any], *, now: datetime) -> dict[str, Any]:
         "id": row["id"],
         "nickname": row["nickname"],
         "isAdmin": bool(row["is_admin"]),
+        "avatarVersion": row["avatar_version"],
         "createdAt": row["created_at"],
         "lastActiveAt": row["last_active_at"],
         "lastActiveAgeHours": _age_hours(row["last_active_at"], now=now),

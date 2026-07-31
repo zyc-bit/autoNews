@@ -8,6 +8,7 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useUser } from "@/lib/user";
+import UserAvatar from "@/components/UserAvatar";
 
 export default function UserMenu({ compact = false }: { compact?: boolean }) {
   const { user, authLoading, requestLogin } = useUser();
@@ -45,12 +46,13 @@ export default function UserMenu({ compact = false }: { compact?: boolean }) {
           compact ? "max-w-[7rem]" : ""
         }`}
       >
-        <span
-          aria-hidden="true"
-          className="flex size-6 shrink-0 items-center justify-center rounded-full bg-linear-to-br from-brand/30 to-accent/25 text-[10px] font-semibold text-brand-ink ring-1 ring-brand/30"
-        >
-          {user.nickname.trim().charAt(0).toUpperCase() || "👤"}
-        </span>
+        <UserAvatar
+          userId={user.id}
+          nickname={user.nickname}
+          version={user.avatarVersion}
+          className="size-6"
+          badgeClassName="bg-linear-to-br from-brand/30 to-accent/25 text-[10px] font-semibold text-brand-ink ring-1 ring-brand/30"
+        />
         <span className="truncate">{user.nickname}</span>
       </button>
       <AnimatePresence>

@@ -19,6 +19,8 @@ export type ItemComment = {
   // 契约始终返回（顶层评论为 null）；可选是因为组件手工构造评论对象时允许缺省
   parent_id?: number | null; // 父评论 id；顶层评论为 null
   reply_to_nickname?: string | null; // 被回复者昵称；顶层评论为 null
+  user_id?: number; // 作者 id；用于拼同源头像地址
+  avatar_version?: string | null; // 作者头像版本；null 表示未设置头像
 };
 
 type NotificationBase = {

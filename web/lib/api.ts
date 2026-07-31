@@ -59,6 +59,8 @@ export type ApiUser = {
   id: string;
   nickname: string;
   isAdmin: boolean;
+  /** 头像内容版本（sha256 前缀）；null 表示未设置头像。配合 avatarUrl() 使用。 */
+  avatarVersion: string | null;
   createdAt: string;
 };
 export type ApiUserStats = { feedbackCount: number; favoriteCount: number };
@@ -122,7 +124,11 @@ export type ApiSignalSummary = {
 export type ApiComment = {
   /** 评论 id（后端 SQLite 自增主键，JSON number）。 */
   id: number;
+  /** 作者 id；前端用它拼同源头像地址。 */
+  userId: number;
   nickname: string;
+  /** 作者头像版本；null 表示未设置头像。 */
+  avatarVersion: string | null;
   body: string;
   createdAt: string;
   /** 父评论 id（与 id 同型）；顶层评论为 null。 */
@@ -347,6 +353,32 @@ export function markNotificationsRead(ids?: number[]): Promise<{ ok: boolean }> 
 /** 个人画像；未登录抛 ApiError(401)。 */
 export function getMyProfile(): Promise<ApiProfile> {
   return request("GET", "/api/profile/me");
+}
+
+/**
+ * 头像地址：同源 `/api/users/{id}/avatar`，`?v` 是内容版本。
+ * 版本命中时服务端下发一年 immutable 缓存，因此换图后 URL 必然变化。
+ * 这里而不是后端拼 URL：API_BASE 是构建期内联的前缀，后端并不知道它存在。
+ */
+export function avatarUrl(userId: number | string, version: string): string {
+  const id = encodeURIComponent(String(userId));
+  return `${API_BASE}/api/users/${id}/avatar?v=${encodeURIComponent(version)}`;
+}
+
+/**
+ * 上传头像。dataBase64 是客户端已归一化（居中裁方 + 256×256 + WebP/JPEG）
+ * 的标准 base64，不带 data URL 前缀；服务端按字节嗅探类型，不信客户端声明。
+ * 每人只保留一张，上传即覆盖旧图。需登录。
+ */
+export function uploadMyAvatar(
+  dataBase64: string,
+): Promise<{ ok: boolean; avatarVersion: string }> {
+  return request("POST", "/api/profile/avatar", { dataBase64 });
+}
+
+/** 删除头像，回退到昵称首字徽章；幂等。需登录。 */
+export function deleteMyAvatar(): Promise<{ ok: boolean; avatarVersion: null }> {
+  return request("DELETE", "/api/profile/avatar");
 }
 
 /** 提交信息源订阅请求；未登录抛 ApiError(401)。 */

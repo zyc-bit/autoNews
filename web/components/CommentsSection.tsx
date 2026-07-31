@@ -9,6 +9,7 @@ import { motion, type Variants } from "framer-motion";
 import * as api from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import { useUser } from "@/lib/user";
+import UserAvatar from "@/components/UserAvatar";
 import type { ItemComment } from "@/lib/types";
 
 /** 入场编排：评论列表交错淡入上移，缓动与设计令牌 --ease-emphasized 一致。 */
@@ -31,6 +32,8 @@ function mapComment(c: api.ApiComment): ItemComment {
     created_at: c.createdAt,
     parent_id: c.parentId ?? null,
     reply_to_nickname: c.replyToNickname ?? null,
+    user_id: c.userId,
+    avatar_version: c.avatarVersion ?? null,
   };
 }
 
@@ -65,17 +68,18 @@ function buildTree(comments: ItemComment[]): CommentNode[] {
   return nodes;
 }
 
-/** 头像位：昵称首字圆形徽章，品牌青→霓虹紫低饱和渐变描边。 */
-function Avatar({ nickname, small = false }: { nickname: string; small?: boolean }) {
+/** 头像位：有自定义头像则显示，否则回落昵称首字徽章。 */
+function Avatar({ comment, small = false }: { comment: ItemComment; small?: boolean }) {
   return (
-    <span
-      aria-hidden="true"
-      className={`flex shrink-0 items-center justify-center rounded-full bg-linear-to-br from-brand/25 to-accent/20 font-semibold text-brand-ink ring-1 ring-brand/30 ${
-        small ? "size-6 text-[10px]" : "size-7 text-xs"
+    <UserAvatar
+      userId={comment.user_id}
+      nickname={comment.nickname}
+      version={comment.avatar_version}
+      className={small ? "size-6" : "size-7"}
+      badgeClassName={`bg-linear-to-br from-brand/25 to-accent/20 font-semibold text-brand-ink ring-1 ring-brand/30 ${
+        small ? "text-[10px]" : "text-xs"
       }`}
-    >
-      {nickname.trim().charAt(0).toUpperCase() || "?"}
-    </span>
+    />
   );
 }
 
@@ -324,7 +328,7 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
               className="rounded-card border border-line bg-surface px-3.5 py-3 transition-colors duration-[180ms] hover:border-line-2"
             >
               <div className="flex gap-2.5">
-                <Avatar nickname={node.comment.nickname} />
+                <Avatar comment={node.comment} />
                 <div className="min-w-0 flex-1">
                   <p className="flex items-baseline gap-2 text-xs">
                     <span className="font-medium text-ink-2">{node.comment.nickname}</span>
@@ -356,7 +360,7 @@ export default function CommentsSection({ itemId }: { itemId: string }) {
                       : null;
                     return (
                       <li key={r.id} className="flex gap-2.5 rounded-card bg-surface-2/50 px-3 py-2.5">
-                        <Avatar nickname={r.nickname} small />
+                        <Avatar comment={r} small />
                         <div className="min-w-0 flex-1">
                           <p className="flex flex-wrap items-baseline gap-x-2 text-xs">
                             <span className="font-medium text-ink-2">{r.nickname}</span>

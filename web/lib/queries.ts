@@ -127,6 +127,8 @@ function mapComment(d: ApiComment): ItemComment {
     created_at: d.createdAt,
     parent_id: d.parentId ?? null,
     reply_to_nickname: d.replyToNickname ?? null,
+    user_id: d.userId,
+    avatar_version: d.avatarVersion ?? null,
   };
 }
 

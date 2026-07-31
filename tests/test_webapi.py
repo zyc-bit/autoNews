@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import sqlite3
 from datetime import UTC, datetime
 
@@ -7,9 +8,16 @@ import httpx
 import pytest
 
 from autonews import localdb, nickname_policy
+from autonews.avatars import (
+    AVATAR_DECODE_FAILED_MESSAGE,
+    AVATAR_DIMENSION_MESSAGE,
+    AVATAR_FORMAT_MESSAGE,
+    AVATAR_TOO_LARGE_MESSAGE,
+    MAX_AVATAR_BASE64_CHARS,
+)
 from autonews.models import CandidateItem, NewsRun, ScoreBreakdown
 from autonews.settings import load_project_settings
-from autonews.webapi import create_app
+from autonews.webapi import MAX_AVATAR_BODY_BYTES, create_app
 
 
 def _item(
@@ -1131,3 +1139,297 @@ async def test_notifications_mark_read(client, settings, make_client):
 async def test_notifications_require_auth(client):
     assert (await client.get("/api/notifications")).status_code == 401
     assert (await client.post("/api/notifications/read", json={})).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# 个人头像（一人一张，上传即覆盖）
+# ---------------------------------------------------------------------------
+
+
+def _png(width: int = 256, height: int = 256, *, trailing: bytes = b"") -> bytes:
+    body = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + len(body).to_bytes(4, "big")
+        + b"IHDR"
+        + body
+        + b"\x00\x00\x00\x00"
+        + trailing
+    )
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+async def test_avatar_upload_replaces_previous_and_updates_me(client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    assert (await client.get("/api/me")).json()["user"]["avatarVersion"] is None
+
+    first_bytes = _png(trailing=b"\x01")
+    first = await client.post(
+        "/api/profile/avatar", json={"dataBase64": _b64(first_bytes)}
+    )
+    assert first.status_code == 200
+    first_version = first.json()["avatarVersion"]
+    assert first.json()["ok"] is True
+    assert (await client.get("/api/me")).json()["user"]["avatarVersion"] == first_version
+
+    served = await client.get(f"/api/users/{user_id}/avatar")
+    assert served.status_code == 200
+    assert served.content == first_bytes
+
+    # 上传新的自动覆盖旧的：版本号变化，取图返回新字节
+    second_bytes = _png(trailing=b"\x02\x02")
+    second = await client.post(
+        "/api/profile/avatar", json={"dataBase64": _b64(second_bytes)}
+    )
+    assert second.status_code == 200
+    second_version = second.json()["avatarVersion"]
+    assert second_version != first_version
+    assert (await client.get("/api/me")).json()["user"]["avatarVersion"] == (
+        second_version
+    )
+
+    served = await client.get(f"/api/users/{user_id}/avatar")
+    assert served.content == second_bytes
+
+
+async def test_avatar_upload_is_idempotent_for_identical_bytes(client):
+    await _login(client, "贺泽宇")
+    payload = {"dataBase64": _b64(_png())}
+
+    first = await client.post("/api/profile/avatar", json=payload)
+    second = await client.post("/api/profile/avatar", json=payload)
+
+    # 版本号是内容寻址的，同一份字节重复上传不会换 URL
+    assert first.json()["avatarVersion"] == second.json()["avatarVersion"]
+
+
+async def test_avatar_serve_is_public_and_content_type_is_sniffed(client, make_client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    await client.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+
+    anonymous = await make_client()
+    served = await anonymous.get(f"/api/users/{user_id}/avatar")
+
+    assert served.status_code == 200
+    # 请求从未声明过类型；这个值完全来自服务端的字节嗅探
+    assert served.headers["content-type"] == "image/png"
+    assert served.headers["x-content-type-options"] == "nosniff"
+    assert served.headers["content-disposition"] == "inline"
+    assert served.headers["etag"]
+
+
+async def test_avatar_cache_headers_depend_on_the_version_query(client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    image = _png()
+    version = (
+        await client.post("/api/profile/avatar", json={"dataBase64": _b64(image)})
+    ).json()["avatarVersion"]
+
+    hit = await client.get(f"/api/users/{user_id}/avatar", params={"v": version})
+    assert hit.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+    # 版本不匹配（或裸地址）时绝不长缓存，但仍然返回当前字节
+    for params in ({"v": "stale-version"}, None):
+        response = await client.get(f"/api/users/{user_id}/avatar", params=params)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.content == image
+
+
+@pytest.mark.parametrize("template", ['"{v}"', 'W/"{v}"', "*", '"other", "{v}"'])
+async def test_avatar_if_none_match_returns_304_without_a_body(client, template):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    version = (
+        await client.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+    ).json()["avatarVersion"]
+
+    response = await client.get(
+        f"/api/users/{user_id}/avatar",
+        headers={"If-None-Match": template.format(v=version)},
+    )
+
+    assert response.status_code == 304
+    assert response.content == b""
+    assert "content-length" not in response.headers
+    assert response.headers["etag"] == f'"{version}"'
+
+
+async def test_avatar_if_none_match_with_a_stale_tag_serves_the_image(client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    await client.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+
+    response = await client.get(
+        f"/api/users/{user_id}/avatar", headers={"If-None-Match": '"stale"'}
+    )
+
+    assert response.status_code == 200
+
+
+async def test_avatar_upload_rejects_scriptable_and_unsupported_payloads(client):
+    await _login(client, "贺泽宇")
+
+    svg = await client.post(
+        "/api/profile/avatar",
+        json={"dataBase64": _b64(b'<svg xmlns="..." onload="alert(1)"/>')},
+    )
+    assert svg.status_code == 400
+    assert svg.json()["detail"] == AVATAR_FORMAT_MESSAGE
+
+    bad_base64 = await client.post(
+        "/api/profile/avatar", json={"dataBase64": "not base64!"}
+    )
+    assert bad_base64.status_code == 400
+    assert bad_base64.json()["detail"] == AVATAR_DECODE_FAILED_MESSAGE
+
+    bomb = await client.post(
+        "/api/profile/avatar", json={"dataBase64": _b64(_png(30000, 30000))}
+    )
+    assert bomb.status_code == 400
+    assert bomb.json()["detail"] == AVATAR_DIMENSION_MESSAGE
+
+    # 上传后仍然没有头像：所有拒绝路径都不落库
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    assert (await client.get("/api/me")).json()["user"]["avatarVersion"] is None
+    assert (await client.get(f"/api/users/{user_id}/avatar")).status_code == 404
+
+
+async def test_avatar_upload_rejects_oversize_payloads(client):
+    await _login(client, "贺泽宇")
+
+    # 超出模型 max_length：pydantic 校验失败
+    too_long = await client.post(
+        "/api/profile/avatar",
+        json={"dataBase64": "A" * (MAX_AVATAR_BASE64_CHARS + 1)},
+    )
+    assert too_long.status_code == 422
+
+    # 声明的 Content-Length 超过信封上限：在读 body 之前就 413
+    huge = await client.post(
+        "/api/profile/avatar",
+        content=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": str(MAX_AVATAR_BODY_BYTES + 1),
+        },
+    )
+    assert huge.status_code == 413
+    assert huge.json()["detail"] == AVATAR_TOO_LARGE_MESSAGE
+
+
+async def test_avatar_upload_rejects_a_malformed_envelope(client):
+    await _login(client, "贺泽宇")
+
+    not_json = await client.post(
+        "/api/profile/avatar",
+        content=b"not json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert not_json.status_code == 422
+    assert not_json.json()["detail"] == "invalid JSON body"
+
+    missing_field = await client.post("/api/profile/avatar", json={"data": "AAAA"})
+    assert missing_field.status_code == 422
+
+    # 客户端声明的类型没有任何作用：只有 dataBase64 会被读取
+    ignored = await client.post(
+        "/api/profile/avatar",
+        json={"dataBase64": _b64(_png()), "contentType": "image/svg+xml"},
+    )
+    assert ignored.status_code == 200
+
+
+async def test_avatar_endpoints_require_login_except_serving(client, make_client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    await client.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+
+    anonymous = await make_client()
+    assert (
+        await anonymous.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+    ).status_code == 401
+    assert (await anonymous.delete("/api/profile/avatar")).status_code == 401
+    # 取图公开：评论区作者昵称本来就对匿名访客可见
+    assert (await anonymous.get(f"/api/users/{user_id}/avatar")).status_code == 200
+
+
+async def test_avatar_delete_reverts_to_no_avatar_and_is_idempotent(client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+    await client.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+
+    first = await client.delete("/api/profile/avatar")
+    assert first.status_code == 200
+    assert first.json() == {"ok": True, "avatarVersion": None}
+    assert (await client.get("/api/me")).json()["user"]["avatarVersion"] is None
+    assert (await client.get(f"/api/users/{user_id}/avatar")).status_code == 404
+
+    # 没有头像时再删一次也是 ok
+    assert (await client.delete("/api/profile/avatar")).status_code == 200
+
+
+async def test_avatar_missing_and_unknown_user_are_indistinguishable(client):
+    await _login(client, "贺泽宇")
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+
+    without_avatar = await client.get(f"/api/users/{user_id}/avatar")
+    unknown_user = await client.get("/api/users/999999/avatar")
+
+    assert without_avatar.status_code == unknown_user.status_code == 404
+    assert without_avatar.json() == unknown_user.json() == {"detail": "avatar not found"}
+
+
+async def test_avatar_route_rejects_a_non_integer_user_id(client):
+    response = await client.get("/api/users/abc/avatar")
+
+    # 422 来自 FastAPI 的路径校验，发生在触库之前；响应体是 JSON 而不是
+    # SPA 兜底路由返回的 HTML。
+    assert response.status_code == 422
+    assert response.headers["content-type"].startswith("application/json")
+
+
+async def test_comment_payload_carries_author_id_and_avatar_version(
+    client, settings, make_client
+):
+    await _seed_run(settings.local_web_db_path, "2026-07-20", [_item("p1")], "run-1")
+    await _login(client, "贺泽宇")
+    version = (
+        await client.post("/api/profile/avatar", json={"dataBase64": _b64(_png())})
+    ).json()["avatarVersion"]
+    user_id = (await client.get("/api/me")).json()["user"]["id"]
+
+    bob = await make_client()
+    await _login(bob, "马振翔")
+    bob_id = (await bob.get("/api/me")).json()["user"]["id"]
+
+    posted = await client.post("/api/comments", json={"itemId": "p1", "body": "顶层"})
+    assert posted.json()["comment"]["userId"] == user_id
+    assert posted.json()["comment"]["avatarVersion"] == version
+
+    bob_posted = await bob.post("/api/comments", json={"itemId": "p1", "body": "无头像"})
+    assert bob_posted.json()["comment"]["userId"] == bob_id
+    assert bob_posted.json()["comment"]["avatarVersion"] is None
+
+    # 匿名读评论也拿到作者 id 与头像版本，才能渲染头像
+    anonymous = await make_client()
+    listed = (await anonymous.get("/api/comments?itemId=p1")).json()["comments"]
+    assert [(c["userId"], c["avatarVersion"]) for c in listed] == [
+        (user_id, version),
+        (bob_id, None),
+    ]
+
+
+async def test_login_response_includes_avatar_version_for_a_brand_new_user(client):
+    """守 _user_payload 的 .get()：首次注册走的是手工构造的 user dict。"""
+
+    response = await client.post("/api/users", json={"nickname": "贺泽宇"})
+
+    assert response.status_code == 200
+    assert response.json()["user"]["avatarVersion"] is None

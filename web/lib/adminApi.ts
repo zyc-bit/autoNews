@@ -87,6 +87,10 @@ export type AdminSite = {
 
 export type AdminTotals = {
   users: number;
+  /** 已设置头像的用户数。 */
+  avatars: number;
+  /** 头像占用的总字节数（每人至多一张，上限 = 用户数 × 256 KB）。 */
+  avatarBytes: number;
   items: number;
   runs: number;
   editionItems: number;
@@ -197,6 +201,8 @@ export type AdminUserSummary = {
   id: number;
   nickname: string;
   isAdmin: boolean;
+  /** 头像内容版本；null 表示未设置头像。 */
+  avatarVersion: string | null;
   createdAt: string;
   lastActiveAt: string | null;
   lastActiveAgeHours: number | null;
@@ -345,6 +351,11 @@ export function getAdminUser(userId: number): Promise<AdminUserDetail> {
 
 export function deleteAdminUser(userId: number): Promise<{ ok: boolean }> {
   return request("DELETE", `/api/admin/users/${userId}`);
+}
+
+/** 审核动作：清除某用户的头像，账号与其余数据不受影响。幂等。 */
+export function clearAdminUserAvatar(userId: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/admin/users/${userId}/avatar`);
 }
 
 export function listAdminRegistrationRequests(): Promise<{

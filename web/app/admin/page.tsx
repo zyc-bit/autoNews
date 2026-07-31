@@ -157,6 +157,7 @@ export default function AdminPage() {
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [deletingUserId, setDeletingUserId] = useState<number | null>(null);
+  const [clearingAvatarUserId, setClearingAvatarUserId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<AdminTab>("overview");
   const [refreshing, setRefreshing] = useState(false);
@@ -239,6 +240,24 @@ export default function AdminPage() {
         setError(cause instanceof Error ? cause.message : "删除用户失败");
       } finally {
         setDeletingUserId(null);
+      }
+    },
+    [load],
+  );
+
+  const clearUserAvatar = useCallback(
+    async (userId: number) => {
+      setClearingAvatarUserId(userId);
+      setError(null);
+      try {
+        await adminApi.clearAdminUserAvatar(userId);
+        // 详情与列表都带 avatarVersion，两份都要刷新才不会显示已清除的头像。
+        setDetail(await adminApi.getAdminUser(userId));
+        await load();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "清除头像失败");
+      } finally {
+        setClearingAvatarUserId(null);
       }
     },
     [load],
@@ -405,6 +424,8 @@ export default function AdminPage() {
                       onClose={() => setDetail(null)}
                       onDelete={(userId) => void deleteUser(userId)}
                       deleting={deletingUserId === detail.user?.id}
+                      onClearAvatar={(userId) => void clearUserAvatar(userId)}
+                      clearingAvatar={clearingAvatarUserId === detail.user?.id}
                     />
                   ) : (
                     <>

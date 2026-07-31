@@ -110,7 +110,7 @@ export default function AlertRail({
   alerts: AdminAlert[];
   onJump: (tab: AdminTab) => void;
 }) {
-  const { site, activity } = overview;
+  const { site, activity, totals } = overview;
   const freshness = FRESHNESS[site.freshness];
   const latest = site.latestRun;
   const ratio = sourceRatio(latest);
@@ -214,6 +214,12 @@ export default function AlertRail({
                 ? `WAL ${formatBytes(site.databaseWal.sizeBytes)}`
                 : "无 WAL"
             }
+          />
+          {/* 头像占用：每人至多一张，上限 = 用户数 × 256 KB */}
+          <Row
+            label="头像占用"
+            value={formatBytes(totals.avatarBytes)}
+            hint={`${totals.avatars}/${totals.users} 人已设置`}
           />
           <Row
             label="前端产物"

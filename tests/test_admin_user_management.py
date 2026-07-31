@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import sqlite3
 
 import httpx
@@ -243,6 +244,24 @@ def _seed_all_user_owned_tables(
             " VALUES ('2026-07-29', ?, 'keep-run', 1, 1, ?)",
             (alice_id, now),
         )
+        # 头像：两人各一张，让下面「每个含 user_id 的表删号后 0 残留」的断言
+        # 真的作用在 user_avatars 上，同时证明只删被删账号那一张。
+        db.executemany(
+            "INSERT INTO user_avatars"
+            " (user_id, content_type, byte_size, version, data, updated_at)"
+            " VALUES (?, 'image/png', ?, ?, ?, ?)",
+            [
+                (alice_id, 8, "alice-avatar", b"\x89PNG\r\n\x1a\n", now),
+                (bob_id, 8, "bob-avatar", b"\x89PNG\r\n\x1a\n", now),
+            ],
+        )
+        db.execute(
+            "UPDATE users SET avatar_version = 'alice-avatar' WHERE id = ?",
+            (alice_id,),
+        )
+        db.execute(
+            "UPDATE users SET avatar_version = 'bob-avatar' WHERE id = ?", (bob_id,)
+        )
         db.commit()
     return alice_root, bob_reply, "https://private.example/"
 
@@ -319,6 +338,10 @@ async def test_admin_delete_atomically_cleans_user_data_and_dangling_references(
         assert db.execute(
             "SELECT COUNT(*) FROM user_sources WHERE user_id = ?", (bob_id,)
         ).fetchone()[0] == 1
+        # 幸存账号的头像不受影响
+        assert db.execute(
+            "SELECT version FROM user_avatars WHERE user_id = ?", (bob_id,)
+        ).fetchone()["version"] == "bob-avatar"
 
     # The nickname becomes available again, but it is a new account and audit trail.
     async with _client(app, "203.0.113.44") as replacement:
@@ -368,3 +391,114 @@ async def test_legacy_non_allowlisted_user_can_login_then_reapply_after_delete(
     assert recreate.status_code == 202
     assert recreate.json()["registrationRequest"]["nickname"] == "legacy-colleague"
     assert recreate.json()["registrationRequest"]["status"] == "pending"
+
+
+# ---------------------------------------------------------------------------
+# 头像审核：清除某用户头像而不动账号
+# ---------------------------------------------------------------------------
+
+
+def _png() -> bytes:
+    body = (256).to_bytes(4, "big") + (256).to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + len(body).to_bytes(4, "big")
+        + b"IHDR"
+        + body
+        + b"\x00\x00\x00\x00"
+    )
+
+
+def _avatar_payload() -> dict[str, str]:
+    return {"dataBase64": base64.b64encode(_png()).decode("ascii")}
+
+
+async def test_admin_can_clear_one_users_avatar_without_deleting_the_account(app):
+    async with (
+        _client(app, "198.51.100.41") as alice,
+        _client(app, "198.51.100.42") as bob,
+        _client(app) as operator,
+    ):
+        alice_id = (
+            await alice.post("/api/users", json={"nickname": "贺泽宇"})
+        ).json()["user"]["id"]
+        bob_id = (await bob.post("/api/users", json={"nickname": "马振翔"})).json()[
+            "user"
+        ]["id"]
+        for client in (alice, bob):
+            assert (
+                await client.post("/api/profile/avatar", json=_avatar_payload())
+            ).status_code == 200
+
+        await _admin_login(operator)
+        cleared = await operator.delete(f"/api/admin/users/{alice_id}/avatar")
+        assert cleared.status_code == 200
+        assert cleared.json() == {"ok": True}
+
+        # 头像没了，账号与身份都还在
+        assert (await alice.get(f"/api/users/{alice_id}/avatar")).status_code == 404
+        me = await alice.get("/api/me")
+        assert me.status_code == 200
+        assert me.json()["user"]["avatarVersion"] is None
+        # 别人的头像不受影响
+        assert (await bob.get(f"/api/users/{bob_id}/avatar")).status_code == 200
+
+        # 幂等：再清一次仍然 ok
+        assert (
+            await operator.delete(f"/api/admin/users/{alice_id}/avatar")
+        ).status_code == 200
+
+        # 清完还能重新上传
+        assert (
+            await alice.post("/api/profile/avatar", json=_avatar_payload())
+        ).status_code == 200
+
+
+async def test_admin_clear_avatar_requires_auth_and_preserves_the_disabled_404(
+    app, settings
+):
+    hidden_app = create_app(settings.model_copy(update={"admin_token": None}))
+    async with _client(app) as anonymous, _client(hidden_app) as hidden:
+        response = await anonymous.delete("/api/admin/users/1/avatar")
+        assert response.status_code == 401
+        assert response.json() == {"detail": "admin authentication required"}
+        # 面板未启用时对存在性保持沉默
+        assert (await hidden.delete("/api/admin/users/1/avatar")).status_code == 404
+
+        await _admin_login(anonymous)
+        missing = await anonymous.delete("/api/admin/users/999999/avatar")
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "user not found"}
+
+
+async def test_admin_user_views_expose_the_avatar_version(app):
+    async with _client(app, "198.51.100.43") as alice, _client(app) as operator:
+        alice_id = (
+            await alice.post("/api/users", json={"nickname": "贺泽宇"})
+        ).json()["user"]["id"]
+        version = (
+            await alice.post("/api/profile/avatar", json=_avatar_payload())
+        ).json()["avatarVersion"]
+
+        await _admin_login(operator)
+        listed = (await operator.get("/api/admin/users")).json()["users"]
+        detail = (await operator.get(f"/api/admin/users/{alice_id}")).json()
+
+    assert {row["id"]: row["avatarVersion"] for row in listed} == {alice_id: version}
+    assert detail["user"]["avatarVersion"] == version
+
+
+async def test_admin_overview_reports_avatar_storage(app):
+    async with _client(app, "198.51.100.44") as alice, _client(app) as operator:
+        await _admin_login(operator)
+        empty = (await operator.get("/api/admin/overview")).json()["totals"]
+        assert empty["avatars"] == 0
+        assert empty["avatarBytes"] == 0
+
+        await alice.post("/api/users", json={"nickname": "贺泽宇"})
+        await alice.post("/api/profile/avatar", json=_avatar_payload())
+
+        totals = (await operator.get("/api/admin/overview")).json()["totals"]
+
+    assert totals["avatars"] == 1
+    assert totals["avatarBytes"] == len(_png())

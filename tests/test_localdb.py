@@ -1321,3 +1321,254 @@ async def test_notifications_add_list_mark_read(tmp_path):
     # bob 的通知不受影响
     _, bob_unread = await localdb.list_notifications(db, bob["id"])
     assert bob_unread == 1
+
+
+# ---------------------------------------------------------------------------
+# 用户头像（一人一张，上传即覆盖）
+# ---------------------------------------------------------------------------
+
+
+def _avatar_bytes(marker: int) -> bytes:
+    """一段可辨识的假头像；localdb 不做格式校验，那是 avatars.py 的职责。"""
+
+    return b"\x89PNG\r\n\x1a\n" + bytes([marker]) * 16
+
+
+async def _avatar_hint(db, user_id: int) -> str | None:
+    async with localdb._connect(db) as connection:
+        cursor = await connection.execute(
+            "SELECT avatar_version FROM users WHERE id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+    return None if row is None else row["avatar_version"]
+
+
+async def _avatar_row_count(db, user_id: int) -> int:
+    async with localdb._connect(db) as connection:
+        cursor = await connection.execute(
+            "SELECT COUNT(*) AS n FROM user_avatars WHERE user_id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+    return int(row["n"])
+
+
+async def test_user_avatar_upsert_replaces_the_single_row(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "quinn", token="token-avatar-1")
+
+    first = _avatar_bytes(0x11)
+    assert await localdb.set_user_avatar(
+        db, user["id"], data=first, content_type="image/png", version="v-first"
+    ) == "v-first"
+
+    second = _avatar_bytes(0x22)
+    assert await localdb.set_user_avatar(
+        db, user["id"], data=second, content_type="image/webp", version="v-second"
+    ) == "v-second"
+
+    # 「只允许一个头像，上传新的自动覆盖」由主键保证，不靠应用层记得删旧图。
+    assert await _avatar_row_count(db, user["id"]) == 1
+    stored = await localdb.get_user_avatar(db, user["id"])
+    assert stored is not None
+    assert stored["data"] == second
+    assert stored["content_type"] == "image/webp"
+    assert stored["version"] == "v-second"
+    assert stored["byte_size"] == len(second)
+    assert stored["updated_at"]
+
+
+async def test_user_avatar_version_hint_matches_the_stored_blob(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "rita", token="token-avatar-2")
+
+    # 未设置头像：标记为空且无 blob 行
+    assert await _avatar_hint(db, user["id"]) is None
+    assert await localdb.get_user_avatar(db, user["id"]) is None
+
+    await localdb.set_user_avatar(
+        db, user["id"], data=_avatar_bytes(0x33), content_type="image/png", version="v1"
+    )
+    assert await _avatar_hint(db, user["id"]) == "v1"
+
+    await localdb.set_user_avatar(
+        db, user["id"], data=_avatar_bytes(0x44), content_type="image/png", version="v2"
+    )
+    assert await _avatar_hint(db, user["id"]) == "v2"
+
+    await localdb.delete_user_avatar(db, user["id"])
+    assert await _avatar_hint(db, user["id"]) is None
+    assert await localdb.get_user_avatar(db, user["id"]) is None
+
+
+async def test_get_user_avatar_ignores_a_drifted_hint(tmp_path):
+    """标记漂移时退化成「无头像」，而不是用错误版本号发出字节。"""
+
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "sam", token="token-avatar-3")
+
+    async with localdb._connect(db) as connection:
+        await connection.execute(
+            "UPDATE users SET avatar_version = 'ghost' WHERE id = ?", (user["id"],)
+        )
+        await connection.commit()
+
+    assert await localdb.get_user_avatar(db, user["id"]) is None
+
+
+async def test_delete_user_avatar_is_idempotent_and_clears_the_hint(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "tara", token="token-avatar-4")
+    await localdb.set_user_avatar(
+        db, user["id"], data=_avatar_bytes(0x55), content_type="image/png", version="v1"
+    )
+
+    assert await localdb.delete_user_avatar(db, user["id"]) is True
+    assert await localdb.delete_user_avatar(db, user["id"]) is False
+    assert await _avatar_hint(db, user["id"]) is None
+
+
+async def test_set_user_avatar_returns_none_for_a_missing_user(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+
+    assert await localdb.set_user_avatar(
+        db, 999999, data=_avatar_bytes(0x66), content_type="image/png", version="v1"
+    ) is None
+    assert await _avatar_row_count(db, 999999) == 0
+
+
+async def test_delete_user_removes_the_avatar_blob(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    alice = await localdb.create_user(db, "uma", token="token-avatar-5")
+    bob = await localdb.create_user(db, "vera", token="token-avatar-6")
+    for user in (alice, bob):
+        await localdb.set_user_avatar(
+            db,
+            user["id"],
+            data=_avatar_bytes(0x77),
+            content_type="image/png",
+            version="v1",
+        )
+
+    assert await localdb.delete_user(db, alice["id"]) is True
+
+    assert await localdb.get_user_avatar(db, alice["id"]) is None
+    # 只删被删账号的那一张
+    assert await localdb.get_user_avatar(db, bob["id"]) is not None
+
+
+async def test_avatar_storage_totals_sums_byte_sizes(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+
+    assert await localdb.avatar_storage_totals(db) == {
+        "avatars": 0,
+        "avatar_bytes": 0,
+    }
+
+    alice = await localdb.create_user(db, "wendy", token="token-avatar-7")
+    bob = await localdb.create_user(db, "xena", token="token-avatar-8")
+    small = _avatar_bytes(0x88)
+    large = b"\x89PNG\r\n\x1a\n" + b"\x99" * 100
+    await localdb.set_user_avatar(
+        db, alice["id"], data=small, content_type="image/png", version="v1"
+    )
+    await localdb.set_user_avatar(
+        db, bob["id"], data=large, content_type="image/png", version="v2"
+    )
+
+    assert await localdb.avatar_storage_totals(db) == {
+        "avatars": 2,
+        "avatar_bytes": len(small) + len(large),
+    }
+
+
+async def test_user_avatars_content_type_check_rejects_unsniffed_types(tmp_path):
+    """schema 层第二道防线：未经字节嗅探的类型不可能落库。"""
+
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    user = await localdb.create_user(db, "yuri", token="token-avatar-9")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await localdb.set_user_avatar(
+            db,
+            user["id"],
+            data=b"<svg/>",
+            content_type="image/svg+xml",
+            version="v1",
+        )
+
+
+async def test_avatar_schema_migrates_on_legacy_db(tmp_path):
+    """老库 users 无 avatar_version 列、也没有 user_avatars 表：init 时补齐。"""
+
+    db = tmp_path / "web.sqlite3"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nickname TEXT UNIQUE NOT NULL,
+            token TEXT UNIQUE NOT NULL,
+            profile_text TEXT,
+            profile_updated_at TEXT,
+            profile_feedback_cursor INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO users (nickname, token, created_at)
+        VALUES ('老用户', 'legacy-token', '2026-07-01T00:00:00+00:00');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    await localdb.init_web_db(db)
+    # 幂等：再跑一次不报错
+    await localdb.init_web_db(db)
+
+    connection = sqlite3.connect(db)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+    assert "avatar_version" in columns
+    tables = {
+        row[0]
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert "user_avatars" in tables
+    row = connection.execute(
+        "SELECT id, avatar_version FROM users WHERE nickname = '老用户'"
+    ).fetchone()
+    connection.close()
+    assert row is not None
+    legacy_id, hint = row
+    assert hint is None
+
+    # 老账号补列后仍能正常上传头像
+    assert await localdb.set_user_avatar(
+        db, legacy_id, data=_avatar_bytes(0xAA), content_type="image/png", version="v1"
+    ) == "v1"
+    stored = await localdb.get_user_avatar(db, legacy_id)
+    assert stored is not None
+    assert stored["version"] == "v1"
+
+
+async def test_list_comments_carries_author_id_and_avatar_version(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    alice = await localdb.create_user(db, "zoe", token="token-avatar-10")
+    bob = await localdb.create_user(db, "abe", token="token-avatar-11")
+    await localdb.set_user_avatar(
+        db, alice["id"], data=_avatar_bytes(0xBB), content_type="image/png", version="va"
+    )
+
+    top = await localdb.add_comment(db, alice["id"], "item-1", "顶层")
+    await localdb.add_comment(db, bob["id"], "item-1", "回复", parent_id=top["id"])
+
+    comments = await localdb.list_comments(db, "item-1")
+    assert [row["user_id"] for row in comments] == [alice["id"], bob["id"]]
+    assert [row["avatar_version"] for row in comments] == ["va", None]

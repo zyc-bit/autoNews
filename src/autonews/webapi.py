@@ -23,7 +23,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from autonews import admin, localdb, nickname_policy, personalize, source_agent
+from autonews import admin, avatars, localdb, nickname_policy, personalize, source_agent
 from autonews.exceptions import StaleContentError
 from autonews.settings import AppSettings, load_project_settings
 from autonews.url_safety import configure_allowed_special_networks
@@ -35,6 +35,9 @@ COOKIE_MAX_AGE_SECONDS = 90 * 24 * 3600
 DEFAULT_PAGE_SIZE = 15
 MAX_PAGE_SIZE = 50
 RECENT_FEEDBACK_LIMIT = 20
+# JSON 信封余量：base64 上限 + 键名/引号/空白。用于在 Starlette 把整个 body
+# 读进内存之前就按 Content-Length 拒掉超大上传（见 set_my_avatar）。
+MAX_AVATAR_BODY_BYTES = avatars.MAX_AVATAR_BASE64_CHARS + 4096
 REGISTRATION_REJECTION_LIMIT_MESSAGE = "该网络地址的注册申请已达到拒绝上限"
 REGISTRATION_REQUEST_ALREADY_RESOLVED_MESSAGE = "注册申请已处理"
 
@@ -97,6 +100,26 @@ class NotificationsReadRequest(BaseModel):
         return list(dict.fromkeys(value))
 
 
+class AvatarUploadRequest(BaseModel):
+    """One normalized square avatar as standard base64.
+
+    Deliberately carries no content type: the server sniffs the container from
+    its magic bytes and ignores anything the client claims (see
+    ``autonews.avatars``).  JSON rather than multipart keeps
+    ``Content-Type: application/json`` a hard requirement on every
+    state-changing endpoint — a cross-site HTML form cannot produce that
+    header, and this application issues no CSRF tokens.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    data_base64: str = Field(
+        alias="dataBase64",
+        min_length=1,
+        max_length=avatars.MAX_AVATAR_BASE64_CHARS,
+    )
+
+
 class AdminBroadcastRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -145,6 +168,9 @@ def _user_payload(user: dict[str, Any], stats: dict[str, int]) -> dict[str, Any]
             "id": user["id"],
             "nickname": user["nickname"],
             "isAdmin": bool(user.get("is_admin", False)),
+            # ``.get`` 是必需的：create_or_get_user 在首次注册时返回手工构造的
+            # dict，硬下标会把登录路径 500 掉。
+            "avatarVersion": user.get("avatar_version"),
             "createdAt": user["created_at"],
         },
         "stats": {
@@ -210,7 +236,10 @@ def _signal_summary(item: dict[str, Any], stats: dict[str, Any]) -> dict[str, An
 def _comment_payload(comment: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": comment["id"],
+        # 作者 id 让前端能拼出同源头像地址；昵称本来就对匿名访客可见。
+        "userId": comment["user_id"],
         "nickname": comment["nickname"],
+        "avatarVersion": comment.get("avatar_version"),
         "body": comment["body"],
         "parentId": comment.get("parent_id"),
         "replyToNickname": comment.get("reply_to_nickname"),
@@ -297,6 +326,22 @@ def _decode_cursor(raw: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="invalid cursor")
     return payload
+
+
+def _if_none_match_matches(header: str | None, etag: str) -> bool:
+    """RFC 9110 If-None-Match: ``*``, or any listed (possibly weak) tag."""
+
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == etag:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -525,6 +570,47 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         user = await require_user(request)
         stats = await localdb.user_stats(db_path, user["id"])
         return _user_payload(user, stats)
+
+    @app.get("/api/users/{user_id}/avatar")
+    async def user_avatar(
+        user_id: int,
+        request: Request,
+        v: str | None = Query(default=None, max_length=64),
+    ) -> Response:
+        """Serve one user's avatar bytes.
+
+        Public on purpose.  Comment author nicknames are already visible to
+        anonymous intranet visitors (``GET /api/comments`` takes no session),
+        and in split-deploy development the browser will not send the HttpOnly
+        cookie cross-origin, so an authenticated variant simply would not
+        work.  A user without an avatar and an unknown id are indistinguishable.
+        """
+
+        db_path = await ensure_db()
+        avatar = await localdb.get_user_avatar(db_path, user_id)
+        if avatar is None:
+            raise HTTPException(status_code=404, detail="avatar not found")
+        version = str(avatar["version"])
+        etag = f'"{version}"'
+        headers = {
+            "ETag": etag,
+            # 内容寻址：只有 ?v 命中当前版本才允许长缓存。裸地址不带版本，
+            # 一旦长缓存就会在换图后继续发旧图 —— 这里的 no-store 是有意的。
+            "Cache-Control": (
+                "public, max-age=31536000, immutable" if v == version else "no-store"
+            ),
+            # 与应用同源，且项目没有 CSP：nosniff 是内容类型的唯一防线。
+            "X-Content-Type-Options": "nosniff",
+            # 不带 filename：Starlette 用 latin-1 编码响应头，中文昵称会 500。
+            "Content-Disposition": "inline",
+        }
+        if _if_none_match_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(
+            content=avatar["data"],
+            media_type=str(avatar["content_type"]),
+            headers=headers,
+        )
 
     # ------------------------------------------------------------------
     # Brief & signals
@@ -858,6 +944,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 require_item=True,
             )
         comment["nickname"] = user["nickname"]
+        comment["avatar_version"] = user.get("avatar_version")
         comment["reply_to_nickname"] = parent["nickname"] if parent else None
         return {"comment": _comment_payload(comment)}
 
@@ -957,6 +1044,61 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 for entry in recent
             ],
         }
+
+    @app.post("/api/profile/avatar")
+    async def set_my_avatar(request: Request) -> dict:
+        """Replace this user's single avatar.
+
+        The body is read manually so Content-Length can be refused before
+        Starlette buffers megabytes into memory: the model's ``max_length``
+        only bounds the decode, not the transfer.  Same idiom as the admin
+        broadcast route below.
+        """
+
+        db_path = await ensure_db()
+        user = await require_user(request)
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_AVATAR_BODY_BYTES:
+            raise HTTPException(
+                status_code=413, detail=avatars.AVATAR_TOO_LARGE_MESSAGE
+            )
+        try:
+            raw_payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid JSON body") from exc
+        try:
+            payload = AvatarUploadRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors(), body=raw_payload) from exc
+        try:
+            avatar = avatars.decode_avatar_upload(payload.data_base64)
+        except avatars.AvatarRejected as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        version = await localdb.set_user_avatar(
+            db_path,
+            user["id"],
+            data=avatar.data,
+            content_type=avatar.content_type,
+            version=avatar.version,
+        )
+        if version is None:
+            # 与 create_or_login 处理「请求中途被删号」的语义保持一致。
+            raise HTTPException(status_code=409, detail="user no longer exists")
+        logger.info(
+            "avatar updated user id=%s %s %sB",
+            user["id"],
+            avatar.content_type,
+            avatar.byte_size,
+        )
+        return {"ok": True, "avatarVersion": version}
+
+    @app.delete("/api/profile/avatar")
+    async def delete_my_avatar(request: Request) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        # 幂等：本来就没有头像也返回 ok，前端不需要区分。
+        await localdb.delete_user_avatar(db_path, user["id"])
+        return {"ok": True, "avatarVersion": None}
 
     # ------------------------------------------------------------------
     # Admin dashboard (monitoring plus user deletion; other views are read-only)
@@ -1155,6 +1297,24 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if browser_user is not None and browser_user["id"] == user_id:
             response.delete_cookie(COOKIE_NAME, path="/")
         logger.info("admin deleted user id=%s", user_id)
+        return {"ok": True}
+
+    @app.delete("/api/admin/users/{user_id}/avatar")
+    async def admin_clear_user_avatar(user_id: int, request: Request) -> dict:
+        """Moderation: drop one user's avatar without touching the account.
+
+        Avatars are visible to anonymous visitors and there is no review
+        queue, so without this the only remedy for an inappropriate image is
+        deleting the whole account — which would also destroy that user's
+        feedback history, topic weights and generated profile.
+        """
+
+        await require_admin(request)
+        db_path = await ensure_db()
+        if await localdb.admin_get_user(db_path, user_id) is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        await localdb.delete_user_avatar(db_path, user_id)
+        logger.info("admin cleared avatar for user id=%s", user_id)
         return {"ok": True}
 
     # ------------------------------------------------------------------

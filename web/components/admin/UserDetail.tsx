@@ -8,6 +8,7 @@ import { motion, useReducedMotion } from "framer-motion";
 import type { AdminUserDetail } from "@/lib/adminApi";
 import { formatDateTime, relativeTime } from "@/lib/format";
 import { getTopicLabel } from "@/lib/topics";
+import UserAvatar from "@/components/UserAvatar";
 import {
   DivergingBar,
   Legend,
@@ -47,14 +48,19 @@ export default function UserDetail({
   onClose,
   onDelete,
   deleting,
+  onClearAvatar,
+  clearingAvatar,
 }: {
   detail: AdminUserDetail;
   onClose: () => void;
   onDelete: (userId: number) => void;
   deleting: boolean;
+  onClearAvatar: (userId: number) => void;
+  clearingAvatar: boolean;
 }) {
   const reduce = useReducedMotion();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [confirmingClearAvatar, setConfirmingClearAvatar] = useState(false);
   const user = detail.user;
   const maxAbsWeight = Math.max(
     ...detail.topicWeights.map((weight) => Math.abs(weight.weight)),
@@ -71,9 +77,13 @@ export default function UserDetail({
       <Panel className="card-holo">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
-            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-brand font-display text-lg font-semibold text-white">
-              {(user?.nickname ?? "?").slice(0, 1)}
-            </span>
+            <UserAvatar
+              userId={user?.id}
+              nickname={user?.nickname}
+              version={user?.avatarVersion}
+              className="size-11"
+              badgeClassName="bg-gradient-brand font-display text-lg font-semibold text-white"
+            />
             <div>
               <p className="font-data text-[10px] uppercase tracking-[0.18em] text-ink-3">
                 User #{user?.id}
@@ -97,6 +107,19 @@ export default function UserDetail({
           <div className="flex shrink-0 flex-wrap justify-end gap-2">
             <button
               type="button"
+              onClick={() => setConfirmingClearAvatar(true)}
+              disabled={clearingAvatar || deleting || user?.avatarVersion == null}
+              title={
+                user?.avatarVersion == null
+                  ? "该用户未设置头像"
+                  : "清除头像，账号与其余数据不受影响"
+              }
+              className="rounded-lg border border-line-2/60 bg-surface-2/70 px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:border-brand/60 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              清除头像
+            </button>
+            <button
+              type="button"
               onClick={() => setConfirmingDelete(true)}
               disabled={deleting || !user}
               className="rounded-lg border border-danger/35 bg-danger/5 px-3 py-1.5 text-[12px] text-danger transition-colors hover:border-danger/60 hover:bg-danger/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger disabled:cursor-not-allowed disabled:opacity-50"
@@ -113,6 +136,41 @@ export default function UserDetail({
             </button>
           </div>
         </div>
+
+        {confirmingClearAvatar && user ? (
+          <div
+            role="alert"
+            className="mt-5 rounded-lg border border-line-2/60 bg-surface-2/70 px-4 py-3"
+          >
+            <p className="text-[13px] font-medium text-ink">
+              确认清除用户“{user.nickname}”的头像？
+            </p>
+            <p className="mt-1 text-[12px] leading-relaxed text-ink-2">
+              仅删除这张图片，账号与其余数据不受影响；该用户可以随时重新上传。
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmingClearAvatar(false)}
+                disabled={clearingAvatar}
+                className="rounded-lg border border-line-2/60 px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:border-brand/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearAvatar(user.id);
+                  setConfirmingClearAvatar(false);
+                }}
+                disabled={clearingAvatar}
+                className="rounded-lg bg-brand px-3 py-1.5 text-[12px] font-medium text-canvas transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {clearingAvatar ? "清除中…" : "确认清除"}
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {confirmingDelete && user ? (
           <div

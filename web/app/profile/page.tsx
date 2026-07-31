@@ -7,13 +7,15 @@
 // 数据在浏览器侧经 /api/profile/me 拉取（需登录）。
 // 「个人订阅源 / 订阅请求记录」的管理已并入 SourceRequestDialog（首页「＋ 添加信息源」唤起）。
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { motion, useReducedMotion, type Variants } from "framer-motion";
 import * as api from "@/lib/api";
+import { AvatarImageError, normalizeAvatarFile } from "@/lib/avatarImage";
 import { relativeTime } from "@/lib/format";
 import { getTopicLabel } from "@/lib/topics";
 import { useUser } from "@/lib/user";
 import DataError from "@/components/DataError";
+import UserAvatar from "@/components/UserAvatar";
 import ThemeToggle from "@/components/ThemeToggle";
 import AmbientBackground from "@/components/AmbientBackground";
 
@@ -150,6 +152,135 @@ const SIGNAL_META: Record<string, { label: string; dot: string; text: string }> 
 
 const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand";
+
+/**
+ * 页头的头像编辑位：点头像换图，有头像时可删除。
+ * 图片在浏览器侧归一化（居中裁方 → 256×256 → WebP），所以出网的是几十 KB
+ * 的小方图；每人只保留一张，上传即覆盖旧图（由服务端主键保证）。
+ */
+function AvatarEditor({ nickname }: { nickname: string }) {
+  const { user, applyAvatarVersion, requestLogin } = useUser();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  if (!user) return null;
+
+  const pick = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // 重置 value：否则再次选择同一个文件不会触发 change。
+    event.target.value = "";
+    if (!file || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { dataBase64 } = await normalizeAvatarFile(file);
+      const res = await api.uploadMyAvatar(dataBase64);
+      applyAvatarVersion(user.id, res.avatarVersion);
+    } catch (cause) {
+      if (api.isApiError(cause, 401)) {
+        requestLogin();
+      } else if (cause instanceof AvatarImageError) {
+        setError(cause.message);
+      } else {
+        setError(api.isApiError(cause) ? cause.message : "上传头像失败");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteMyAvatar();
+      applyAvatarVersion(user.id, null);
+    } catch (cause) {
+      if (api.isApiError(cause, 401)) requestLogin();
+      else setError(api.isApiError(cause) ? cause.message : "删除头像失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex min-w-0 items-start gap-4">
+      <div className="relative shrink-0">
+        <button
+          type="button"
+          onClick={() => inputRef.current?.click()}
+          disabled={busy}
+          aria-label="更换头像"
+          title="更换头像"
+          className={`group relative block rounded-full disabled:cursor-wait ${FOCUS_RING}`}
+        >
+          <UserAvatar
+            userId={user.id}
+            nickname={nickname}
+            version={user.avatarVersion}
+            className="card-holo glow-brand size-14"
+            badgeClassName="card-holo glow-brand text-xl font-semibold text-brand-ink"
+          />
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-canvas/70 text-[11px] font-medium text-brand-ink opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+          >
+            {busy ? "" : "更换"}
+          </span>
+          {busy && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-canvas/70"
+            >
+              <span className="size-2 animate-blink rounded-full bg-brand" />
+            </span>
+          )}
+        </button>
+        <input
+          ref={inputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/*"
+          onChange={pick}
+          className="sr-only"
+        />
+      </div>
+      <div className="min-w-0">
+        <p className="font-data text-[10px] uppercase tracking-[0.3em] text-brand/75">
+          Personal Dossier
+        </p>
+        <h1 className="mt-1 truncate font-display text-2xl font-bold tracking-[-0.01em] text-ink">
+          我的画像
+        </h1>
+        <p className="mt-1 truncate text-[13px] text-ink-2">
+          {nickname} · 你的反馈正在塑造「我的专属内容」
+        </p>
+        <p className="mt-1.5 text-[11px] text-ink-3">
+          点击头像可上传；建议正方形图片，系统会自动裁切并压缩到 256×256，每人仅保留一张
+          {user.avatarVersion != null && (
+            <>
+              {" · "}
+              <button
+                type="button"
+                onClick={remove}
+                disabled={busy}
+                className={`text-danger transition-colors duration-150 hover:underline disabled:opacity-50 ${FOCUS_RING}`}
+              >
+                删除头像
+              </button>
+            </>
+          )}
+        </p>
+        {error && (
+          <p role="alert" className="mt-1 text-[12px] text-danger">
+            {error}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
 
 /** 区块标题：英文 kicker（font-data 大写宽字距）+ 中文标题 + 可选右侧附属信息。 */
 function SectionTitle({
@@ -296,25 +427,9 @@ export default function ProfilePage() {
             animate="show"
             className="space-y-5"
           >
-            {/* 页头：头像 + 双语 kicker + 大标题 */}
-            <motion.header variants={item} className="flex items-center gap-4">
-              <span
-                aria-hidden="true"
-                className="card-holo glow-brand flex size-14 shrink-0 items-center justify-center rounded-full text-xl font-semibold text-brand-ink"
-              >
-                {[...profile.nickname][0] ?? "👤"}
-              </span>
-              <div className="min-w-0">
-                <p className="font-data text-[10px] uppercase tracking-[0.3em] text-brand/75">
-                  Personal Dossier
-                </p>
-                <h1 className="mt-1 truncate font-display text-2xl font-bold tracking-[-0.01em] text-ink">
-                  我的画像
-                </h1>
-                <p className="mt-1 truncate text-[13px] text-ink-2">
-                  {profile.nickname} · 你的反馈正在塑造「我的专属内容」
-                </p>
-              </div>
+            {/* 页头：头像（可上传/删除） + 双语 kicker + 大标题 */}
+            <motion.header variants={item}>
+              <AvatarEditor nickname={profile.nickname} />
             </motion.header>
 
             {/* 统计区：反馈/赞/踩/点击/收藏，font-data 大数字 + 语义色图标 */}
