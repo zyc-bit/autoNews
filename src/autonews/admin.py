@@ -77,17 +77,6 @@ _METADATA_MODELLED_KEYS = frozenset(
         "arxiv_ratio",
         "explore_items",
         "items_selected",
-        "lark_base",
-        "lark_base_action",
-        "lark_base_error",
-        "lark_base_record_id",
-        "lark_wiki",
-        "lark_wiki_action",
-        "lark_wiki_document_token",
-        "lark_wiki_error",
-        "lark_wiki_navigation_action",
-        "lark_wiki_node_token",
-        "lark_wiki_url",
         "localdb",
         "localdb_error",
         "max_arxiv_ratio_target",
@@ -237,39 +226,22 @@ def _string_list(value: Any) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Sink status from the on-disk report JSON
+# Local database status from the on-disk report JSON
 # ---------------------------------------------------------------------------
 #
-# The SQLite metadata copy never carries sink status, for two independent
-# reasons: ``workflow`` mirrors a run into the database *before* it publishes
-# to Lark, and ``run_row_from_newsrun`` additionally strips every
-# ``storage.PRIVATE_METADATA_KEYS`` entry (all the ``lark_*`` keys) so Feishu's
-# internal tokens stay out of the database that serves the public web app. So
-# a failing Lark publish is invisible unless the panel reads the report JSON,
-# and it will stay that way by design — this is not a gap waiting to be filled
-# by persisting those keys.
-#
-# Because of that same boundary, only the human-facing outcome is surfaced
-# here: status, action, and the Wiki document URL (a link an operator clicks).
-# The internal identifiers — ``lark_wiki_node_token``,
-# ``lark_wiki_document_token``, ``lark_base_record_id`` — are deliberately not
-# lifted out of the report, since nothing in the panel needs them.
+# The SQLite metadata copy cannot carry the outcome of its own write: workflow
+# constructs that row before it knows whether the transaction succeeded. The
+# final report JSON is written afterwards, so the panel reads the localdb
+# status from there and merges it with the run stored in the business database.
 #
 # Results are cached per (mtime, size): report artifacts are immutable once
 # written, so the cache essentially always hits after the first read.
 
 _SYNC_STATUS_KEYS = {
     "localdb": "localdb",
-    "lark_base": "larkBase",
-    "lark_base_action": "larkBaseAction",
-    "lark_wiki": "larkWiki",
-    "lark_wiki_action": "larkWikiAction",
-    "lark_wiki_url": "larkWikiUrl",
 }
 _SYNC_ERROR_KEYS = {
     "localdb_error": "localdb",
-    "lark_base_error": "larkBase",
-    "lark_wiki_error": "larkWiki",
 }
 # 单个报告 JSON 的读取上限，避免异常大的文件拖垮面板请求。
 MAX_REPORT_JSON_BYTES = 32 * 1024 * 1024
@@ -416,7 +388,6 @@ def _config_payload(settings: AppSettings) -> dict[str, Any]:
         "webExploreSlots": settings.web_explore_slots,
         "generalSearchProvider": settings.general_search_provider,
         "envPermissionPolicy": settings.env_permission_policy,
-        "larkTimezone": settings.lark_timezone,
         "personal": {
             "dailyLimit": settings.personal_daily_limit,
             "candidateLookbackHours": settings.personal_candidate_lookback_hours,
@@ -439,8 +410,6 @@ def _config_payload(settings: AppSettings) -> dict[str, Any]:
             "semanticScholarKey": bool(settings.semantic_scholar_api_key),
             "httpProxy": bool(settings.http_proxy),
             "contactEmail": bool(settings.contact_email),
-            "larkBase": bool(settings.lark_base_token and settings.lark_table_id),
-            "larkWiki": bool(settings.lark_wiki_parent_url),
         },
     }
 

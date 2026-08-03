@@ -49,7 +49,7 @@ quality setting rather than changing the provider's current default. Use
 
 内网版本以**本地 SQLite 业务库**为唯一数据底座（默认 `.runtime/autonews_web.sqlite3`，可用 `AUTO_NEWS_LOCAL_WEB_DB` 覆盖，WAL 模式），日报、用户、反馈、画像都存这一个文件。每个非 dry-run 的 `run` 在本地落盘后自动写入该库（幂等：同日重跑整体替换当日 edition），无需任何额外配置。
 
-Web 服务由 FastAPI 提供（`uvicorn autonews.webapi:app`，`0.0.0.0:8000`）：`/api/*` 输出日报/条目/登录/反馈/收藏/评论/画像 JSON（昵称登录、cookie 记住身份）并托管用户头像字节，其余路径托管 `web/out` 的 Next.js 静态产物（SPA fallback，`/_next/` 长缓存；目录可用 `AUTO_NEWS_WEB_STATIC_DIR` 覆盖）。同事们直接访问 `http://<内网 IP>:8000`。
+Web 服务由 FastAPI 提供（`uvicorn autonews.webapi:app`，`0.0.0.0:8000`）：`/api/*` 输出日报/条目/登录/反馈/收藏/评论/留言板/画像 JSON（昵称登录、cookie 记住身份）并托管用户头像字节，其余路径托管 `web/out` 的 Next.js 静态产物（SPA fallback，`/_next/` 长缓存；目录可用 `AUTO_NEWS_WEB_STATIC_DIR` 覆盖）。留言板位于 `/board`：主题与回复可公开浏览，登录后可发帖和回复，数据持久化在同一 SQLite 业务库。删除用户时会同时删除其独立主题、其在其他主题下的回复，以及其主题下的整条回复串。同事们直接访问 `http://<内网 IP>:8000`。
 
 已登记姓名可以直接创建新账号：贺泽宇、马振翔、周元桢、李恒杰、杨振宇、付蓉、仇嘉伟。名单外姓名会进入 `/admin` 的「用户注册待审核」队列，此时不创建账号、不下发登录 cookie；管理员通过后会创建账号，申请人再次输入同名即可登录。重复提交同一份待审申请不会产生重复记录。同一连接来源 IP 累计被管理员拒绝 3 次后，系统不再接收该 IP 后续的新名单外申请；在第 3 次拒绝前已入队的申请仍可审核，已有账号登录和白名单直接注册不受影响。拒绝记录会立即脱敏姓名，仅持久保留执行限额所需的 IP、状态与时间。
 
@@ -68,14 +68,48 @@ scripts/run_web.sh
 # @reboot /home/autonews/autonews/scripts/run_web.sh
 ```
 
-每日 wrapper 在日报命令结束后会自动执行一次内容保留清理，即使日报在本地
-落库后因飞书等外部同步失败也不会跳过清理。默认保留最近 30 个 UTC 日历日；
+#### 修改代码后的重启
+
+如果修改了前端，先重新生成静态产物，再重启 FastAPI：
+
+```bash
+cd /home/autonews/autonews/web
+npm run build
+cd ..
+```
+
+重启时先结束旧进程，再用独立会话启动。`setsid -f` 很重要：在自动化命令或某些远程终端中，直接把 `scripts/run_web.sh` 放到后台会随命令会话结束而被回收，表面上显示“启动成功”但 8000 端口很快消失。
+
+```bash
+cd /home/autonews/autonews
+WEB_PID_FILE=.runtime/web.pid
+if [ -f "$WEB_PID_FILE" ]; then
+  WEB_PID="$(cat "$WEB_PID_FILE")"
+  kill "$WEB_PID" 2>/dev/null || true
+  for _ in {1..50}; do
+    kill -0 "$WEB_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$WEB_PID" 2>/dev/null; then
+    echo "old web process did not stop: $WEB_PID" >&2
+    exit 1
+  fi
+fi
+setsid -f scripts/run_web.sh
+sleep 3  # 等待启动；失败时查看 .runtime/logs/web-YYYYMMDD.log
+curl -fsS http://127.0.0.1:8000/api/signals >/dev/null
+echo "web service is ready"
+```
+
+确认 `curl` 成功后再刷新浏览器；若页面仍使用旧的前端资源，执行一次强制刷新（`Ctrl/Cmd + Shift + R`）。
+
+每日 wrapper 在日报命令结束后会自动执行一次内容保留清理，即使日报命令返回
+非零状态也不会跳过清理。默认保留最近 30 个 UTC 日历日；
 严格按“超过”判断，恰好第 30 天仍保留。条目只要有任意用户的 👍 或收藏就会
 永久保留，否则会从本地业务库连同公共/个人版关联、点击/点踩、评论、通知和
 画像派生数据一起删除。`reports/` 的过期日报快照，以及去重库中的过期载荷和
-运行记录也会一并清掉；飞书 Wiki/Base 等远端副本不由本地清理任务删除。
-为避免误删，自动清理要求 `AUTO_NEWS_OUTPUT_DIR` 是项目根目录下的真实子目录，
-不接受项目外路径、项目根本身或符号链接。
+运行记录也会一并清掉。为避免误删，自动清理要求 `AUTO_NEWS_OUTPUT_DIR` 是项目
+根目录下的真实子目录，不接受项目外路径、项目根本身或符号链接。
 
 清理也可以手工运行（无需 OpenAI 配置）：
 
@@ -107,13 +141,13 @@ uv run autonews cleanup --retention-days 45
 内容寻址：`?v` 命中当前版本才下发一年 immutable 缓存，配合 ETag/304。删除账号
 时头像随同一事务擦除（`PRAGMA secure_delete`）。
 
-反馈闭环：用户的 👍/👎/点击写入 `feedback` 表后按条目 topic 做 EMA 归因（`user_topic_weights`，λ=0.2，like=+1.0 / click=+0.3 / dislike=−1.0）；撤销或切换赞踩时按仍然存在的反馈重放，避免 EMA 残留偏差。权重参加下一次个人日报生成；尚无当日物化个人版的兼容路径会即时重排。每日 run 用 `0.6·全局分 + 0.4·画像分` 作为个人候选的基础分，再叠加明确订阅与保存检索信号，为每位用户物化完整的当日个人版。公共日报仍采用 `--since` 指定的窗口（生产默认 24 小时），个人推荐候选则至少回溯 48 小时，可用 `AUTO_NEWS_PERSONAL_CANDIDATE_LOOKBACK_HOURS` 调整；一次抓取宽池后在内存中分流，不会为公共候选重复请求外部源。冷启动用户的明确订阅一旦命中便立即生效，无需先产生点击；订阅暂时零命中时仍保持公共版原顺序。自然语言中的「不要/排除」条件是整份个人日报的硬过滤。当前行为学习只归因到带 `topic_ids` 的条目；taxonomy 外个人条目的赞踩尚不形成 source/query 级权重。每日还会聚合全员 like/dislike 生成只供开发者参考的 `source_health`，并为积累 ≥20 条新反馈的用户生成可解释画像文本。
+反馈闭环：用户的 👍/👎/点击写入 `feedback` 表后按条目 topic 做 EMA 归因（`user_topic_weights`，λ=0.2，like=+1.0 / click=+0.3 / dislike=−1.0）；撤销或切换赞踩时按仍然存在的反馈重放，避免 EMA 残留偏差。权重参加下一次个人日报生成；尚无当日物化个人版的兼容路径会即时重排。每日 run 用 `0.6·全局分 + 0.4·画像分` 作为个人候选的基础分，再叠加明确订阅与保存检索信号，为每位用户物化完整的当日个人版。配额决定哪些内容保底入选，入选集中个人分最高的 4 条非探索内容会提升到队首，因此首页头版同样来自每位用户自己的排序；其余内容保持公共核心、明确订阅与画像填充的既有相对顺序。完全没有反馈、订阅或画像权重的冷启动用户仍保持公共版原顺序。公共日报仍采用 `--since` 指定的窗口（生产默认 24 小时），个人推荐候选则至少回溯 48 小时，可用 `AUTO_NEWS_PERSONAL_CANDIDATE_LOOKBACK_HOURS` 调整；一次抓取宽池后在内存中分流，不会为公共候选重复请求外部源。冷启动用户的明确订阅一旦命中便立即生效，无需先产生点击；订阅暂时零命中时仍保持公共版原顺序。自然语言中的「不要/排除」条件是整份个人日报的硬过滤。当前行为学习只归因到带 `topic_ids` 的条目；taxonomy 外个人条目的赞踩尚不形成 source/query 级权重。每日还会聚合全员 like/dislike 生成只供开发者参考的 `source_health`，并为积累 ≥20 条新反馈的用户生成可解释画像文本。
 
 用户主动订阅：网页端「＋ 添加信息源」支持公众号、网站·博客、会议·期刊和其他方向，可选长期或临时 7 天。网站会自动发现 HTML 里的 RSS/Atom `alternate` 并验证可解析性；没有 feed 时，只有能实际抽取到带日期文章的静态页才生效。用户 URL 在首次校验与每日抓取时都会限制为公网 HTTP(S)，逐跳检查重定向并限制响应大小。为防 DNS rebinding，这类非受信 URL 与全文抓取不会使用应用层正向代理，并把连接固定到已校验地址；透明 TUN 可继续接管系统流量。TUN 若使用 `198.18.0.0/15` fake-IP DNS，需在 `.env` 显式设置 `AUTO_NEWS_TUN_FAKE_IP_CIDRS=198.18.0.0/15`，普通网络应留空。代码仍拒绝字面量 fake-IP、私网、回环与链路本地地址；由于 fake-IP 会隐藏域名的真实 A/AAAA，该模式同时要求受信的本机 TUN/DNS 阻断域名对私网、回环和链路本地目标的访问。公共配置源仍可选择使用 `AUTO_NEWS_HTTP_PROXY`。公众号可直接填 RSS 桥接地址，只填名称时保持 pending。会议/期刊/其他方向会被保存为结构化持续检索（含中英文检索词、正词、负词、实体、会议、语言与内容类型）：学术/会议查询 arXiv、OpenAlex 和 Semantic Scholar，普通方向通过可配置的 Brave/OpenAI Web Search 检索，未配置密钥时降级到 GDELT；使用 Brave 时需选择允许保存结果的 API 方案。每日抓取成功后，若某个有效 URL 订阅源的有效解析结果足以覆盖昨日完整自然日，且其中没有新内容，系统会给订阅者发一封带源名与日期的站内信；默认按 `Asia/Shanghai` 计算，可用 `AUTO_NEWS_MAILBOX_TIMEZONE` 设置其他 IANA 时区。抓取失败、HTTP 200 挑战页/解析异常、未分到当日全局预算、结果可能被截断，或请求/源端可见历史不足以证明完整昨日的源，都不会被报为「无更新」。
 
 隐私边界：持续检索词会发送给所配置的学术/通用搜索服务；启用 AI 时，入选的个人源正文会发送给项目的 OpenAI-compatible analyst，画像刷新还会发送最近反馈条目的标题与主题。敏感部署应先取得用户同意：`AUTO_NEWS_GENERAL_SEARCH_PROVIDER=off` 可关闭普通方向的外部搜索，`AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT=0` 可关闭个人额外条目的 AI 分析，`--no-ai` 会跳过 AI 管线与画像 LLM 刷新；学术持续检索仍会调用学术 API，需移除相应订阅或在网络策略中禁用。
 
-抓取与分发：`canonical_sources` 对公共源与所有用户个人源做全局 URL 去重，同一源多人订阅仍只抓取一次；相同的结构化检索也按 `query_hash` 每日只执行一次。每用户上限之外，还有每次 run 的全员去重外部预算（默认个人源 500、检索 200），按用户轮询分配，避免总成本随账号数无界增长；这是一套轮询/最终覆盖机制，不承诺所有超预算订阅在同一轮都发起外部请求。去重检索按 `AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY` 受控并发执行（默认 4），单项失败隔离为空结果，GDELT 等 provider 自身更严格的锁与节流仍生效。未分到外部预算的保存检索仍会匹配已抓取的公共/共享候选。抓取结果跨 provider 去重后，再通过用户订阅关系 fan-out；个人条目必须属于公共日报或当前用户的个人日报才能读取，私有源候选的存储身份、源别名和推荐理由也按来源/用户关系隔离。全员唯一非公共条目的 analyst 另有默认 500 条总预算（`AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT`），同样按用户轮询分配；预算外条目不调用 AI，但仍以原始候选正常落库并进入个人版。默认个人版目标最多 30 条：8 条公共核心、9 条明确订阅/保存检索、3 条探索，余额由公共候选按画像填充；候选不足时不以低质量内容硬凑数量。明确订阅位在不同源/检索之间轮询，避免单一高频源垄断。历史翻页继续读取各日个人版。预算内个人条目只跑 analyst 中文摘要，不进 writer 深度解读。
+抓取与分发：`canonical_sources` 对公共源与所有用户个人源做全局 URL 去重，同一源多人订阅仍只抓取一次；相同的结构化检索也按 `query_hash` 每日只执行一次。每用户上限之外，还有每次 run 的全员去重外部预算（默认个人源 500、检索 200），按用户轮询分配，避免总成本随账号数无界增长；这是一套轮询/最终覆盖机制，不承诺所有超预算订阅在同一轮都发起外部请求。去重检索按 `AUTO_NEWS_PERSONAL_QUERY_CONCURRENCY` 受控并发执行（默认 4），单项失败隔离为空结果，GDELT 等 provider 自身更严格的锁与节流仍生效。未分到外部预算的保存检索仍会匹配已抓取的公共/共享候选。抓取结果跨 provider 去重后，再通过用户订阅关系 fan-out；个人条目必须属于公共日报或当前用户的个人日报才能读取，私有源候选的存储身份、源别名和推荐理由也按来源/用户关系隔离。全员唯一非公共条目的 analyst 另有默认 500 条总预算（`AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT`），同样按用户轮询分配；预算外条目不调用 AI，但仍以原始候选正常落库并进入个人版。默认个人版目标最多 30 条：8 条公共核心、9 条明确订阅/保存检索、3 条探索，余额由公共候选按画像填充；这些数字是入选保底配额，不是固定的头版位置，个人分最高的 4 条非探索内容会提升为头版。候选不足时不以低质量内容硬凑数量。明确订阅位在不同源/检索之间轮询，避免单一高频源垄断。历史翻页继续读取各日个人版。预算内个人条目只跑 analyst 中文摘要，不进 writer 深度解读。
 
 ### 管理员监控与用户管理面板（可选）
 
@@ -133,64 +167,9 @@ scripts/run_web.sh                                             # 重启 web 服�
 
 普通账号仍是昵称免密登录，但管理员账号不能只凭昵称重新签发 cookie。账号晋升时会轮换原登录 token，使晋升前可能存在的旧会话全部失效；在新浏览器或晋升后的首次认领中，先用共享管理口令登录 `/admin`，再回首页以管理员昵称登录一次即可取得新的用户会话。这样知道昵称本身不会得到管理权限。
 
-面板内容分三层：站点状态与全站汇总（最新日报新鲜度、近 14 天缺日、SQLite 文件大小、前端静态产物是否就位、各表计数与近 14 天活跃度趋势）；管线与内容视图（最近 30 次 run 的抓取记录数/入选数/arXiv 比例/各阶段统计/失败信源名单/飞书与本地库同步状态、信源健康的 Wilson 下界与中文提示、热门条目、最近评论、待处理的信息源请求）；以及公告群发、注册待审队列、用户列表与单用户下钻（申请姓名、来源 IP、该 IP 已拒绝次数与通过/拒绝操作，以及用户的历次成功登录 IP、主题权重、LLM 画像文本、最近反馈、订阅源、保存检索、源请求、评论、个人版逐日物化情况，并可删除该用户）。飞书同步结果只存在于 `reports/` 下的日报 JSON——管线先落库、后同步，SQLite 里的 metadata 副本不含同步结果——面板会读取磁盘报告并与库内 run 合并，磁盘上没有对应文件时标记为无本地报告。配置快照做了脱敏，只输出模型名、并发与配额等非敏感项，凡密钥类一律只给「是否已配置」的布尔值，绝不输出任何 key/token 的值。
+面板内容分三层：站点状态与全站汇总（最新日报新鲜度、近 14 天缺日、SQLite 文件大小、前端静态产物是否就位、各表计数与近 14 天活跃度趋势）；管线与内容视图（最近 30 次 run 的抓取记录数/入选数/arXiv 比例/各阶段统计/失败信源名单/本地库落库状态、信源健康的 Wilson 下界与中文提示、热门条目、最近评论、待处理的信息源请求）；以及公告群发、注册待审队列、用户列表与单用户下钻（申请姓名、来源 IP、该 IP 已拒绝次数与通过/拒绝操作，以及用户的历次成功登录 IP、主题权重、LLM 画像文本、最近反馈、订阅源、保存检索、源请求、评论、个人版逐日物化情况，并可删除该用户）。本地库落库结果只存在于 `reports/` 下的最终日报 JSON——本地业务库里的 metadata 副本无法记录自身事务的结果——面板会读取磁盘报告并与库内 run 合并，磁盘上没有对应文件时标记为无本地报告。配置快照做了脱敏，只输出模型名、并发与配额等非敏感项，凡密钥类一律只给「是否已配置」的布尔值，绝不输出任何 key/token 的值。
 
 隐私边界：面板会展示待审申请的姓名与来源 IP，以及已注册用户的登录 IP、LLM 画像文本、反馈明细与评论正文，运营者因此能看到具体某个人的网络标识与偏好数据。这沿用上文的隐私前提——受信内网部署、且已取得用户同意，不要把面板当成用户不知情的旁路。拒绝申请的姓名会立即脱敏；为执行 IP 拒绝上限，其来源 IP、状态与处理时间会持久保留。用户删除会同时清除登录历史、已通过的注册申请和关联个人数据，且无法撤销。管理员用户 token 和共享口令都只是受信内网下的访问保护，不是面向不互信用户的完整身份系统；整站（包含 `/admin`）仍禁止暴露到公网。
-
-### 飞书多维表格（可选）
-
-配置 Base token 和目标数据表 ID 后，每次非 dry-run 的日报会在本地 Markdown、JSON 与 SQLite 保存成功，并且 Wiki 子文档发布成功后，通过 `lark-cli` 幂等同步到飞书。同步以 `autonews:YYYY-MM-DD` 为业务键：当天没有记录时创建，已有一条时按 `record_id` 更新，发现重复记录时停止并报错。Base 只保存子文档链接，不再保存体积庞大的 Markdown 正文；Wiki 发布失败时会跳过 Base，避免生成缺少链接却标记为已同步的记录。
-
-```bash
-lark-cli auth login --scope "base:app:read base:record:read base:record:create base:record:update"
-```
-
-在 `.env` 中配置：
-
-```bash
-AUTO_NEWS_LARK_BASE_TOKEN=<base token>
-AUTO_NEWS_LARK_TABLE_ID=<tbl...>
-AUTO_NEWS_LARK_CLI_BIN=/absolute/path/to/lark-cli
-AUTO_NEWS_LARK_IDENTITY=user
-AUTO_NEWS_LARK_TIMEZONE=Asia/Singapore
-```
-
-目标表应包含：`文本`、`同步键`、`报告日期`、`生成时间`、`Run ID`、`条目数`、`今日导读`、URL 样式的 `文档链接`、`同步状态`。`今日导读` 以适合飞书消息的 Markdown 写入，依次包含总综述、全部关注领域的当日速览，以及前 5 篇精选文章；每个领域保留全局排名靠前的 2 条，当日没有入选信息时会明确标注。飞书子进程会单独移除 HTTP/HTTPS/ALL proxy 环境变量，不影响抓取流程继续使用 `AUTO_NEWS_HTTP_PROXY`。失败后可直接从本地 JSON 补同步，无需重新抓取或调用 AI；若本地报告尚无 Wiki URL，先补发布 Wiki，再补同步 Base：
-
-```bash
-uv run autonews sync-lark-wiki --date 2026-07-10
-uv run autonews sync-lark --date 2026-07-10
-```
-
-### 飞书知识库日报（可选）
-
-配置一个父 Wiki 文档后，每次非 dry-run 日报会把最终 `NewsRun.markdown`
-发布为它的直接子文档，标题固定为 `每日前沿速递 - YYYY-MM-DD`。同一天重跑时
-会精确查找并覆盖原子文档，不会重复创建。父文档会自动补充一次飞书原生的
-“子页面列表”块，之后每天新增的子文档标题会自动成为可点击导航。
-
-先为当前用户授权创建、读取 Wiki 子节点及读写文档：
-
-```bash
-lark-cli auth login --scope "wiki:node:create wiki:node:retrieve docx:document:readonly docx:document:write_only"
-```
-
-在 `.env` 中配置完整父文档 URL；该功能可以不依赖 Base 单独启用：
-
-```bash
-AUTO_NEWS_LARK_WIKI_PARENT_URL=https://tenant.feishu.cn/wiki/<parent-node-token>
-AUTO_NEWS_LARK_CLI_BIN=/absolute/path/to/lark-cli
-AUTO_NEWS_LARK_IDENTITY=user
-AUTO_NEWS_LARK_TIMEOUT=300
-```
-
-Wiki 发布发生在本地文件落盘之后、Base 同步之前。任一外部 sink
-失败不会阻止其余 sink 尝试，但任务最终会返回非零状态并把错误写入本地 JSON。
-失败后可以从本地历史幂等补发布，无需重新抓取或调用 AI：
-
-```bash
-uv run autonews sync-lark-wiki --date 2026-07-10
-```
 
 ## 信息源
 
@@ -211,8 +190,6 @@ uv run autonews run --since 24h --limit 30
 uv run autonews run --dry-run
 uv run autonews cleanup
 uv run autonews report --date 2026-06-25
-uv run autonews sync-lark --date 2026-07-10
-uv run autonews sync-lark-wiki --date 2026-07-10
 scripts/run_web.sh                          # 启动内网 web 服务（FastAPI :8000）
 .venv/bin/python -m pytest               # 使用项目本地虚拟环境运行测试
 ```
@@ -221,13 +198,12 @@ scripts/run_web.sh                          # 启动内网 web 服务（FastAPI 
 
 Timeouts are deliberately generous for slow models, proxies, and large daily editions. The
 defaults are: source requests 45s, full-text extraction 60s, AI calls 360-600s (a 4x multiplier
-over each stage's baseline), each Lark command 300s, and the cron wrapper 12h.
+over each stage's baseline), and the cron wrapper 12h.
 They can be adjusted independently with `AUTO_NEWS_FETCH_TIMEOUT`,
-`AUTO_NEWS_ENRICH_TIMEOUT`, `AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER`,
-and `AUTO_NEWS_LARK_TIMEOUT` in `.env`.
+`AUTO_NEWS_ENRICH_TIMEOUT`, and `AUTO_NEWS_AGENT_TIMEOUT_MULTIPLIER` in `.env`.
 `AUTONEWS_TIMEOUT` belongs to the shell/cron environment rather than `.env`; the wrapper defaults
 to 43200 seconds and force-kills a process that ignores `TERM` for another 60 seconds.
 The independent cleanup stage defaults to 600 seconds and can be adjusted with
 `AUTONEWS_CLEANUP_TIMEOUT` in the shell/cron environment.
 
-Production runs stop before writing or syncing when they collect fewer than `AUTO_NEWS_MIN_RECORDS` records or when the successful-source ratio falls below `AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO`.
+Production runs stop before writing when they collect fewer than `AUTO_NEWS_MIN_RECORDS` records or when the successful-source ratio falls below `AUTO_NEWS_MIN_SOURCE_SUCCESS_RATIO`.

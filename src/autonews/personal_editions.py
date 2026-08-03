@@ -264,14 +264,17 @@ def select_personal_edition(
     core_slots: int = 8,
     explicit_slots: int = 9,
     explore_slots: int = 3,
+    headline_slots: int = 4,
     seed: str = "",
 ) -> list[SelectedEditionItem]:
-    """Select one user's complete edition with graceful quota fallback.
+    """Select and personally rank one user's complete daily edition.
 
     Explicit interests count as immediate evidence, so a brand-new user sees
     their stated preference on the first edition instead of waiting for a
-    click/like.  Missing buckets never leave artificial holes: any unused
-    quota is filled by the best remaining candidate.
+    click/like. Quotas decide which items are guaranteed a place; the highest
+    scoring non-exploration selections are then promoted into the headline
+    prefix. Missing buckets never leave artificial holes: any unused quota is
+    filled by the best remaining candidate.
     """
 
     if limit <= 0:
@@ -433,4 +436,21 @@ def select_personal_edition(
                 personal_score=scores[item_id],
             )
         )
-    return selected
+
+    # The quota stages above determine membership and the long-river order.
+    # Keeping the shared core as an untouched prefix made the four homepage
+    # headlines identical for every user, so promote only that lead window by
+    # the same score used during candidate selection. Cold starts already
+    # returned the public baseline above. Stable sorting keeps quota order as
+    # the tie-break; excluding reserved exploration prevents a random discovery
+    # slot from taking over the front page. Everything after the promoted lead
+    # keeps its prior relative order, including explicit-source round-robin.
+    headline_budget = min(max(0, headline_slots), len(selected))
+    headline_candidates = sorted(
+        (row for row in selected if row.origin != "explore"),
+        key=lambda row: -row.personal_score,
+    )
+    headlines = headline_candidates[:headline_budget]
+    headline_ids = {row.item.id for row in headlines}
+    remaining = [row for row in selected if row.item.id not in headline_ids]
+    return [*headlines, *remaining]

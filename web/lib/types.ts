@@ -87,6 +87,8 @@ export type Item = {
   favorite_count: number;
   /** 该条目的评论总数（含回复）。 */
   comment_count: number;
+  /** 首页列表直接展示的最新评论预览；最多三条。 */
+  comment_preview?: ItemComment[];
   my_feedback: FeedbackSignal[];
   is_favorite: boolean;
   /** 该条目来自本人亲自填写的订阅源/保存检索，UI 显示「我的订阅」/「我的检索」角标。 */
@@ -127,6 +129,7 @@ export type ItemSummary = Pick<
   | "dislike_count"
   | "favorite_count"
   | "comment_count"
+  | "comment_preview"
   | "my_feedback"
   | "is_favorite"
   | "personal"

@@ -63,6 +63,7 @@ export default function Home() {
   const [category, setCategory] = useState<string | null>(null);
   // 默认「我的专属内容」；未登录时服务端自动回退 global。
   const [sortMode, setSortMode] = useState<SignalSort>("personal");
+  // 展开态是全首页互斥的：头条、长河和定位条目共用这一个单选集合。
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   // 通知/命令面板可能指向当前长河窗口之外的条目，单独钉在长河顶部展示。
   const [focusId, setFocusId] = useState<string | null>(null);
@@ -211,10 +212,8 @@ export default function Home() {
   const expand = useCallback(
     (id: string) => {
       setExpandedIds((prev) => {
-        if (prev.has(id)) return prev;
-        const next = new Set(prev);
-        next.add(id);
-        return next;
+        if (prev.size === 1 && prev.has(id)) return prev;
+        return new Set([id]);
       });
       details.load(id);
       markRead(id);
@@ -224,17 +223,13 @@ export default function Home() {
 
   const toggleExpanded = useCallback(
     (id: string) => {
-      if (expandedIds.has(id)) {
-        setExpandedIds((prev) => {
-          const next = new Set(prev);
-          next.delete(id);
-          return next;
-        });
-        return;
-      }
-      expand(id);
+      setExpandedIds((prev) => (prev.has(id) ? new Set() : new Set([id])));
+      // 收起时重复调用是无害的（详情层会按缓存/请求中状态去重），同时让快速连续点击
+      // 也完全由函数式状态更新决定，不依赖上一帧闭包里的 expandedIds。
+      details.load(id);
+      markRead(id);
     },
-    [expandedIds, expand],
+    [details, markRead],
   );
 
   /** 从导读要点、通知、命令面板打开一条信号：展开它（RiverItem 展开时会自己滚过去）。 */
@@ -418,16 +413,33 @@ export default function Home() {
                     全站热度
                   </button>
                   {/* 全站唯一的主动作按钮：这条动线（订阅自己的源）是个性化的入口，
-                      不能和排序切换一样淡，所以给足品牌色与辉光。 */}
+                      不能和排序切换一样淡，所以给足渐变描边、渐变图标与呼吸辉光。
+                      hover 时呼吸让位给实心辉光，＋ 转 90°，一道掠光从左扫到右。 */}
                   <button
                     type="button"
                     onClick={handleAddSource}
-                    className="ml-2 inline-flex h-7 shrink-0 items-center gap-1 rounded-chip border border-brand/50 bg-brand-soft px-2.5 text-[11.5px] font-semibold text-brand-ink transition-all duration-150 hover:border-brand hover:glow-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                    className="card-holo cta-pulse-brand group relative ml-2 inline-flex h-8 shrink-0 items-center gap-1.5 overflow-hidden rounded-chip pl-1.5 pr-3 text-[12.5px] font-semibold text-brand-ink transition-colors duration-150 hover:glow-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
                   >
-                    <span aria-hidden="true" className="font-data text-[12px] leading-none">
-                      ＋
+                    <span
+                      aria-hidden="true"
+                      className="grid size-5 shrink-0 place-items-center rounded-full bg-gradient-brand text-white transition-transform duration-[320ms] ease-emphasized group-hover:rotate-90"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={2.6}
+                        strokeLinecap="round"
+                        className="size-3"
+                      >
+                        <path d="M12 5v14M5 12h14" />
+                      </svg>
                     </span>
-                    个性化定制信息源
+                    <span className="relative">个性化定制信息源</span>
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 -translate-x-full bg-gradient-to-r from-transparent via-brand/20 to-transparent transition-transform duration-700 ease-emphasized group-hover:translate-x-full"
+                    />
                   </button>
                 </span>
               </div>

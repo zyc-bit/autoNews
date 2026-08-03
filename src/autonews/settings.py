@@ -104,13 +104,6 @@ class AppSettings(BaseSettings):
     # Site inbox calendar.  "Yesterday" source-update notices use a complete
     # local calendar day in this timezone, independently of UTC report dates.
     mailbox_timezone: str = "Asia/Shanghai"
-    lark_base_token: str | None = None
-    lark_table_id: str | None = None
-    lark_wiki_parent_url: str | None = None
-    lark_cli_bin: str = "lark-cli"
-    lark_identity: str = "user"
-    lark_timezone: str = "Asia/Singapore"
-    lark_timeout: float = Field(default=300.0, ge=1.0, le=900.0)
     # 多智能体管线调参（可用 .env 覆盖）
     fetch_timeout: float = Field(default=45.0, ge=1.0, le=300.0)
     enrich_timeout: float = Field(default=60.0, ge=1.0, le=600.0)
@@ -139,14 +132,6 @@ class AppSettings(BaseSettings):
         if root is None or value.is_absolute():
             return value
         return root / value
-
-    @property
-    def lark_enabled(self) -> bool:
-        return bool(self.lark_base_token and self.lark_table_id)
-
-    @property
-    def lark_wiki_enabled(self) -> bool:
-        return bool(self.lark_wiki_parent_url)
 
     @field_validator("env_permission_policy")
     @classmethod
@@ -179,56 +164,17 @@ class AppSettings(BaseSettings):
             normalized.append(str(network))
         return tuple(normalized)
 
-    @field_validator("lark_identity")
+    @field_validator("mailbox_timezone")
     @classmethod
-    def validate_lark_identity(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if normalized not in {"user", "bot"}:
-            raise ConfigError("AUTO_NEWS_LARK_IDENTITY must be user or bot.")
-        return normalized
-
-    @field_validator("lark_cli_bin")
-    @classmethod
-    def validate_lark_cli_bin(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ConfigError("AUTO_NEWS_LARK_CLI_BIN must not be empty.")
-        return normalized
-
-    @field_validator("lark_timezone", "mailbox_timezone")
-    @classmethod
-    def validate_timezone(cls, value: str, info: Any) -> str:
+    def validate_mailbox_timezone(cls, value: str) -> str:
         normalized = value.strip()
         try:
             ZoneInfo(normalized)
         except (ValueError, ZoneInfoNotFoundError) as exc:
-            env_name = (
-                "AUTO_NEWS_MAILBOX_TIMEZONE"
-                if info.field_name == "mailbox_timezone"
-                else "AUTO_NEWS_LARK_TIMEZONE"
-            )
             raise ConfigError(
-                f"{env_name} is not a valid IANA timezone: {normalized}"
+                "AUTO_NEWS_MAILBOX_TIMEZONE is not a valid IANA timezone: "
+                f"{normalized}"
             ) from exc
-        return normalized
-
-    @field_validator("lark_wiki_parent_url")
-    @classmethod
-    def validate_lark_wiki_parent_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = value.strip()
-        parsed = urlsplit(normalized)
-        parts = [part for part in parsed.path.split("/") if part]
-        if (
-            parsed.scheme.lower() != "https"
-            or not parsed.netloc
-            or "wiki" not in parts
-            or parts.index("wiki") == len(parts) - 1
-        ):
-            raise ConfigError(
-                "AUTO_NEWS_LARK_WIKI_PARENT_URL must be an HTTPS /wiki/<node_token> URL."
-            )
         return normalized
 
 
@@ -339,16 +285,6 @@ def load_project_settings(
     base_url = raw_env.get("OPENAI_BASE_URL") or None
     if base_url:
         base_url = _validate_openai_base_url(base_url, warn_on_plain_http=True)
-    lark_base_token = (raw_env.get("AUTO_NEWS_LARK_BASE_TOKEN") or "").strip() or None
-    lark_table_id = (raw_env.get("AUTO_NEWS_LARK_TABLE_ID") or "").strip() or None
-    lark_wiki_parent_url = (
-        raw_env.get("AUTO_NEWS_LARK_WIKI_PARENT_URL") or ""
-    ).strip() or None
-    if bool(lark_base_token) != bool(lark_table_id):
-        raise ConfigError(
-            "AUTO_NEWS_LARK_BASE_TOKEN and AUTO_NEWS_LARK_TABLE_ID must be configured together."
-        )
-
     admin_token = (raw_env.get("AUTO_NEWS_ADMIN_TOKEN") or "").strip() or None
     if admin_token is not None and len(admin_token) < MIN_ADMIN_TOKEN_LENGTH:
         raise ConfigError(
@@ -452,13 +388,6 @@ def load_project_settings(
         mailbox_timezone=(
             raw_env.get("AUTO_NEWS_MAILBOX_TIMEZONE") or "Asia/Shanghai"
         ),
-        lark_base_token=lark_base_token,
-        lark_table_id=lark_table_id,
-        lark_wiki_parent_url=lark_wiki_parent_url,
-        lark_cli_bin=raw_env.get("AUTO_NEWS_LARK_CLI_BIN") or "lark-cli",
-        lark_identity=raw_env.get("AUTO_NEWS_LARK_IDENTITY") or "user",
-        lark_timezone=raw_env.get("AUTO_NEWS_LARK_TIMEZONE") or "Asia/Singapore",
-        lark_timeout=float(raw_env.get("AUTO_NEWS_LARK_TIMEOUT") or 300),
         fetch_timeout=float(raw_env.get("AUTO_NEWS_FETCH_TIMEOUT") or 45),
         enrich_timeout=float(raw_env.get("AUTO_NEWS_ENRICH_TIMEOUT") or 60),
         agent_timeout_multiplier=float(

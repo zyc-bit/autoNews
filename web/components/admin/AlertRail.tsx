@@ -137,7 +137,7 @@ export default function AlertRail({
         />
         {alerts.length === 0 ? (
           <p className="mt-2.5 text-[11px] leading-relaxed text-ink-3">
-            没有检测到异常：日报新鲜、信源与同步都正常、也没有待处理的请求。
+            没有检测到异常：日报新鲜、信源与落库都正常、也没有待处理的请求。
           </p>
         ) : (
           <ul className="mt-2.5 space-y-1.5">

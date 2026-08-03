@@ -15,8 +15,8 @@ from autonews.webapi import create_app
 # 面板口令：长度合规且足够特征化，便于断言它不出现在任何响应正文里。
 ADMIN_TOKEN = "panel-secret-0123456789abcdef"
 
-# 落库的 run metadata：既覆盖 _run_payload 显式建模的键，也带一个私有
-# sink 键（写库时被剥掉）和一个未建模的新键（应出现在 extraKeys）。
+# 落库的 run metadata：既覆盖 _run_payload 显式建模的键，也带一个未建模的
+# 新键（应出现在 extraKeys）。
 _RUN_METADATA: dict[str, Any] = {
     "items_selected": 3,
     "records_collected": 42,
@@ -31,7 +31,6 @@ _RUN_METADATA: dict[str, Any] = {
     "risk_flags": ["单一来源"],
     "stage_stats": {"fetch": {"seconds": 1.5}},
     "seen_keys_loaded": 7,
-    "lark_base": True,
     "pipeline_variant": "b",
 }
 
@@ -385,10 +384,10 @@ async def test_overview_reports_site_status_totals_activity_and_runs(
     assert run["stageStats"] == {"fetch": {"seconds": 1.5}}
     assert run["markdownLength"] > 0
     assert run["briefLength"] > 0
-    # 未建模的新元数据键露头；私有 sink 键落库时已被剥掉
+    # 未建模的新元数据键会露头。
     assert run["extraKeys"] == ["pipeline_variant"]
     assert run["sync"]["fromReportJson"] is False
-    assert run["sync"]["larkBase"] is None
+    assert run["sync"]["localdb"] is None
     assert run["errors"] == {}
 
 
@@ -442,39 +441,34 @@ async def test_overview_reports_engagement_aggregates(
     assert request["duration"] == "long"
 
 
-async def test_overview_reads_sink_status_from_the_report_json(admin_client, settings):
+async def test_overview_reads_localdb_status_from_the_report_json(
+    admin_client, settings
+):
     db_path = settings.local_web_db_path
     today = datetime.now(UTC).date().isoformat()
     run = _run(
         today,
         [_item("p1")],
-        "run-sink",
-        metadata={
-            "items_selected": 1,
-            "lark_base": True,
-            "lark_base_action": "create",
-            "lark_wiki_error": "wiki 发布失败",
-        },
+        "run-localdb-status",
+        metadata={"items_selected": 1},
     )
-    # 管线先落库再发布，sink 状态只留在磁盘报告里。
+    # 业务库事务无法把自身结果写入同一行；最终状态只追加到磁盘报告。
     await localdb.save_run_localdb(db_path, today, run)
+    run.metadata["localdb"] = "failed"
+    run.metadata["localdb_error"] = "业务库写入失败"
     storage.write_run_files(run, settings.output_dir)
 
     latest = (await admin_client.get("/api/admin/overview")).json()["site"]["latestRun"]
 
     assert latest["sync"]["fromReportJson"] is True
-    assert latest["sync"]["larkBase"] is True
-    assert latest["sync"]["larkBaseAction"] == "create"
-    assert latest["sync"]["localdb"] is None
-    assert latest["errors"] == {"larkWiki": "wiki 发布失败"}
+    assert latest["sync"]["localdb"] == "failed"
+    assert latest["errors"] == {"localdb": "业务库写入失败"}
 
 
 async def test_overview_config_is_non_secret_only(settings, make_client):
     secrets = {
         "openai_api_key": "sk-secret-value",
         "brave_search_api_key": "brave-secret-value",
-        "lark_base_token": "lark-secret-value",
-        "lark_table_id": "tbl_secret_value",
         "openai_web_search_api_key": "websearch-secret-value",
         "semantic_scholar_api_key": "scholar-secret-value",
     }
@@ -498,7 +492,6 @@ async def test_overview_config_is_non_secret_only(settings, make_client):
         "webExploreSlots",
         "generalSearchProvider",
         "envPermissionPolicy",
-        "larkTimezone",
         "personal",
         "configured",
     }
@@ -507,8 +500,6 @@ async def test_overview_config_is_non_secret_only(settings, make_client):
     assert config["configured"]["braveKey"] is True
     assert config["configured"]["openaiWebSearchKey"] is True
     assert config["configured"]["semanticScholarKey"] is True
-    assert config["configured"]["larkBase"] is True
-    assert config["configured"]["larkWiki"] is False
     assert config["configured"]["httpProxy"] is False
     assert config["personal"]["candidateLookbackHours"] == 48
 

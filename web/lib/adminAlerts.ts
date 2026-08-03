@@ -1,14 +1,14 @@
 // 告警派生：把 /api/admin/overview 的一堆字段翻译成「现在有什么不对」。
 //
 // 面板改成仪表盘之前，这些判断散落在各个卡片的角落（新鲜度徽标在站点状态里、
-// 失败信源要展开运行历史才看得到、同步失败只在展开的详情里），运营者得逐块扫。
+// 失败信源要展开运行历史才看得到、落库失败只在展开的详情里），运营者得逐块扫。
 // 这里把它们收成一条按严重度排序的清单放进左栏常驻。
 //
 // 全是纯函数，没有 React、没有取数：输入 overview + 用户列表，输出可渲染的清单。
 // 所以新增一条规则只要在这里加一个 push，不用碰组件。
 //
 // 分级口径：
-//   critical = 站点当下就是坏的（今天没日报、前端产物没了、落库/同步失败）
+//   critical = 站点当下就是坏的（今天没日报、前端产物没了、落库失败）
 //   warning  = 还能用但明显退化，需要今天看一眼
 //   info     = 有待办或有新情况，不代表故障
 
@@ -33,11 +33,9 @@ const SEVERITY_ORDER: Record<AlertSeverity, number> = {
   info: 2,
 };
 
-/** 同步字段名 → 中文标签，用于「哪一路同步失败了」。 */
-const SYNC_LABELS: Record<string, string> = {
+/** 错误字段名 → 中文标签；未知环节仍回落到原键名。 */
+const ERROR_LABELS: Record<string, string> = {
   localdb: "落库",
-  larkWiki: "飞书 Wiki",
-  larkBase: "飞书 Base",
 };
 
 /**
@@ -94,15 +92,15 @@ export function buildAlerts(
     });
   }
 
-  // ---- 落库与外部同步 ----
-  const syncErrors = Object.entries(latest?.errors ?? {});
-  if (syncErrors.length > 0) {
+  // ---- 落库错误 ----
+  const persistenceErrors = Object.entries(latest?.errors ?? {});
+  if (persistenceErrors.length > 0) {
     alerts.push({
-      id: "sync-failed",
+      id: "persistence-failed",
       severity: "critical",
-      title: "同步失败",
-      detail: syncErrors
-        .map(([key, message]) => `${SYNC_LABELS[key] ?? key}：${message}`)
+      title: "落库失败",
+      detail: persistenceErrors
+        .map(([key, message]) => `${ERROR_LABELS[key] ?? key}：${message}`)
         .join("；"),
       tab: "pipeline",
     });

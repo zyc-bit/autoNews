@@ -30,8 +30,6 @@ const CONFIGURED_LABELS: Record<string, string> = {
   semanticScholarKey: "Semantic Scholar",
   httpProxy: "HTTP 代理",
   contactEmail: "联系邮箱",
-  larkBase: "飞书 Base",
-  larkWiki: "飞书 Wiki",
 };
 
 /** 个人版配额键 → 中文标签。 */
@@ -87,9 +85,8 @@ export default function ConfigTab({
           <StatTile label="全站探索位" value={String(config.webExploreSlots)} />
         </div>
         <p className="mt-4 font-data text-[10px] leading-relaxed text-ink-3">
-          general_search_provider = {config.generalSearchProvider} ·
-          env_permission_policy = {config.envPermissionPolicy} · lark_timezone ={" "}
-          {config.larkTimezone}
+          general_search_provider = {config.generalSearchProvider} · env_permission_policy ={" "}
+          {config.envPermissionPolicy}
         </p>
       </Panel>
 
@@ -139,7 +136,7 @@ export default function ConfigTab({
           </ul>
           <p className="mt-4 text-[11px] leading-relaxed text-ink-3">
             面板不下发任何 key / token / URL / 密码的值——上面每一项只是一个布尔量。
-            未配置（灰色）不一定是问题：飞书同步、代理、第三方检索都是可选的。
+            未配置（灰色）不一定是问题：代理、第三方检索等集成都可以按需启用。
           </p>
         </Panel>
       </div>

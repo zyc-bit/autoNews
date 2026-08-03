@@ -21,7 +21,14 @@ import orjson
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from autonews import admin, avatars, localdb, nickname_policy, personalize, source_agent
 from autonews.exceptions import StaleContentError
@@ -35,6 +42,12 @@ COOKIE_MAX_AGE_SECONDS = 90 * 24 * 3600
 DEFAULT_PAGE_SIZE = 15
 MAX_PAGE_SIZE = 50
 RECENT_FEEDBACK_LIMIT = 20
+# 留言板正文和标题上限与数据库/前端契约保持一致。正文采用纯文本存储，
+# 不执行 HTML；前端负责按纯文本渲染，避免把讨论内容变成可执行标记。
+BOARD_TITLE_MAX_LENGTH = 120
+BOARD_BODY_MAX_LENGTH = 2000
+BOARD_REPLY_MAX_LENGTH = 1000
+BOARD_DEFAULT_PAGE_SIZE = 20
 # JSON 信封余量：base64 上限 + 键名/引号/空白。用于在 Starlette 把整个 body
 # 读进内存之前就按 Content-Length 拒掉超大上传（见 set_my_avatar）。
 MAX_AVATAR_BODY_BYTES = avatars.MAX_AVATAR_BASE64_CHARS + 4096
@@ -80,6 +93,62 @@ class CommentRequest(BaseModel):
     item_id: str = Field(alias="itemId", min_length=1)
     body: str = Field(min_length=1, max_length=1000)
     parent_id: int | None = Field(default=None, alias="parentId", ge=1)
+
+
+class BoardPostRequest(BaseModel):
+    """Create one site-wide discussion post.
+
+    ``title`` is optional.  For compatibility with clients that call the
+    message field ``content``, both names are accepted; a title-only payload
+    is also useful for short notices and uses the title as its body.  At least
+    one non-blank field is required.
+    """
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+        str_strip_whitespace=True,
+        extra="ignore",
+    )
+
+    title: str | None = Field(default=None, max_length=BOARD_TITLE_MAX_LENGTH)
+    body: str | None = Field(default=None, max_length=BOARD_BODY_MAX_LENGTH)
+    content: str | None = Field(default=None, max_length=BOARD_BODY_MAX_LENGTH)
+
+    @model_validator(mode="after")
+    def _normalise_body(self) -> "BoardPostRequest":
+        # Prefer a non-blank ``body``; if a client sends an empty body together
+        # with the compatibility ``content`` alias, use the latter instead of
+        # silently turning an otherwise valid message into an empty post.
+        body = self.body or self.content
+        title = self.title or ""
+        if not body:
+            body = title
+        if not body:
+            raise ValueError("body or title is required")
+        self.title = title
+        self.body = body
+        return self
+
+
+class BoardReplyRequest(BaseModel):
+    """Create one reply in a board thread (``content`` is an alias)."""
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+        str_strip_whitespace=True,
+        extra="ignore",
+    )
+
+    body: str | None = Field(default=None, max_length=BOARD_REPLY_MAX_LENGTH)
+    content: str | None = Field(default=None, max_length=BOARD_REPLY_MAX_LENGTH)
+
+    @model_validator(mode="after")
+    def _normalise_body(self) -> "BoardReplyRequest":
+        body = self.body or self.content
+        if not body:
+            raise ValueError("body is required")
+        self.body = body
+        return self
 
 
 class NotificationsReadRequest(BaseModel):
@@ -224,6 +293,9 @@ def _signal_summary(item: dict[str, Any], stats: dict[str, Any]) -> dict[str, An
         "dislikeCount": stats["dislike_count"],
         "favoriteCount": stats["favorite_count"],
         "commentCount": stats["comment_count"],
+        "commentPreview": [
+            _comment_payload(comment) for comment in stats["comment_preview"]
+        ],
         "myFeedback": stats["my_feedback"],
         "isFavorite": stats["is_favorite"],
         # 是否来自用户个人订阅源；全局条目没有该键，自然为 False
@@ -245,6 +317,63 @@ def _comment_payload(comment: dict[str, Any]) -> dict[str, Any]:
         "replyToNickname": comment.get("reply_to_nickname"),
         "createdAt": comment["created_at"],
     }
+
+
+def _board_author_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """Small public author object shared by board posts and replies."""
+
+    return {
+        "id": row.get("user_id"),
+        "nickname": row.get("nickname"),
+        "avatarVersion": row.get("avatar_version"),
+    }
+
+
+def _board_reply_payload(reply: dict[str, Any]) -> dict[str, Any]:
+    """Serialize a board reply using the same author fields as comments."""
+
+    payload = {
+        "id": reply["id"],
+        "postId": reply["post_id"],
+        "userId": reply.get("user_id"),
+        "nickname": reply.get("nickname"),
+        "avatarVersion": reply.get("avatar_version"),
+        "body": reply["body"],
+        "createdAt": reply["created_at"],
+        # Kept for clients that share the article-comment renderer.  Board
+        # replies are one level deep today, so this is always null.
+        "parentId": reply.get("parent_id"),
+        "replyToNickname": reply.get("reply_to_nickname"),
+        "author": _board_author_payload(reply),
+    }
+    return payload
+
+
+def _board_post_payload(
+    post: dict[str, Any], replies: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Serialize one global discussion post and its optional reply list."""
+
+    reply_payloads = (
+        [_board_reply_payload(reply) for reply in replies] if replies is not None else []
+    )
+    payload = {
+        "id": post["id"],
+        # The storage schema keeps an empty string for the optional title;
+        # expose the absence as JSON null so clients can distinguish a
+        # title-less message from a real heading.
+        "title": post.get("title") or None,
+        "body": post["body"],
+        "userId": post.get("user_id"),
+        "nickname": post.get("nickname"),
+        "avatarVersion": post.get("avatar_version"),
+        "createdAt": post["created_at"],
+        "updatedAt": post.get("updated_at") or post["created_at"],
+        "replyCount": int(post.get("reply_count") or 0),
+        "author": _board_author_payload(post),
+        "replies": reply_payloads,
+    }
+    return payload
 
 
 def _notification_payload(row: dict[str, Any]) -> dict[str, Any]:
@@ -947,6 +1076,179 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         comment["avatar_version"] = user.get("avatar_version")
         comment["reply_to_nickname"] = parent["nickname"] if parent else None
         return {"comment": _comment_payload(comment)}
+
+    # ------------------------------------------------------------------
+    # Site-wide discussion board
+    # ------------------------------------------------------------------
+
+    def normalize_board_sort(value: str) -> Literal["latest", "popular"]:
+        normalized = value.casefold().strip()
+        if normalized in {"latest", "newest", "recent"}:
+            return "latest"
+        if normalized in {"popular", "hot", "most-replied"}:
+            return "popular"
+        raise HTTPException(status_code=400, detail="invalid board sort")
+
+    def decode_board_cursor(
+        raw: str | None, sort: Literal["latest", "popular"]
+    ) -> tuple[int, int] | None:
+        if raw is None:
+            return None
+        decoded = _decode_cursor(raw)
+        key = decoded.get("b")
+        if not (isinstance(key, list) and len(key) == 3):
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        cursor_sort, order_key, post_id = key
+        if cursor_sort != sort:
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        if type(order_key) is not int or type(post_id) is not int:
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        if order_key < 0 or post_id < 1:
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        return order_key, post_id
+
+    async def board_post_with_replies(
+        db_path: Path, post: dict[str, Any]
+    ) -> dict[str, Any]:
+        replies = await localdb.list_board_replies(db_path, int(post["id"]))
+        return _board_post_payload(post, replies)
+
+    @app.get("/api/board")
+    async def list_board(
+        sort: str = Query(default="latest", max_length=32),
+        cursor: str | None = Query(default=None, max_length=512),
+        limit: int = Query(
+            default=BOARD_DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE
+        ),
+    ) -> dict:
+        """Public board listing with stable pagination and nested replies."""
+
+        db_path = await ensure_db()
+        normalized_sort = normalize_board_sort(sort)
+        after = decode_board_cursor(cursor, normalized_sort)
+        rows, total = await localdb.list_board_posts(
+            db_path,
+            sort=normalized_sort,
+            after=after,
+            limit=limit + 1,
+        )
+        page = rows[:limit]
+        reply_map = await localdb.list_board_replies_for_posts(
+            db_path, [int(post["id"]) for post in page]
+        )
+        posts = [
+            _board_post_payload(post, reply_map.get(int(post["id"]), []))
+            for post in page
+        ]
+        next_cursor = None
+        if len(rows) > limit and page:
+            last = page[-1]
+            order_key = (
+                int(last.get("reply_count") or 0)
+                if normalized_sort == "popular"
+                else int(last["id"])
+            )
+            next_cursor = _encode_cursor(
+                {"b": [normalized_sort, order_key, int(last["id"])]}
+            )
+        return {"posts": posts, "total": total, "nextCursor": next_cursor}
+
+    @app.get("/api/board/posts/{post_id}")
+    async def get_board_post(post_id: int) -> dict:
+        """Public detail endpoint for one discussion thread."""
+
+        db_path = await ensure_db()
+        post = await localdb.get_board_post(db_path, post_id)
+        if post is None:
+            raise HTTPException(status_code=404, detail="board post not found")
+        return {"post": await board_post_with_replies(db_path, post)}
+
+    @app.get("/api/board/posts/{post_id}/replies")
+    async def get_board_replies(post_id: int) -> dict:
+        """Public reply list for clients that load a thread incrementally."""
+
+        db_path = await ensure_db()
+        post = await localdb.get_board_post(db_path, post_id)
+        if post is None:
+            raise HTTPException(status_code=404, detail="board post not found")
+        replies = await localdb.list_board_replies(db_path, post_id)
+        return {"replies": [_board_reply_payload(reply) for reply in replies]}
+
+    @app.post("/api/board/posts")
+    async def create_board_post(
+        payload: BoardPostRequest, request: Request
+    ) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        try:
+            post = await localdb.create_board_post(
+                db_path,
+                int(user["id"]),
+                title=payload.title,
+                body=payload.body or "",
+            )
+        except ValueError:
+            # The account can be removed between ``require_user`` and the
+            # write transaction.  Do not turn that expected state transition
+            # into an internal error (and never issue a post for a dead user).
+            raise HTTPException(status_code=409, detail="user no longer exists") from None
+        # Re-read to attach the authoritative nickname/avatar from the users
+        # table instead of copying any identity fields supplied by the client.
+        stored = await localdb.get_board_post(db_path, int(post["id"]))
+        if stored is None:
+            raise HTTPException(status_code=409, detail="board post changed")
+        return {"ok": True, "post": _board_post_payload(stored, [])}
+
+    @app.post("/api/board/posts/{post_id}/replies")
+    async def create_board_reply(
+        post_id: int, payload: BoardReplyRequest, request: Request
+    ) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        try:
+            reply = await localdb.create_board_reply(
+                db_path,
+                int(user["id"]),
+                post_id,
+                body=payload.body or "",
+            )
+        except LookupError:
+            raise HTTPException(
+                status_code=404, detail="board post not found"
+            ) from None
+        except ValueError:
+            # Same delete-vs-write race handling as post creation above.
+            raise HTTPException(status_code=409, detail="user no longer exists") from None
+        stored = await localdb.get_board_reply(db_path, int(reply["id"]))
+        if stored is None:
+            raise HTTPException(status_code=409, detail="board reply changed")
+        return {"ok": True, "reply": _board_reply_payload(stored)}
+
+    @app.delete("/api/board/posts/{post_id}")
+    async def delete_board_post(post_id: int, request: Request) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        post = await localdb.get_board_post(db_path, post_id)
+        if post is None:
+            raise HTTPException(status_code=404, detail="board post not found")
+        if int(post["user_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="forbidden")
+        if not await localdb.delete_board_post(db_path, post_id, int(user["id"])):
+            raise HTTPException(status_code=404, detail="board post not found")
+        return {"ok": True}
+
+    @app.delete("/api/board/replies/{reply_id}")
+    async def delete_board_reply(reply_id: int, request: Request) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        reply = await localdb.get_board_reply(db_path, reply_id)
+        if reply is None:
+            raise HTTPException(status_code=404, detail="board reply not found")
+        if int(reply["user_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="forbidden")
+        if not await localdb.delete_board_reply(db_path, reply_id, int(user["id"])):
+            raise HTTPException(status_code=404, detail="board reply not found")
+        return {"ok": True}
 
     # ------------------------------------------------------------------
     # Notifications

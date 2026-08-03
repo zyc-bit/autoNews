@@ -11,23 +11,14 @@ from rich.console import Console
 from rich.table import Table
 
 from autonews import localdb
-from autonews.exceptions import (
-    AutoNewsError,
-    LarkBaseError,
-    LarkWikiError,
-)
-from autonews.lark_sink import save_run_lark
-from autonews.lark_wiki_sink import save_run_lark_wiki
+from autonews.exceptions import AutoNewsError
 from autonews.settings import load_project_settings
 from autonews.sources import load_sources, validate_sources_config, validate_sources_live
 from autonews.storage import (
     cleanup_expired_report_files,
     cleanup_expired_storage,
     load_item_last_seen_dates,
-    load_run_json,
-    save_run,
     validate_report_cleanup_root,
-    write_run_files,
 )
 from autonews.topics import load_topics
 from autonews.workflow import rerender_report_for_date, run_news_workflow
@@ -89,12 +80,6 @@ def run(
         console.print(f"Markdown: {run_result.paths.markdown}")
         console.print(f"JSON: {run_result.paths.json_path}")
     console.print(f"Items: {len(run_result.items)}")
-    if run_result.metadata.get("lark_base") == "synced":
-        action = run_result.metadata.get("lark_base_action", "synced")
-        console.print(f"[green]Lark Base: {action}.[/green]")
-    if run_result.metadata.get("lark_wiki") == "synced":
-        action = run_result.metadata.get("lark_wiki_action", "synced")
-        console.print(f"[green]Lark Wiki: {action}.[/green]")
 
 
 @app.command("cleanup")
@@ -205,107 +190,6 @@ def report(
     console.print("[green]Report rerendered.[/green]")
     if run_result.paths:
         console.print(f"Markdown: {run_result.paths.markdown}")
-
-
-@app.command("sync-lark")
-def sync_lark(
-    date: str = typer.Option(..., help="Report date YYYY-MM-DD to re-sync to Lark Base."),
-    project_root: Path | None = typer.Option(None, help="Project root override."),
-) -> None:
-    """Re-sync one locally saved run to Lark Base without fetching or AI calls."""
-
-    try:
-        settings = load_project_settings(project_root, require_openai_key=False)
-        topics = load_topics(settings.topics_path)
-        if not settings.lark_enabled:
-            console.print(
-                "[red]error:[/red] AUTO_NEWS_LARK_BASE_TOKEN / "
-                "AUTO_NEWS_LARK_TABLE_ID 未在 .env 配置。"
-            )
-            raise typer.Exit(1)
-        run = load_run_json(settings.output_dir, date)
-        document_url = run.metadata.get("lark_wiki_url")
-        if not isinstance(document_url, str) or not document_url.strip():
-            raise LarkBaseError(
-                "local report has no Lark Wiki document link; run "
-                f"sync-lark-wiki --date {date} first"
-            )
-        result = save_run_lark(
-            run,
-            cli_bin=settings.lark_cli_bin,
-            base_token=settings.lark_base_token,
-            table_id=settings.lark_table_id,
-            document_url=document_url,
-            identity=settings.lark_identity,
-            project_root=settings.project_root,
-            topic_names={topic.id: topic.display_name for topic in topics.topics},
-            timezone_name=settings.lark_timezone,
-            timeout=settings.lark_timeout,
-        )
-        run.metadata["lark_base"] = "synced"
-        run.metadata["lark_base_action"] = result.action
-        run.metadata["lark_base_record_id"] = result.record_id
-        run.metadata.pop("lark_base_error", None)
-        run = write_run_files(run, settings.output_dir)
-        asyncio.run(save_run(settings.database_path, run))
-    except (LarkBaseError, FileNotFoundError) as exc:
-        console.print(f"[red]Lark Base sync failed:[/red] {exc}")
-        raise typer.Exit(1) from exc
-    except AutoNewsError as exc:
-        console.print(f"[red]error:[/red] {exc}")
-        raise typer.Exit(1) from exc
-
-    console.print(
-        f"[green]Lark Base {result.action} from local {date}.[/green]"
-    )
-    console.print(f"Record ID: {result.record_id}")
-
-
-@app.command("sync-lark-wiki")
-def sync_lark_wiki(
-    date: str = typer.Option(
-        ..., help="Report date YYYY-MM-DD to publish into the configured Lark Wiki."
-    ),
-    project_root: Path | None = typer.Option(None, help="Project root override."),
-) -> None:
-    """Publish one local Markdown report as an idempotent Lark Wiki child."""
-
-    try:
-        settings = load_project_settings(project_root, require_openai_key=False)
-        if not settings.lark_wiki_enabled:
-            console.print(
-                "[red]error:[/red] AUTO_NEWS_LARK_WIKI_PARENT_URL 未在 .env 配置。"
-            )
-            raise typer.Exit(1)
-        run = load_run_json(settings.output_dir, date)
-        result = save_run_lark_wiki(
-            run,
-            cli_bin=settings.lark_cli_bin,
-            parent_url=settings.lark_wiki_parent_url,
-            identity=settings.lark_identity,
-            project_root=settings.project_root,
-            timeout=settings.lark_timeout,
-        )
-        run.metadata["lark_wiki"] = "synced"
-        run.metadata["lark_wiki_action"] = result.action
-        run.metadata["lark_wiki_navigation_action"] = result.navigation_action
-        run.metadata["lark_wiki_node_token"] = result.node_token
-        run.metadata["lark_wiki_document_token"] = result.document_token
-        run.metadata["lark_wiki_url"] = result.url
-        run.metadata.pop("lark_wiki_error", None)
-        run = write_run_files(run, settings.output_dir)
-        asyncio.run(save_run(settings.database_path, run))
-    except (LarkWikiError, FileNotFoundError) as exc:
-        console.print(f"[red]Lark Wiki publication failed:[/red] {exc}")
-        raise typer.Exit(1) from exc
-    except AutoNewsError as exc:
-        console.print(f"[red]error:[/red] {exc}")
-        raise typer.Exit(1) from exc
-
-    console.print(
-        f"[green]Lark Wiki {result.action} from local {date}.[/green]"
-    )
-    console.print(f"Document: {result.url}")
 
 
 @sources_app.command("validate")

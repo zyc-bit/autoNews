@@ -30,7 +30,7 @@ import orjson
 from autonews.exceptions import LocalDbError, StaleContentError
 from autonews.models import CandidateItem, NewsRun
 from autonews.nickname_policy import ensure_nickname_allowed
-from autonews.storage import PRIVATE_METADATA_KEYS, report_date
+from autonews.storage import report_date
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,11 @@ FEEDBACK_EMA_LAMBDA = 0.2
 DEFAULT_CONTENT_RETENTION_DAYS = 30
 MAX_REGISTRATION_REJECTIONS_PER_IP = 3
 REDACTED_REGISTRATION_NICKNAME = "[redacted]"
+# Board limits are duplicated in the HTTP request models so direct data-layer
+# callers get the same basic guardrails as API clients.
+BOARD_TITLE_MAX_LENGTH = 120
+BOARD_BODY_MAX_LENGTH = 2000
+BOARD_REPLY_MAX_LENGTH = 1000
 
 _INIT_LOCKS_BY_LOOP: WeakKeyDictionary[object, dict[Path, asyncio.Lock]] = (
     WeakKeyDictionary()
@@ -170,6 +175,33 @@ CREATE TABLE IF NOT EXISTS comments (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS comments_item_id_idx ON comments (item_id, created_at);
+-- Site-wide discussion board.  Board posts/replies intentionally live in
+-- their own tables instead of overloading article comments: a board thread is
+-- not tied to an edition item and therefore remains available when an item is
+-- evicted by the content-retention job.
+CREATE TABLE IF NOT EXISTS board_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS board_posts_created_idx
+    ON board_posts (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS board_posts_user_idx
+    ON board_posts (user_id, id DESC);
+CREATE TABLE IF NOT EXISTS board_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS board_replies_post_idx
+    ON board_replies (post_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS board_replies_user_idx
+    ON board_replies (user_id, id DESC);
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -801,20 +833,15 @@ async def _init_web_db_locked(db_path: Path) -> None:
 
 
 def run_row_from_newsrun(run: NewsRun, date: str) -> dict[str, Any]:
-    """Map a NewsRun to a ``runs`` row; private sync metadata stays out of the web DB."""
+    """Map a NewsRun to a ``runs`` row."""
 
-    public_metadata = {
-        key: value
-        for key, value in run.metadata.items()
-        if key not in PRIVATE_METADATA_KEYS
-    }
     return {
         "report_date": date,
         "run_id": run.id,
         "generated_at": run.generated_at.isoformat(),
         "summary_markdown": run.markdown,
         "brief_zh": run.brief_zh,
-        "metadata_json": _json_dumps(public_metadata),
+        "metadata_json": _json_dumps(run.metadata),
     }
 
 
@@ -1115,7 +1142,7 @@ async def item_stats(
     *,
     user_id: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Per-item like/dislike/favorite counts plus the requesting user's state."""
+    """Per-item counts, recent-comment previews, and requesting-user state."""
 
     stats = {
         item_id: {
@@ -1123,6 +1150,7 @@ async def item_stats(
             "dislike_count": 0,
             "favorite_count": 0,
             "comment_count": 0,
+            "comment_preview": [],
             "my_feedback": [],
             "is_favorite": False,
         }
@@ -1153,16 +1181,51 @@ async def item_stats(
         )
         for row in await cursor.fetchall():
             stats[row["item_id"]]["favorite_count"] = row["n"]
+        # Rank all requested comments in one query so a signal page never
+        # opens one connection/query per item.  We first select each item's
+        # newest three, then reverse that slice for chronological display.
+        # ``id`` makes both choices deterministic when timestamps tie.
         cursor = await db.execute(
             f"""
-            SELECT item_id, COUNT(*) AS n FROM comments
-            WHERE item_id IN ({placeholders})
-            GROUP BY item_id
+            WITH ranked_comments AS (
+                SELECT c.id, c.item_id, c.user_id, c.body, c.created_at,
+                       c.parent_id,
+                       COUNT(*) OVER (PARTITION BY c.item_id) AS comment_count,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY c.item_id
+                           ORDER BY c.created_at DESC, c.id DESC
+                       ) AS newest_rank
+                FROM comments c
+                WHERE c.item_id IN ({placeholders})
+            )
+            SELECT c.id, c.item_id, c.user_id, c.body, c.created_at,
+                   c.parent_id, c.comment_count,
+                   u.nickname, u.avatar_version,
+                   pu.nickname AS reply_to_nickname
+            FROM ranked_comments c
+            LEFT JOIN users u ON u.id = c.user_id
+            LEFT JOIN comments p ON p.id = c.parent_id
+            LEFT JOIN users pu ON pu.id = p.user_id
+            WHERE c.newest_rank <= 3
+            ORDER BY c.item_id ASC, c.created_at ASC, c.id ASC
             """,
             item_ids,
         )
         for row in await cursor.fetchall():
-            stats[row["item_id"]]["comment_count"] = row["n"]
+            item_stat = stats[row["item_id"]]
+            item_stat["comment_count"] = row["comment_count"]
+            item_stat["comment_preview"].append(
+                {
+                    "id": row["id"],
+                    "user_id": row["user_id"],
+                    "nickname": row["nickname"],
+                    "avatar_version": row["avatar_version"],
+                    "body": row["body"],
+                    "parent_id": row["parent_id"],
+                    "reply_to_nickname": row["reply_to_nickname"],
+                    "created_at": row["created_at"],
+                }
+            )
         if user_id is not None:
             cursor = await db.execute(
                 f"""
@@ -1805,9 +1868,11 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
     """Atomically erase one user and all rows owned by that user.
 
     The historical schema does not declare foreign keys, so every dependent
-    table is handled explicitly.  Cross-user replies are retained as the other
-    author's data but detached from a deleted parent; notifications pointing
-    at comments written by the deleted user are removed before those comments.
+    table is handled explicitly.  Cross-user article-comment replies are
+    retained as the other author's data but detached from a deleted parent;
+    board threads are standalone units, so a deleted user's post and every
+    reply beneath it are removed together. Notifications pointing at comments
+    written by the deleted user are removed before those comments.
     Canonical sources are global: only source rows that became unreferenced as
     a result of this deletion are removed.
     """
@@ -1867,6 +1932,25 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
                   )
                 """,
                 (user_id, user_id),
+            )
+
+            # Board posts are standalone discussion threads.  A deleted user
+            # owns both posts and replies; remove replies first so no reply is
+            # left pointing at a thread that is about to disappear.  Replies
+            # written by other users under the deleted user's posts are part
+            # of that thread and are removed with it as well.
+            await db.execute(
+                """
+                DELETE FROM board_replies
+                WHERE user_id = ?
+                   OR post_id IN (
+                       SELECT id FROM board_posts WHERE user_id = ?
+                   )
+                """,
+                (user_id, user_id),
+            )
+            await db.execute(
+                "DELETE FROM board_posts WHERE user_id = ?", (user_id,)
             )
 
             for table in (
@@ -2442,6 +2526,366 @@ async def list_comments(db_path: Path, item_id: str) -> list[dict[str, Any]]:
         )
         rows = await cursor.fetchall()
     return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Site-wide discussion board
+# ---------------------------------------------------------------------------
+
+
+def _validate_board_text(
+    value: str | None,
+    *,
+    name: str,
+    maximum: int,
+    required: bool = True,
+) -> str:
+    """Normalize and validate text for direct localdb callers.
+
+    HTTP callers are validated by Pydantic first, but the data layer is also
+    used by maintenance scripts and tests.  Keeping this check here prevents
+    those callers from bypassing the size/blank-content contract.
+    """
+
+    normalized = (value or "").strip()
+    if required and not normalized:
+        raise ValueError(f"{name} is required")
+    if len(normalized) > maximum:
+        raise ValueError(f"{name} is too long")
+    return normalized
+
+
+async def create_board_post(
+    db_path: Path,
+    user_id: int,
+    *,
+    body: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Insert a board post and return its storage row.
+
+    A title is optional at the API boundary; callers that omit it get an empty
+    title.  For parity with the HTTP model, a title-only call uses the title as
+    the body; the primitive never creates an unusable empty thread.
+    """
+
+    normalized_title = _validate_board_text(
+        title, name="title", maximum=BOARD_TITLE_MAX_LENGTH, required=False
+    )
+    normalized_body = _validate_board_text(
+        body or normalized_title,
+        name="body",
+        maximum=BOARD_BODY_MAX_LENGTH,
+    )
+    created_at = _utc_now()
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            user_cursor = await db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,))
+            if await user_cursor.fetchone() is None:
+                await db.rollback()
+                raise ValueError("user not found")
+            cursor = await db.execute(
+                """
+                INSERT INTO board_posts (user_id, title, body, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, normalized_title, normalized_body, created_at, created_at),
+            )
+            post_id = int(cursor.lastrowid)
+            await db.commit()
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+    return {
+        "id": post_id,
+        "user_id": user_id,
+        "title": normalized_title,
+        "body": normalized_body,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "reply_count": 0,
+    }
+
+
+async def get_board_post(
+    db_path: Path, post_id: int
+) -> dict[str, Any] | None:
+    """Return one board post with author and reply count, or ``None``."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT p.id, p.user_id, p.title, p.body, p.created_at, p.updated_at,
+                   u.nickname, u.avatar_version,
+                   COUNT(r.id) AS reply_count
+            FROM board_posts p
+            LEFT JOIN users u ON u.id = p.user_id
+            LEFT JOIN board_replies r ON r.post_id = p.id
+            WHERE p.id = ?
+            GROUP BY p.id
+            """,
+            (post_id,),
+        )
+        row = await cursor.fetchone()
+    return dict(row) if row is not None else None
+
+
+async def list_board_replies(
+    db_path: Path, post_id: int
+) -> list[dict[str, Any]]:
+    """Return replies in chronological order with author metadata."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT r.id, r.post_id, r.user_id, r.body, r.created_at,
+                   u.nickname, u.avatar_version
+            FROM board_replies r
+            LEFT JOIN users u ON u.id = r.user_id
+            WHERE r.post_id = ?
+            ORDER BY r.created_at ASC, r.id ASC
+            """,
+            (post_id,),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def list_board_replies_for_posts(
+    db_path: Path, post_ids: list[int]
+) -> dict[int, list[dict[str, Any]]]:
+    """Batch-load replies for a page of posts.
+
+    The board list endpoint always embeds replies.  A single ``IN`` query
+    avoids opening one SQLite connection per post (and gives a page a more
+    coherent snapshot under concurrent writes) while preserving the same
+    chronological ordering as :func:`list_board_replies`.
+    """
+
+    normalized_ids = list(dict.fromkeys(int(post_id) for post_id in post_ids))
+    if not normalized_ids:
+        return {}
+    placeholders = ",".join("?" for _ in normalized_ids)
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            f"""
+            SELECT r.id, r.post_id, r.user_id, r.body, r.created_at,
+                   u.nickname, u.avatar_version
+            FROM board_replies r
+            LEFT JOIN users u ON u.id = r.user_id
+            WHERE r.post_id IN ({placeholders})
+            ORDER BY r.post_id ASC, r.created_at ASC, r.id ASC
+            """,
+            normalized_ids,
+        )
+        rows = await cursor.fetchall()
+    grouped: dict[int, list[dict[str, Any]]] = {post_id: [] for post_id in normalized_ids}
+    for row in rows:
+        grouped[int(row["post_id"])].append(dict(row))
+    return grouped
+
+
+async def get_board_reply(
+    db_path: Path, reply_id: int
+) -> dict[str, Any] | None:
+    """Return one reply with author metadata, or ``None``."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT r.id, r.post_id, r.user_id, r.body, r.created_at,
+                   u.nickname, u.avatar_version
+            FROM board_replies r
+            LEFT JOIN users u ON u.id = r.user_id
+            WHERE r.id = ?
+            """,
+            (reply_id,),
+        )
+        row = await cursor.fetchone()
+    return dict(row) if row is not None else None
+
+
+async def create_board_reply(
+    db_path: Path,
+    user_id: int,
+    post_id: int,
+    *,
+    body: str,
+) -> dict[str, Any]:
+    """Insert one reply after atomically checking the post and author."""
+
+    normalized_body = _validate_board_text(
+        body, name="body", maximum=BOARD_REPLY_MAX_LENGTH
+    )
+    created_at = _utc_now()
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            post_cursor = await db.execute(
+                "SELECT 1 FROM board_posts WHERE id = ?", (post_id,)
+            )
+            if await post_cursor.fetchone() is None:
+                await db.rollback()
+                raise LookupError("board post not found")
+            user_cursor = await db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,))
+            if await user_cursor.fetchone() is None:
+                await db.rollback()
+                raise ValueError("user not found")
+            cursor = await db.execute(
+                """
+                INSERT INTO board_replies (post_id, user_id, body, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (post_id, user_id, normalized_body, created_at),
+            )
+            reply_id = int(cursor.lastrowid)
+            await db.execute(
+                "UPDATE board_posts SET updated_at = ? WHERE id = ?",
+                (created_at, post_id),
+            )
+            await db.commit()
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+    return {
+        "id": reply_id,
+        "post_id": post_id,
+        "user_id": user_id,
+        "body": normalized_body,
+        "created_at": created_at,
+    }
+
+
+async def list_board_posts(
+    db_path: Path,
+    *,
+    sort: str = "latest",
+    after: tuple[int, int] | None = None,
+    limit: int = 20,
+) -> tuple[list[dict[str, Any]], int]:
+    """List board posts and total count using a stable keyset cursor.
+
+    ``after`` is ``(order_key, post_id)``: ``order_key`` is the reply count for
+    ``popular`` and the post id for ``latest``. SQLite ids are monotonically
+    increasing and therefore provide a compact, stable key for the latter.
+    The API encodes this as ``(sort, key, id)``; this primitive accepts only the
+    numeric key/id pair to stay easy to call from non-HTTP code.
+    """
+
+    if sort not in {"latest", "popular"}:
+        raise ValueError("unsupported board sort")
+    if limit < 1:
+        return [], 0
+    limit = min(int(limit), 100)
+    async with _connect(db_path) as db:
+        total_cursor = await db.execute("SELECT COUNT(*) AS n FROM board_posts")
+        total_row = await total_cursor.fetchone()
+        total = int(total_row["n"] if total_row is not None else 0)
+
+        if sort == "latest":
+            query = """
+                SELECT p.id, p.user_id, p.title, p.body, p.created_at, p.updated_at,
+                       u.nickname, u.avatar_version, COUNT(r.id) AS reply_count
+                FROM board_posts p
+                LEFT JOIN users u ON u.id = p.user_id
+                LEFT JOIN board_replies r ON r.post_id = p.id
+            """
+            params: list[Any] = []
+            if after is not None:
+                # For latest the order key is the last post id.
+                query += " WHERE p.id < ?"
+                params.append(int(after[0]))
+            query += """
+                GROUP BY p.id
+                ORDER BY p.id DESC
+                LIMIT ?
+            """
+            params.append(limit)
+        else:
+            # Aggregate in a subquery so the reply count can be used both for
+            # ordering and keyset filtering without relying on SQLite alias
+            # resolution in WHERE.
+            query = """
+                SELECT * FROM (
+                    SELECT p.id, p.user_id, p.title, p.body, p.created_at,
+                           p.updated_at, u.nickname, u.avatar_version,
+                           COUNT(r.id) AS reply_count
+                    FROM board_posts p
+                    LEFT JOIN users u ON u.id = p.user_id
+                    LEFT JOIN board_replies r ON r.post_id = p.id
+                    GROUP BY p.id
+                ) AS board
+            """
+            params = []
+            if after is not None:
+                score, post_id = int(after[0]), int(after[1])
+                query += " WHERE reply_count < ? OR (reply_count = ? AND id < ?)"
+                params.extend((score, score, post_id))
+            query += " ORDER BY reply_count DESC, id DESC LIMIT ?"
+            params.append(limit)
+        cursor = await db.execute(query, params)
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows], total
+
+
+async def delete_board_post(db_path: Path, post_id: int, user_id: int) -> bool:
+    """Delete a post and its replies when owned by ``user_id``."""
+
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT 1 FROM board_posts WHERE id = ? AND user_id = ?",
+                (post_id, user_id),
+            )
+            if await cursor.fetchone() is None:
+                await db.rollback()
+                return False
+            await db.execute("DELETE FROM board_replies WHERE post_id = ?", (post_id,))
+            deleted = await db.execute("DELETE FROM board_posts WHERE id = ?", (post_id,))
+            await db.commit()
+            return deleted.rowcount == 1
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+
+
+async def delete_board_reply(db_path: Path, reply_id: int, user_id: int) -> bool:
+    """Delete a reply when owned by ``user_id`` and refresh its post timestamp."""
+
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT post_id FROM board_replies WHERE id = ? AND user_id = ?",
+                (reply_id, user_id),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return False
+            post_id = int(row["post_id"])
+            deleted = await db.execute("DELETE FROM board_replies WHERE id = ?", (reply_id,))
+            if deleted.rowcount == 1:
+                latest_cursor = await db.execute(
+                    "SELECT MAX(created_at) AS latest FROM board_replies WHERE post_id = ?",
+                    (post_id,),
+                )
+                latest = await latest_cursor.fetchone()
+                await db.execute(
+                    "UPDATE board_posts SET updated_at = COALESCE(?, created_at) WHERE id = ?",
+                    (latest["latest"] if latest is not None else None, post_id),
+                )
+            await db.commit()
+            return deleted.rowcount == 1
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
 
 
 # ---------------------------------------------------------------------------

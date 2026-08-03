@@ -111,6 +111,8 @@ export type ApiSignalSummary = {
   favoriteCount: number;
   /** 该条目的评论总数（含回复）。 */
   commentCount: number;
+  /** 首页直接展示的最新评论预览；服务端保证最多三条。 */
+  commentPreview?: ApiComment[];
   myFeedback: string[];
   isFavorite: boolean;
   /** 该条目来自本人具体源或保存检索。 */
@@ -184,6 +186,36 @@ export type ApiSignalDetail = ApiSignalSummary & {
   analysisConfidence: number | null;
   score: Record<string, number> | null;
   comments: ApiComment[];
+};
+
+/** 留言板回复。与条目评论分开建模，避免把留言板的数字 id 当成信号 id。 */
+export type ApiBoardReply = {
+  id: number;
+  postId: number;
+  userId: number;
+  nickname: string;
+  avatarVersion: string | null;
+  body: string;
+  createdAt: string;
+  parentId: number | null;
+  replyToNickname: string | null;
+  /** Optional nested author object retained by the board API for shared clients. */
+  author?: { id: number | null; nickname: string | null; avatarVersion: string | null };
+};
+
+/** 留言板主题；列表接口可按需带 replies，详情展开时无需再次猜测字段。 */
+export type ApiBoardPost = {
+  id: number;
+  title: string | null;
+  body: string;
+  userId: number;
+  nickname: string;
+  avatarVersion: string | null;
+  createdAt: string;
+  replyCount: number;
+  replies?: ApiBoardReply[];
+  /** Optional nested author object retained by the board API for shared clients. */
+  author?: { id: number | null; nickname: string | null; avatarVersion: string | null };
 };
 
 export type ApiProfile = {
@@ -321,6 +353,60 @@ export function postComment(
   parentId?: number | null,
 ): Promise<{ comment: ApiComment }> {
   return request("POST", "/api/comments", { itemId, body, parentId: parentId ?? null });
+}
+
+/**
+ * 留言板主题列表。游客可以阅读；sort=popular 按互动热度排序，latest 为最新优先。
+ * 游标保持不透明，前端只负责原样回传。
+ */
+export function listBoardPosts(options?: {
+  sort?: "latest" | "popular";
+  cursor?: string | null;
+  limit?: number;
+}): Promise<{
+  posts: ApiBoardPost[];
+  total: number;
+  nextCursor: string | null;
+}> {
+  const params = new URLSearchParams();
+  if (options?.sort) params.set("sort", options.sort);
+  if (options?.cursor) params.set("cursor", options.cursor);
+  if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
+  return request("GET", `/api/board${query ? `?${query}` : ""}`);
+}
+
+/** 发布留言板主题。需登录。title 可留空，正文由服务端做长度/安全校验。 */
+export function createBoardPost(title: string | null, body: string): Promise<{ post: ApiBoardPost }> {
+  return request("POST", "/api/board/posts", { title: title?.trim() || null, body });
+}
+
+/** 回复留言板主题。需登录。 */
+export function createBoardReply(
+  postId: number,
+  body: string,
+): Promise<{ reply: ApiBoardReply }> {
+  return request("POST", `/api/board/posts/${encodeURIComponent(postId)}/replies`, { body });
+}
+
+/** 拉取单个主题（含完整回复），供深链接/增量展开的客户端使用。 */
+export function getBoardPost(postId: number): Promise<{ post: ApiBoardPost }> {
+  return request("GET", `/api/board/posts/${encodeURIComponent(postId)}`);
+}
+
+/** 仅拉取单个主题的回复列表；留言板列表通常已经携带 replies。 */
+export function listBoardReplies(postId: number): Promise<{ replies: ApiBoardReply[] }> {
+  return request("GET", `/api/board/posts/${encodeURIComponent(postId)}/replies`);
+}
+
+/** 删除本人发布的主题（服务端同时删除该主题下的回复）。需登录。 */
+export function deleteBoardPost(postId: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/board/posts/${encodeURIComponent(postId)}`);
+}
+
+/** 删除本人发布的一条回复。需登录。 */
+export function deleteBoardReply(replyId: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/board/replies/${encodeURIComponent(replyId)}`);
 }
 
 /** 我的站内信（最新在前）与未读数，使用不透明游标翻页。需登录。 */

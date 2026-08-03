@@ -18,20 +18,6 @@ from autonews.exceptions import LocalDbError
 from autonews.models import CandidateItem, NewsRun, ReportPaths
 from autonews.scoring import item_keys_from_candidate
 
-PRIVATE_METADATA_KEYS = {
-    "lark_base",
-    "lark_base_action",
-    "lark_base_error",
-    "lark_base_record_id",
-    "lark_wiki",
-    "lark_wiki_action",
-    "lark_wiki_document_token",
-    "lark_wiki_error",
-    "lark_wiki_navigation_action",
-    "lark_wiki_node_token",
-    "lark_wiki_url",
-}
-
 
 @dataclass(frozen=True)
 class StorageCleanupResult:

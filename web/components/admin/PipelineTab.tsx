@@ -42,7 +42,7 @@ const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand";
 const SERIES = "var(--brand)";
 
-/** 同步状态 → 状态徽标语气。 */
+/** 落库状态 → 状态徽标语气。 */
 function syncTone(value: string | null): "success" | "warning" | "danger" | "neutral" {
   if (value === "synced") return "success";
   if (value === "skipped") return "warning";
@@ -305,7 +305,7 @@ export default function PipelineTab({ runs }: { runs: AdminRun[] }) {
                 <Th numeric>arXiv 占比</Th>
                 <Th>信源</Th>
                 <Th>核查</Th>
-                <Th>同步</Th>
+                <Th>落库</Th>
                 <Th />
               </tr>
             </thead>
@@ -358,11 +358,7 @@ export default function PipelineTab({ runs }: { runs: AdminRun[] }) {
                     <Td>
                       <span className="flex flex-wrap gap-1">
                         {run.sync.fromReportJson ? (
-                          <>
-                            <StatusBadge tone={syncTone(run.sync.localdb)}>库</StatusBadge>
-                            <StatusBadge tone={syncTone(run.sync.larkWiki)}>Wiki</StatusBadge>
-                            <StatusBadge tone={syncTone(run.sync.larkBase)}>Base</StatusBadge>
-                          </>
+                          <StatusBadge tone={syncTone(run.sync.localdb)}>库</StatusBadge>
                         ) : (
                           <StatusBadge tone="neutral">无本地报告</StatusBadge>
                         )}
@@ -389,7 +385,7 @@ export default function PipelineTab({ runs }: { runs: AdminRun[] }) {
           </TableScroll>
         )}
 
-        {/* 展开的单期详情：失败信源与同步错误是运维最关心的两项 */}
+        {/* 展开的单期详情：失败信源与落库错误是运维最关心的两项 */}
         {expanded
           ? runs
               .filter((run) => run.reportDate === expanded)
@@ -410,18 +406,6 @@ export default function PipelineTab({ runs }: { runs: AdminRun[] }) {
                         </li>
                       ))}
                     </ul>
-                  ) : null}
-                  {run.sync.larkWikiUrl ? (
-                    <p className="mt-2 text-[12px]">
-                      <a
-                        href={run.sync.larkWikiUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-brand-ink hover:underline"
-                      >
-                        飞书文档 ↗
-                      </a>
-                    </p>
                   ) : null}
                   {Object.keys(run.recordsByType).length > 0 ? (
                     <div className="mt-3">

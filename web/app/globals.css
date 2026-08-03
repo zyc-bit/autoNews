@@ -278,6 +278,53 @@
     0 0 48px -10px color-mix(in srgb, var(--danger) 35%, transparent);
 }
 
+/* 主入口呼吸辉光：全站只有两个「主动作」——定制自己的信息源、进社区留言板。
+   它们周围全是排序/栏目一类的淡色文字，不给点动静就没人点，所以让辉光缓慢起落
+   把视线勾过来。只动 box-shadow（合成层，不触发布局），两个周期故意错开，
+   同屏时不会同步闪成一对霓虹灯。hover 时动画让位给实心 glow-*（见下方 :hover 规则），
+   减少动态偏好下全局规则会把它停在首帧——首帧本身就是一圈可见的静态辉光。 */
+@keyframes cta-breath-brand {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--brand) 26%, transparent),
+      0 0 14px -5px color-mix(in srgb, var(--brand) 32%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--brand) 52%, transparent),
+      0 0 20px -2px color-mix(in srgb, var(--brand) 55%, transparent),
+      0 0 46px -14px color-mix(in srgb, var(--brand) 34%, transparent);
+  }
+}
+@keyframes cta-breath-accent {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
+      0 0 12px -5px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 48%, transparent),
+      0 0 18px -2px color-mix(in srgb, var(--accent) 50%, transparent),
+      0 0 42px -14px color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+}
+@utility cta-pulse-brand {
+  animation: cta-breath-brand 3.6s var(--ease-standard) infinite;
+}
+@utility cta-pulse-accent {
+  animation: cta-breath-accent 4.4s var(--ease-standard) infinite;
+}
+
+/* 呼吸和 hover 辉光都写 box-shadow，运行中的动画会盖掉 hover 声明，
+   所以指上去时先把动画摘掉，hover:glow-* 才有机会接管。 */
+.cta-pulse-brand:hover,
+.cta-pulse-accent:hover {
+  animation: none;
+}
+
 /* 文字辉光：跟随 currentColor，与 text-brand / text-accent / text-danger 等组合使用。 */
 @utility text-glow {
   text-shadow:

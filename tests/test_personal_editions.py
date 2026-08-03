@@ -54,7 +54,12 @@ def test_quota_balanced_complete_thirty():
     )
 
     assert len(selected) == 30
-    assert [row.item.id for row in selected[:8]] == [f"g{i:02d}" for i in range(8)]
+    # Core remains an inclusion guarantee, while explicit personal evidence
+    # is allowed to drive the headline prefix.
+    assert [row.item.id for row in selected if row.origin == "core"] == [
+        f"g{i:02d}" for i in range(8)
+    ]
+    assert all(row.origin == "source" for row in selected[:4])
     assert sum(row.origin == "source" for row in selected) >= 9
     assert len({row.item.id for row in selected}) == 30
 
@@ -77,6 +82,49 @@ def test_explicit_topic_is_effective_with_zero_feedback():
         explore_slots=0,
     )
     assert [row.item.id for row in selected] == ["wanted"]
+
+
+def test_topic_profile_personalizes_headline_while_preserving_core_membership():
+    global_items = [
+        *[
+            _item(f"agi-{index}", total=0.95 - index / 100, topic="agi")
+            for index in range(4)
+        ],
+        *[
+            _item(
+                f"quantum-{index}",
+                total=0.71 - index / 100,
+                topic="quantum",
+            )
+            for index in range(4)
+        ],
+    ]
+    common = {
+        "global_items": global_items,
+        "public_candidates": global_items,
+        "explicit_candidates": [],
+        "feedback_count": 20,
+        "explicit_evidence_count": 0,
+        "limit": 8,
+        "core_slots": 8,
+        "explicit_slots": 0,
+        "explore_slots": 0,
+    }
+
+    agi_reader = select_personal_edition(
+        **common,
+        topic_weights={"agi": 1.0, "quantum": -1.0},
+    )
+    quantum_reader = select_personal_edition(
+        **common,
+        topic_weights={"agi": -1.0, "quantum": 1.0},
+    )
+
+    assert [row.item.topic_ids for row in agi_reader[:4]] == [["agi"]] * 4
+    assert [row.item.topic_ids for row in quantum_reader[:4]] == [["quantum"]] * 4
+    assert {row.item.id for row in agi_reader} == {item.id for item in global_items}
+    assert {row.item.id for row in quantum_reader} == {item.id for item in global_items}
+    assert all(row.origin == "core" for row in [*agi_reader, *quantum_reader])
 
 
 def test_explicit_duplicate_keeps_single_item_and_source_label():
@@ -223,6 +271,34 @@ def test_exploration_is_deterministic_for_user_and_day():
     second = select_personal_edition(**kwargs)
     assert [row.item.id for row in first] == [row.item.id for row in second]
     assert len(first) == 3
+
+
+def test_reserved_exploration_never_displaces_a_profile_headline():
+    profile_match = _item("profile-match", total=0.4, topic="agi")
+    high_score_explore = _item(
+        "explore-high",
+        total=1.0,
+        topic="agi",
+        explore=True,
+    )
+
+    selected = select_personal_edition(
+        global_items=[],
+        public_candidates=[profile_match, high_score_explore],
+        explicit_candidates=[],
+        topic_weights={"agi": 1.0},
+        feedback_count=10,
+        explicit_evidence_count=0,
+        limit=2,
+        core_slots=0,
+        explicit_slots=0,
+        explore_slots=1,
+        headline_slots=1,
+        seed="u1:2026-07-27",
+    )
+
+    assert [row.item.id for row in selected] == ["profile-match", "explore-high"]
+    assert [row.origin for row in selected] == ["profile", "explore"]
 
 
 def test_explicit_slots_round_robin_subscription_sources():

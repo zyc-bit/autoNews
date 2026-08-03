@@ -56,8 +56,7 @@ fi
   cleanup_code=0
   if [ "$RUN_CLEANUP" -eq 1 ]; then
     # Cleanup is an independent daily stage. It must still run when the news
-    # command returns non-zero after a partial success (for example, a local
-    # save followed by a failed external sync).
+    # command returns non-zero after a partial success.
     echo "[$(date -Is)] starting: $AUTONEWS_BIN cleanup --retention-days 30"
     timeout --signal=TERM --kill-after=60s \
       "${AUTONEWS_CLEANUP_TIMEOUT:-600}" \

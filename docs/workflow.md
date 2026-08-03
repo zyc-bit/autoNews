@@ -159,7 +159,7 @@ flowchart TD
     API --> FB[("feedback / favorites / comments")]
     API --> EMA["personalize.apply_feedback<br/>按条目 topic_ids 归因<br/>EMA: w ← 0.8·w + 0.2·signal<br/>like=+1.0 · click=+0.3 · dislike=−1.0"]
     EMA --> W[("user_topic_weights")]
-    W --> PERSONAL["每日完整个人版<br/>48h 候选池 · 0.6·全局分 + 0.4·画像分<br/>明确订阅证据参与冷启动"]
+    W --> PERSONAL["每日完整个人版<br/>48h 候选池 · 0.6·全局分 + 0.4·画像分<br/>配额保底入选 · 头版前 4 按个人分提升"]
 
     SUB["具体源订阅<br/>canonical_sources + user_sources"] --> UNION["全员 URL 并集<br/>公平轮询 + 全局预算<br/>每源只抓一次"]
     QUERY["会议/期刊/自然语言方向<br/>user_interest_subscriptions"] --> QUNION["query_hash 去重 + 全局预算<br/>公共池始终本地匹配<br/>+ 学术 API / 通用 Web Search"]
@@ -197,7 +197,7 @@ flowchart TD
 | `AUTO_NEWS_PERSONAL_SOURCES_PER_USER` | 每人最多生效的具体个人源(默认 10) |
 | `AUTO_NEWS_PERSONAL_DAILY_LIMIT` | 完整个人日报目标条数(默认 30) |
 | `AUTO_NEWS_PERSONAL_CANDIDATE_LOOKBACK_HOURS` | 个人推荐候选最小回溯窗口(默认 48h；不改变公共日报 `--since`) |
-| `AUTO_NEWS_PERSONAL_CORE_SLOTS` | 公共重要内容保底位(默认 8) |
+| `AUTO_NEWS_PERSONAL_CORE_SLOTS` | 公共重要内容保底入选数(默认 8，不固定占据榜首) |
 | `AUTO_NEWS_PERSONAL_EXPLICIT_SLOTS` | 具体源/保存检索保留位(默认 9) |
 | `AUTO_NEWS_PERSONAL_EXPLORE_SLOTS` | 个人版探索位(默认 3) |
 | `AUTO_NEWS_PERSONAL_QUERY_LIMIT` | 每个唯一检索、每个 provider 的回收上限(默认 10) |

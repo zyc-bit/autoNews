@@ -19,6 +19,7 @@ import { getTitleDisplay } from "@/lib/title";
 import { useUser } from "@/lib/user";
 import DataError from "./DataError";
 import FeedbackButtons from "./FeedbackButtons";
+import CommentPreview from "./CommentPreview";
 import Markdown from "./Markdown";
 import RemoteImage, {
   imageAltForContext,
@@ -157,6 +158,9 @@ export default function Broadsheet({
   const imageCandidateUrl = active ? safeRemoteImageUrl(active.image_url) : null;
   const activeImageUrl =
     imageCandidateUrl && !failedImageUrls.has(imageCandidateUrl) ? imageCandidateUrl : null;
+  const activeCommentPreview =
+    active && active.comment_count > 0 ? (active.comment_preview ?? []) : [];
+  const hasActiveCommentPreview = activeCommentPreview.length > 0;
   const hasLeadImage = activeImageUrl != null;
   const hasLeadScore = activeScore != null;
   const headlineGridClass =
@@ -429,7 +433,7 @@ export default function Broadsheet({
                     exit={reduceMotion ? undefined : { opacity: 0, y: -6 }}
                     transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
                     className={
-                      // 折叠态锁死高度：标题 2 行 + 摘要 3 行 + 元信息 + 按钮的上限。
+                      // 折叠态锁死高度：无评论显示 3 行摘要；有评论改为 1 行摘要 + 2 行最新评论。
                       // 换条时版面不重排，下面的长河不会被顶来顶去。
                       activeExpanded ? "" : "h-[276px] sm:h-[256px]"
                     }
@@ -452,7 +456,11 @@ export default function Broadsheet({
                     {active.summary_zh && (
                       <p
                         className={`mt-2.5 text-[14.5px] leading-[1.75] text-ink-2 ${
-                          activeExpanded ? "" : "line-clamp-3"
+                          activeExpanded
+                            ? ""
+                            : hasActiveCommentPreview
+                              ? "line-clamp-1"
+                              : "line-clamp-3"
                         }`}
                       >
                         {active.summary_zh}
@@ -489,10 +497,18 @@ export default function Broadsheet({
                       )}
                     </div>
 
+                    {!activeExpanded && hasActiveCommentPreview && (
+                      <CommentPreview
+                        comments={activeCommentPreview}
+                        totalCount={active.comment_count}
+                        variant="headline"
+                      />
+                    )}
+
                     <button
                       type="button"
                       onClick={() => onToggleSignal(active.id)}
-                      className="mt-3.5 text-[13px] font-semibold text-brand transition-colors duration-150 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                      className={`${!activeExpanded && hasActiveCommentPreview ? "mt-2.5" : "mt-3.5"} text-[13px] font-semibold text-brand transition-colors duration-150 hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand`}
                     >
                       {activeExpanded ? "收起头条 ↑" : "展开深度解读 ↓"}
                     </button>

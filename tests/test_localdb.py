@@ -1278,6 +1278,61 @@ async def test_comment_reply_and_count_queries(tmp_path):
     assert stats["item-3"]["comment_count"] == 0
 
 
+async def test_item_stats_batches_latest_comment_previews(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.init_web_db(db)
+    alice = await localdb.create_user(db, "mike", token="token-preview-1")
+    bob = await localdb.create_user(db, "nina", token="token-preview-2")
+    await localdb.set_user_avatar(
+        db, bob["id"], data=_avatar_bytes(0xAB), content_type="image/png", version="vb"
+    )
+
+    oldest = await localdb.add_comment(db, alice["id"], "item-1", "最早")
+    second = await localdb.add_comment(db, alice["id"], "item-1", "第二")
+    reply = await localdb.add_comment(
+        db, bob["id"], "item-1", "第三（回复）", parent_id=oldest["id"]
+    )
+    fourth = await localdb.add_comment(db, alice["id"], "item-1", "第四")
+    newest = await localdb.add_comment(db, bob["id"], "item-1", "最新")
+    other = await localdb.add_comment(db, alice["id"], "item-2", "另一条")
+
+    # Make the ordering deterministic and deliberately leave the parent of
+    # the first preview row outside the three-row slice.
+    timestamps = {
+        oldest["id"]: "2026-07-20T00:00:00+00:00",
+        second["id"]: "2026-07-20T00:01:00+00:00",
+        reply["id"]: "2026-07-20T00:02:00+00:00",
+        fourth["id"]: "2026-07-20T00:03:00+00:00",
+        newest["id"]: "2026-07-20T00:04:00+00:00",
+        other["id"]: "2026-07-20T00:05:00+00:00",
+    }
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "UPDATE comments SET created_at = ? WHERE id = ?",
+            [(created_at, comment_id) for comment_id, created_at in timestamps.items()],
+        )
+
+    stats = await localdb.item_stats(db, ["item-1", "item-2", "missing"])
+
+    assert stats["item-1"]["comment_count"] == 5
+    preview = stats["item-1"]["comment_preview"]
+    assert [row["id"] for row in preview] == [reply["id"], fourth["id"], newest["id"]]
+    assert [row["body"] for row in preview] == ["第三（回复）", "第四", "最新"]
+    assert [row["created_at"] for row in preview] == [
+        timestamps[reply["id"]],
+        timestamps[fourth["id"]],
+        timestamps[newest["id"]],
+    ]
+    assert preview[0]["parent_id"] == oldest["id"]
+    assert preview[0]["reply_to_nickname"] == "mike"
+    assert preview[0]["nickname"] == "nina"
+    assert preview[0]["avatar_version"] == "vb"
+    assert stats["item-2"]["comment_count"] == 1
+    assert [row["body"] for row in stats["item-2"]["comment_preview"]] == ["另一条"]
+    assert stats["missing"]["comment_count"] == 0
+    assert stats["missing"]["comment_preview"] == []
+
+
 async def test_notifications_add_list_mark_read(tmp_path):
     db = tmp_path / "web.sqlite3"
     await localdb.save_run_localdb(db, "2026-07-20", _run("run-1", [_item("a")]))

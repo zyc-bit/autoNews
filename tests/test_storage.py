@@ -67,17 +67,17 @@ def test_pointer_is_committed_last_and_preserves_previous_complete_run(tmp_path,
     assert storage.load_run_json(tmp_path, "2026-07-10").id == "run-1"
 
 
-def test_same_run_can_record_generated_and_final_sync_status_versions(tmp_path):
+def test_same_run_can_record_generated_and_final_metadata_versions(tmp_path):
     generated = _run("run-1", "# Brief")
     storage.write_run_files(generated, tmp_path)
 
     completed = _run("run-1", "# Brief")
-    completed.metadata["lark_base"] = "synced"
+    completed.metadata["localdb"] = "synced"
     storage.write_run_files(completed, tmp_path)
 
     artifacts = tmp_path / "artifacts" / "2026-07-10"
     assert len(list(artifacts.glob("*.json"))) == 2
-    assert storage.load_run_json(tmp_path, "2026-07-10").metadata["lark_base"] == "synced"
+    assert storage.load_run_json(tmp_path, "2026-07-10").metadata["localdb"] == "synced"
 
 
 def test_atomic_write_removes_temporary_file_when_replace_fails(tmp_path, monkeypatch):

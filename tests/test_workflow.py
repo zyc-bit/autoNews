@@ -7,14 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from autonews import localdb, workflow
-from autonews.exceptions import (
-    LarkBaseError,
-    LarkWikiError,
-    PublicationGateError,
-)
+from autonews.exceptions import LocalDbError, PublicationGateError
 from autonews.fetchers import FetchResult, SourceStat
 from autonews.interests import normalize_interest_payload
-from autonews.models import SourceRecord
+from autonews.models import CandidateItem, ScoreBreakdown, SourceRecord
 from autonews.scoring import score_and_dedupe
 from autonews.settings import load_project_settings
 from autonews.sources import load_sources
@@ -121,14 +117,9 @@ async def test_catastrophic_fetch_failure_does_not_publish(project_root, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_lark_sync_success_is_persisted(project_root, monkeypatch):
-    (project_root / ".env").write_text(
-        "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
-        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
-        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
-        "https://tenant.feishu.cn/wiki/wik_parent\n",
-        encoding="utf-8",
-    )
+async def test_localdb_success_is_persisted_to_the_final_report(
+    project_root, monkeypatch
+):
     settings = load_project_settings(project_root, require_openai_key=False)
     topics = load_topics(settings.topics_path)
     sources = load_sources(settings.sources_path)
@@ -147,32 +138,7 @@ async def test_lark_sync_success_is_persisted(project_root, monkeypatch):
             stats=[SourceStat(name="example", source_type="rss", status="ok", count=1)],
         )
 
-    call_order: list[str] = []
-
-    def successful_wiki_sync(*_args, **_kwargs):
-        call_order.append("wiki")
-        return SimpleNamespace(
-            action="created",
-            navigation_action="created",
-            node_token="wik-daily",
-            document_token="doc-daily",
-            url="https://tenant.feishu.cn/wiki/wik-daily",
-        )
-
-    def successful_lark_sync(*_args, **kwargs):
-        call_order.append("base")
-        assert kwargs["document_url"] == "https://tenant.feishu.cn/wiki/wik-daily"
-        assert list(kwargs["topic_names"]) == [
-            "ai4s",
-            "agi",
-            "earth_system_model",
-            "ai_hpc_convergence",
-        ]
-        return SimpleNamespace(action="created", record_id="rec-daily")
-
     monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
-    monkeypatch.setattr(workflow, "save_run_lark_wiki", successful_wiki_sync)
-    monkeypatch.setattr(workflow, "save_run_lark", successful_lark_sync)
 
     run = await run_news_workflow(
         settings=settings,
@@ -184,23 +150,17 @@ async def test_lark_sync_success_is_persisted(project_root, monkeypatch):
         use_ai=False,
     )
 
-    assert run.metadata["lark_base"] == "synced"
-    assert run.metadata["lark_base_action"] == "created"
-    assert run.metadata["lark_base_record_id"] == "rec-daily"
+    assert run.metadata["localdb"] == "synced"
     assert run.metadata["topic_names"]["ai4s"] == "AI for Science"
-    assert call_order == ["wiki", "base"]
     saved = load_run_json(settings.output_dir, run.generated_at.date().isoformat())
-    assert saved.metadata["lark_base_record_id"] == "rec-daily"
+    assert saved.metadata["localdb"] == "synced"
     assert saved.metadata["topic_names"] == run.metadata["topic_names"]
 
 
 @pytest.mark.asyncio
-async def test_lark_wiki_publication_success_is_persisted(project_root, monkeypatch):
-    (project_root / ".env").write_text(
-        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
-        "https://tenant.feishu.cn/wiki/wik_parent\n",
-        encoding="utf-8",
-    )
+async def test_localdb_failure_is_persisted_to_the_final_report(
+    project_root, monkeypatch
+):
     settings = load_project_settings(project_root, require_openai_key=False)
     topics = load_topics(settings.topics_path)
     sources = load_sources(settings.sources_path)
@@ -219,140 +179,13 @@ async def test_lark_wiki_publication_success_is_persisted(project_root, monkeypa
             stats=[SourceStat(name="example", source_type="rss", status="ok", count=1)],
         )
 
-    def successful_wiki_sync(*_args, **_kwargs):
-        return SimpleNamespace(
-            action="created",
-            navigation_action="created",
-            node_token="wik-daily",
-            document_token="doc-daily",
-            url="https://tenant.feishu.cn/wiki/wik-daily",
-        )
+    async def failed_localdb_save(*_args, **_kwargs):
+        raise LocalDbError("offline")
 
     monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
-    monkeypatch.setattr(workflow, "save_run_lark_wiki", successful_wiki_sync)
+    monkeypatch.setattr(workflow, "save_run_localdb", failed_localdb_save)
 
-    run = await run_news_workflow(
-        settings=settings,
-        topics=topics,
-        sources=sources,
-        since="24h",
-        limit=5,
-        dry_run=False,
-        use_ai=False,
-    )
-
-    assert run.metadata["lark_wiki"] == "synced"
-    assert run.metadata["lark_wiki_action"] == "created"
-    assert run.metadata["lark_wiki_navigation_action"] == "created"
-    assert run.metadata["lark_wiki_node_token"] == "wik-daily"
-    assert run.metadata["lark_wiki_document_token"] == "doc-daily"
-    saved = load_run_json(settings.output_dir, run.generated_at.date().isoformat())
-    assert saved.metadata["lark_wiki_url"].endswith("/wiki/wik-daily")
-
-
-@pytest.mark.asyncio
-async def test_lark_wiki_failure_skips_base(project_root, monkeypatch):
-    (project_root / ".env").write_text(
-        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
-        "https://tenant.feishu.cn/wiki/wik_parent\n"
-        "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
-        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n",
-        encoding="utf-8",
-    )
-    settings = load_project_settings(project_root, require_openai_key=False)
-    topics = load_topics(settings.topics_path)
-    sources = load_sources(settings.sources_path)
-    record = SourceRecord(
-        id="record-1",
-        title="AI for science improves protein design",
-        summary="A scientific discovery system for protein design.",
-        url="https://example.org/paper",
-        source="Example",
-        published_at=datetime.now(UTC),
-    )
-    base_called = False
-
-    async def successful_fetch(*_args, **_kwargs):
-        return FetchResult(
-            records=[record],
-            stats=[SourceStat(name="example", source_type="rss", status="ok", count=1)],
-        )
-
-    def failed_wiki_sync(*_args, **_kwargs):
-        raise LarkWikiError("offline")
-
-    def successful_base_sync(*_args, **_kwargs):
-        nonlocal base_called
-        base_called = True
-        return SimpleNamespace(action="updated", record_id="rec-daily")
-
-    monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
-    monkeypatch.setattr(workflow, "save_run_lark_wiki", failed_wiki_sync)
-    monkeypatch.setattr(workflow, "save_run_lark", successful_base_sync)
-
-    with pytest.raises(LarkWikiError, match="after local save"):
-        await run_news_workflow(
-            settings=settings,
-            topics=topics,
-            sources=sources,
-            since="24h",
-            limit=5,
-            dry_run=False,
-            use_ai=False,
-        )
-
-    assert base_called is False
-    date = datetime.now(UTC).date().isoformat()
-    saved = load_run_json(settings.output_dir, date)
-    assert saved.metadata["lark_wiki"] == "failed"
-    assert saved.metadata["lark_wiki_error"] == "offline"
-    assert saved.metadata["lark_base"] == "skipped"
-
-
-@pytest.mark.asyncio
-async def test_lark_failure_is_persisted(project_root, monkeypatch):
-    (project_root / ".env").write_text(
-        "AUTO_NEWS_LARK_BASE_TOKEN=base-token\n"
-        "AUTO_NEWS_LARK_TABLE_ID=tbl_daily\n"
-        "AUTO_NEWS_LARK_WIKI_PARENT_URL="
-        "https://tenant.feishu.cn/wiki/wik_parent\n",
-        encoding="utf-8",
-    )
-    settings = load_project_settings(project_root, require_openai_key=False)
-    topics = load_topics(settings.topics_path)
-    sources = load_sources(settings.sources_path)
-    record = SourceRecord(
-        id="record-1",
-        title="AI for science improves protein design",
-        summary="A scientific discovery system for protein design.",
-        url="https://example.org/paper",
-        source="Example",
-        published_at=datetime.now(UTC),
-    )
-
-    async def successful_fetch(*_args, **_kwargs):
-        return FetchResult(
-            records=[record],
-            stats=[SourceStat(name="example", source_type="rss", status="ok", count=1)],
-        )
-
-    def failed_lark_sync(*_args, **_kwargs):
-        raise LarkBaseError("offline")
-
-    def successful_wiki_sync(*_args, **_kwargs):
-        return SimpleNamespace(
-            action="updated",
-            navigation_action="existing",
-            node_token="wik-daily",
-            document_token="doc-daily",
-            url="https://tenant.feishu.cn/wiki/wik-daily",
-        )
-
-    monkeypatch.setattr(workflow, "fetch_all_sources", successful_fetch)
-    monkeypatch.setattr(workflow, "save_run_lark_wiki", successful_wiki_sync)
-    monkeypatch.setattr(workflow, "save_run_lark", failed_lark_sync)
-
-    with pytest.raises(LarkBaseError, match="after local save"):
+    with pytest.raises(LocalDbError, match="after local save"):
         await run_news_workflow(
             settings=settings,
             topics=topics,
@@ -365,8 +198,8 @@ async def test_lark_failure_is_persisted(project_root, monkeypatch):
 
     date = datetime.now(UTC).date().isoformat()
     saved = load_run_json(settings.output_dir, date)
-    assert saved.metadata["lark_base"] == "failed"
-    assert saved.metadata["lark_base_error"] == "offline"
+    assert saved.metadata["localdb"] == "failed"
+    assert saved.metadata["localdb_error"] == "offline"
 
 
 @pytest.mark.asyncio
@@ -552,6 +385,125 @@ async def test_personal_candidates_use_48h_while_public_run_stays_24h(
         if item["url"] == "https://example.org/personal-36h"
     )
     assert older_item["origin"] == "profile"
+
+
+@pytest.mark.asyncio
+async def test_personal_editions_materialize_profile_ranked_headlines(
+    project_root, tmp_path
+):
+    settings = load_project_settings(project_root, require_openai_key=False)
+    topics = load_topics(settings.topics_path)
+    db_path = tmp_path / "personal-headlines.sqlite3"
+    settings.local_web_db_path = db_path
+    settings.personal_daily_limit = 8
+    settings.personal_core_slots = 8
+    settings.personal_explicit_slots = 0
+    settings.personal_explore_slots = 0
+
+    agi_reader = await localdb.create_user(db_path, "headline-agi", token="headline-a")
+    quantum_reader = await localdb.create_user(
+        db_path,
+        "headline-quantum",
+        token="headline-q",
+    )
+    # Feedback count controls cold-start shrinkage; topic weights carry the
+    # opposite learned profiles whose effect should survive workflow wiring.
+    for index in range(20):
+        await localdb.add_feedback(
+            db_path,
+            agi_reader["id"],
+            f"agi-seed-{index}",
+            "like",
+        )
+        await localdb.add_feedback(
+            db_path,
+            quantum_reader["id"],
+            f"quantum-seed-{index}",
+            "like",
+        )
+    for user_id, agi_signal, quantum_signal in (
+        (agi_reader["id"], 1.0, -1.0),
+        (quantum_reader["id"], -1.0, 1.0),
+    ):
+        await localdb.apply_topic_weight(
+            db_path,
+            user_id,
+            "agi",
+            agi_signal,
+            ema_lambda=0.2,
+        )
+        await localdb.apply_topic_weight(
+            db_path,
+            user_id,
+            "quantum",
+            quantum_signal,
+            ema_lambda=0.2,
+        )
+
+    agi_titles = [
+        "Autonomous agents plan laboratory experiments",
+        "Reasoning model discovers a new proof strategy",
+        "Multimodal system improves scientific simulation",
+        "Foundation model predicts molecular interactions",
+    ]
+    quantum_titles = [
+        "Topological qubit survives a longer coherence window",
+        "Photonic processor demonstrates fault tolerant gates",
+        "Quantum simulator maps an unusual material phase",
+        "Cryogenic architecture reduces control noise",
+    ]
+    global_items = [
+        *[
+            CandidateItem(
+                id=f"headline-agi-{index}",
+                title=title,
+                url=f"https://example.org/headline-agi-{index}",
+                source="Example",
+                published_at=datetime(2026, 8, 3, tzinfo=UTC),
+                topic_ids=["agi"],
+                score=ScoreBreakdown(total=0.80 - index / 1000),
+            )
+            for index, title in enumerate(agi_titles)
+        ],
+        *[
+            CandidateItem(
+                id=f"headline-quantum-{index}",
+                title=title,
+                url=f"https://example.org/headline-quantum-{index}",
+                source="Example",
+                published_at=datetime(2026, 8, 3, tzinfo=UTC),
+                topic_ids=["quantum"],
+                score=ScoreBreakdown(total=0.79 - index / 1000),
+            )
+            for index, title in enumerate(quantum_titles)
+        ],
+    ]
+
+    await workflow._run_personal_editions(
+        settings,
+        topics,
+        seen_keys=set(),
+        public_records=[],
+        public_candidates=global_items,
+        global_items=global_items,
+        public_source_urls=set(),
+        since_delta=timedelta(hours=48),
+        report_date_str="2026-08-03",
+        run_ai=False,
+    )
+
+    agi_rows = await localdb.list_user_edition_items(
+        db_path, "2026-08-03", agi_reader["id"]
+    )
+    quantum_rows = await localdb.list_user_edition_items(
+        db_path, "2026-08-03", quantum_reader["id"]
+    )
+
+    assert [row["topic_ids"] for row in agi_rows[:4]] == [["agi"]] * 4
+    assert [row["topic_ids"] for row in quantum_rows[:4]] == [["quantum"]] * 4
+    assert {row["id"] for row in agi_rows} == {item.id for item in global_items}
+    assert {row["id"] for row in quantum_rows} == {item.id for item in global_items}
+    assert all(row["origin"] == "core" for row in [*agi_rows, *quantum_rows])
 
 
 # ---------------------------------------------------------------------------

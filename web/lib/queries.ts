@@ -111,6 +111,7 @@ function mapSummary(d: ApiSignalSummary): ItemSummary {
     dislike_count: d.dislikeCount ?? 0,
     favorite_count: d.favoriteCount ?? 0,
     comment_count: d.commentCount ?? 0,
+    comment_preview: (d.commentPreview ?? []).map(mapComment),
     my_feedback: (d.myFeedback ?? []).filter(isFeedbackSignal),
     is_favorite: Boolean(d.isFavorite),
     personal: Boolean(d.personal),

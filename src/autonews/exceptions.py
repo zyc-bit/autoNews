@@ -13,14 +13,6 @@ class ConfigError(AutoNewsError):
     """Raised when project configuration is invalid."""
 
 
-class LarkBaseError(AutoNewsError):
-    """Raised when mirroring a run into a Lark Base table fails."""
-
-
-class LarkWikiError(AutoNewsError):
-    """Raised when publishing a run into a Lark Wiki document fails."""
-
-
 class PublicationGateError(AutoNewsError):
     """Raised when a run is too incomplete or unhealthy to publish."""
 

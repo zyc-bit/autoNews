@@ -11,13 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TypeVar
 
 from autonews import localdb
-from autonews.exceptions import (
-    AutoNewsError,
-    LarkBaseError,
-    LarkWikiError,
-    LocalDbError,
-    PublicationGateError,
-)
+from autonews.exceptions import LocalDbError, PublicationGateError
 from autonews.enrich import enrich_images
 from autonews.fetchers import (
     FetchResult,
@@ -34,8 +28,6 @@ from autonews.interests import (
     match_interest,
     normalize_interest_payload,
 )
-from autonews.lark_sink import save_run_lark
-from autonews.lark_wiki_sink import save_run_lark_wiki
 from autonews.localdb import save_run_localdb
 from autonews.models import CandidateItem, NewsRun, SourceRecord, stable_hash, utc_now
 from autonews.openai_agents import OpenAINewsOrchestrator
@@ -1017,16 +1009,10 @@ async def run_news_workflow(
     run = write_run_files(run, settings.output_dir)
     await save_run(settings.database_path, run)
 
-    sync_attempted = False
-    sync_errors: list[AutoNewsError] = []
-    stored_document_url = run.metadata.get("lark_wiki_url")
-    document_url = (
-        stored_document_url if isinstance(stored_document_url, str) else None
-    )
+    localdb_error: LocalDbError | None = None
     if not dry_run:
-        # 本地业务库是内网 web 栈的唯一数据底座，默认开启；失败与其他 sink
-        # 一样只记录错误并继续尝试其余 sink，最终汇总为非零退出。
-        sync_attempted = True
+        # 本地业务库是内网 web 栈的唯一数据底座，默认开启。先记录失败状态，
+        # 等最终报告文件写完后再以非零状态退出。
         _progress("写入本地业务库…")
         try:
             await save_run_localdb(settings.local_web_db_path, report_date(run), run)
@@ -1038,8 +1024,8 @@ async def run_news_workflow(
             run.metadata["localdb"] = "failed"
             run.metadata["localdb_error"] = str(exc)
             _progress(f"本地业务库写入失败（本地副本已保存）：{exc}")
-            sync_errors.append(
-                LocalDbError(f"Local web database write failed after local save: {exc}")
+            localdb_error = LocalDbError(
+                f"Local web database write failed after local save: {exc}"
             )
     if (
         not dry_run
@@ -1075,98 +1061,7 @@ async def run_news_workflow(
             run_ai=run_ai,
             on_progress=_progress,
         )
-    if not dry_run and settings.lark_wiki_enabled:
-        sync_attempted = True
-        _progress("发布 Markdown 到飞书知识库…")
-        try:
-            wiki_result = await asyncio.to_thread(
-                save_run_lark_wiki,
-                run,
-                cli_bin=settings.lark_cli_bin,
-                parent_url=settings.lark_wiki_parent_url,
-                identity=settings.lark_identity,
-                project_root=settings.project_root,
-                timeout=settings.lark_timeout,
-            )
-            run.metadata["lark_wiki"] = "synced"
-            run.metadata["lark_wiki_action"] = wiki_result.action
-            run.metadata["lark_wiki_navigation_action"] = (
-                wiki_result.navigation_action
-            )
-            run.metadata["lark_wiki_node_token"] = wiki_result.node_token
-            run.metadata["lark_wiki_document_token"] = wiki_result.document_token
-            run.metadata["lark_wiki_url"] = wiki_result.url
-            document_url = wiki_result.url
-            run.metadata.pop("lark_wiki_error", None)
-            _progress(
-                "飞书知识库发布完成"
-                + ("（新建子文档）" if wiki_result.action == "created" else "（更新子文档）")
-            )
-        except LarkWikiError as exc:
-            logger.warning("Lark Wiki publication failed (local copy saved): %s", exc)
-            run.metadata["lark_wiki"] = "failed"
-            run.metadata["lark_wiki_error"] = str(exc)
-            for key in (
-                "lark_wiki_action",
-                "lark_wiki_navigation_action",
-                "lark_wiki_node_token",
-                "lark_wiki_document_token",
-                "lark_wiki_url",
-            ):
-                run.metadata.pop(key, None)
-            document_url = None
-            _progress(f"飞书知识库发布失败（本地副本已保存）：{exc}")
-            sync_errors.append(
-                LarkWikiError(f"Lark Wiki publication failed after local save: {exc}")
-            )
-
-    if not dry_run and settings.lark_enabled:
-        sync_attempted = True
-        if not document_url:
-            dependency_error = "飞书知识库文档链接不可用，已跳过多维表格同步"
-            run.metadata["lark_base"] = "skipped"
-            run.metadata["lark_base_error"] = dependency_error
-            run.metadata.pop("lark_base_action", None)
-            run.metadata.pop("lark_base_record_id", None)
-            _progress(dependency_error)
-            if not any(isinstance(error, LarkWikiError) for error in sync_errors):
-                sync_errors.append(LarkBaseError(dependency_error))
-        else:
-            _progress("同步到飞书多维表格…")
-            try:
-                result = await asyncio.to_thread(
-                    save_run_lark,
-                    run,
-                    cli_bin=settings.lark_cli_bin,
-                    base_token=settings.lark_base_token,
-                    table_id=settings.lark_table_id,
-                    document_url=document_url,
-                    identity=settings.lark_identity,
-                    project_root=settings.project_root,
-                    topic_names=topic_names,
-                    timezone_name=settings.lark_timezone,
-                    timeout=settings.lark_timeout,
-                )
-                run.metadata["lark_base"] = "synced"
-                run.metadata["lark_base_action"] = result.action
-                run.metadata["lark_base_record_id"] = result.record_id
-                run.metadata.pop("lark_base_error", None)
-                _progress(
-                    "飞书多维表格同步完成"
-                    + ("（新增）" if result.action == "created" else "（更新）")
-                )
-            except LarkBaseError as exc:
-                logger.warning("Lark Base sync failed (local copy saved): %s", exc)
-                run.metadata["lark_base"] = "failed"
-                run.metadata["lark_base_error"] = str(exc)
-                run.metadata.pop("lark_base_action", None)
-                run.metadata.pop("lark_base_record_id", None)
-                _progress(f"飞书多维表格同步失败（本地副本已保存）：{exc}")
-                sync_errors.append(
-                    LarkBaseError(f"Lark Base sync failed after local save: {exc}")
-                )
-
-    if sync_attempted:
+    if not dry_run:
         run = write_run_files(run, settings.output_dir)
         await save_run(settings.database_path, run)
 
@@ -1175,11 +1070,8 @@ async def run_news_workflow(
         # 失败仅记日志不阻断；--no-ai 同样不会外发反馈标题。
         await maybe_update_profiles(settings, settings.local_web_db_path)
 
-    if len(sync_errors) == 1:
-        raise sync_errors[0]
-    if sync_errors:
-        details = "; ".join(str(error) for error in sync_errors)
-        raise AutoNewsError(f"External syncs failed after local save: {details}")
+    if localdb_error is not None:
+        raise localdb_error
     return run
 
 

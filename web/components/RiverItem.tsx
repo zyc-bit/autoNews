@@ -13,6 +13,7 @@ import { useUser } from "@/lib/user";
 import FeedbackButtons from "./FeedbackButtons";
 import RemoteImage, { imageAltForContext, remoteImageFit } from "./RemoteImage";
 import SignalBody from "./SignalBody";
+import CommentPreview from "./CommentPreview";
 
 function StarIcon({ filled }: { filled: boolean }) {
   return (
@@ -174,6 +175,13 @@ export default function RiverItem({
           className="w-[88px] sm:w-[112px]"
         />
       </div>
+
+      {!expanded &&
+        item.comment_count > 0 &&
+        item.comment_preview &&
+        item.comment_preview.length > 0 && (
+          <CommentPreview comments={item.comment_preview} totalCount={item.comment_count} />
+        )}
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         <FeedbackButtons item={item} size="sm" />

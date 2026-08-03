@@ -1019,30 +1019,60 @@ async def test_comment_count_in_signal_payloads(client, settings):
     )
     await _login(client, "贺泽宇")
 
-    # 评论前：列表与详情的 commentCount 均为 0
+    # 评论前：列表与详情的统计为 0，预览为空。
     page = await client.get("/api/signals")
     assert {i["id"]: i["commentCount"] for i in page.json()["items"]} == {
         "p1": 0,
         "p2": 0,
     }
-    assert (await client.get("/api/signals/p1")).json()["commentCount"] == 0
+    assert {i["id"]: i["commentPreview"] for i in page.json()["items"]} == {
+        "p1": [],
+        "p2": [],
+    }
+    detail = (await client.get("/api/signals/p1")).json()
+    assert detail["commentCount"] == 0
+    assert detail["commentPreview"] == []
 
-    top = await client.post("/api/comments", json={"itemId": "p1", "body": "顶层"})
-    await client.post(
-        "/api/comments",
-        json={"itemId": "p1", "body": "回复", "parentId": top.json()["comment"]["id"]},
-    )
+    top = (
+        await client.post("/api/comments", json={"itemId": "p1", "body": "顶层"})
+    ).json()["comment"]
+    await client.post("/api/comments", json={"itemId": "p1", "body": "第二"})
+    reply = (
+        await client.post(
+            "/api/comments",
+            json={"itemId": "p1", "body": "第三（回复）", "parentId": top["id"]},
+        )
+    ).json()["comment"]
+    fourth = (
+        await client.post("/api/comments", json={"itemId": "p1", "body": "第四"})
+    ).json()["comment"]
+    newest = (
+        await client.post("/api/comments", json={"itemId": "p1", "body": "最新"})
+    ).json()["comment"]
+    expected_preview = [reply, fourth, newest]
 
-    # 评论总数含回复（1 顶层 + 1 回复 = 2）
+    # 五条评论只预览最新三条；截取后仍按时间正序，并保留回复链字段。
     page = await client.get("/api/signals")
-    counts = {i["id"]: i["commentCount"] for i in page.json()["items"]}
-    assert counts == {"p1": 2, "p2": 0}
-    assert (await client.get("/api/signals/p1")).json()["commentCount"] == 2
+    items = {item["id"]: item for item in page.json()["items"]}
+    assert {item_id: item["commentCount"] for item_id, item in items.items()} == {
+        "p1": 5,
+        "p2": 0,
+    }
+    assert items["p1"]["commentPreview"] == expected_preview
+    assert items["p2"]["commentPreview"] == []
+    assert items["p1"]["commentPreview"][0]["parentId"] == top["id"]
+    assert items["p1"]["commentPreview"][0]["replyToNickname"] == "贺泽宇"
 
-    # 收藏列表的 summary 同样带 commentCount
+    detail = (await client.get("/api/signals/p1")).json()
+    assert detail["commentCount"] == 5
+    assert detail["commentPreview"] == expected_preview
+    assert len(detail["comments"]) == 5
+
+    # 收藏列表的 summary 同样带 commentCount 和 commentPreview。
     await client.post("/api/favorites", json={"itemId": "p1", "on": True})
     favorites = (await client.get("/api/favorites")).json()["items"]
-    assert [item["commentCount"] for item in favorites] == [2]
+    assert [item["commentCount"] for item in favorites] == [5]
+    assert favorites[0]["commentPreview"] == expected_preview
 
 
 async def test_reply_generates_notification_for_parent_author(

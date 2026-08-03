@@ -27,16 +27,10 @@ export type AdminFileState = {
 /** 日报新鲜度：fresh ≤26h、stale ≤50h、missing 更久、none 表示库里没有任何 run。 */
 export type AdminFreshness = "fresh" | "stale" | "missing" | "none";
 
-/** 一次 run 的落库与外部同步结果。内部标识（node/document token、Base 记录 id）
- *  刻意不下发，只保留状态、动作与可点击的 Wiki 文档链接。 */
+/** 一次 run 的本地业务库落库结果。 */
 export type AdminRunSync = {
   localdb: string | null;
-  larkBase: string | null;
-  larkBaseAction: string | null;
-  larkWiki: string | null;
-  larkWikiAction: string | null;
-  larkWikiUrl: string | null;
-  /** 同步状态是否来自磁盘上的日报 JSON；false 表示该日没有本地报告文件。 */
+  /** 落库状态是否来自磁盘上的日报 JSON；false 表示该日没有本地报告文件。 */
   fromReportJson: boolean;
 };
 
@@ -64,7 +58,7 @@ export type AdminRun = {
   /** 管线各阶段计数（triage_scored / analyzed / deep_dives / reviews_* 等）。 */
   stageStats: Record<string, number>;
   sync: AdminRunSync;
-  /** 按 localdb / larkBase / larkWiki 归类的错误信息。 */
+  /** 按处理环节归类的错误信息，目前包含 localdb 落库错误。 */
   errors: Record<string, string>;
   /** 管线新增但面板尚未建模的 metadata 键名。 */
   extraKeys: string[];
@@ -178,7 +172,6 @@ export type AdminConfig = {
   webExploreSlots: number;
   generalSearchProvider: string;
   envPermissionPolicy: string;
-  larkTimezone: string;
   personal: Record<string, number>;
   configured: Record<string, boolean>;
 };
