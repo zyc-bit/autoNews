@@ -5,8 +5,8 @@ import ThemeToggle from "@/components/ui/ThemeToggle";
 import UserMenu from "@/components/auth/UserMenu";
 
 export const metadata: Metadata = {
-  title: "留言板 · autoNews",
-  description: "autoNews 用户讨论区：发起话题、分享发现并参与回复。",
+  title: "我要发帖 · autoNews",
+  description: "写一篇帖子，分享发现，并参与回复。",
 };
 
 const FOCUS_RING =
@@ -35,14 +35,14 @@ export default function BoardPage() {
             >
               信号长河
             </a>
-            {/* 当前态用 accent 紫，和报头里那个紫色留言板入口对上——
+            {/* 当前态用 accent 紫，和报头里那个紫色发帖入口对上——
                 点过来之后颜色不变，动线才是连着的。 */}
             <a
               href="/board/"
               aria-current="page"
               className={`rounded-chip border border-accent/45 bg-accent/10 px-3 py-1.5 text-xs font-semibold text-accent ${FOCUS_RING}`}
             >
-              留言板
+              我要发帖
             </a>
           </nav>
 
@@ -63,7 +63,7 @@ export default function BoardPage() {
 
       <footer className="relative z-10 mx-auto max-w-6xl px-4 pb-10 text-center text-[11px] text-ink-3">
         <span className="font-data uppercase tracking-[0.18em]">
-          Community board · Friendly, focused, verifiable
+          Posting channel · Friendly, focused, verifiable
         </span>
       </footer>
     </div>

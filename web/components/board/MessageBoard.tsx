@@ -1,6 +1,6 @@
 "use client";
 
-// 全站留言板：主题列表与轻量回复串。列表可公开阅读，发表主题/回复需要登录；
+// 全站发帖：主题列表与轻量回复串。列表可公开阅读，发帖/回复需要登录。
 // 数据访问集中在 lib/api.ts，组件只负责交互状态与展示，便于后端合同演进。
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -333,6 +333,9 @@ export default function MessageBoard() {
   const cursorRef = useRef<string | null>(null);
   const loadingRef = useRef(false);
   const loadingMoreRef = useRef(false);
+  const composeRef = useRef<HTMLElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const guestCtaRef = useRef<HTMLButtonElement>(null);
 
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
@@ -371,7 +374,7 @@ export default function MessageBoard() {
         setNextCursor(cursorRef.current);
       } catch (cause) {
         if (epoch !== loadEpoch.current) return;
-        setLoadError(api.isApiError(cause) ? cause.message : "加载留言板失败，请稍后重试");
+        setLoadError(api.isApiError(cause) ? cause.message : "加载帖子失败，请稍后重试");
       } finally {
         if (epoch === loadEpoch.current) {
           loadingRef.current = false;
@@ -393,6 +396,24 @@ export default function MessageBoard() {
     setReplyTarget(null);
     void load(true);
   }, [load, retry]);
+
+  useEffect(() => {
+    const activateCompose = () => {
+      if (window.location.hash !== "#compose") return;
+      if (authLoading) return;
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      composeRef.current?.scrollIntoView({
+        block: "nearest",
+        behavior: reduceMotion ? "auto" : "smooth",
+      });
+      if (user) titleInputRef.current?.focus();
+      else guestCtaRef.current?.focus();
+    };
+
+    activateCompose();
+    window.addEventListener("hashchange", activateCompose);
+    return () => window.removeEventListener("hashchange", activateCompose);
+  }, [user, authLoading]);
 
   const submitPost = async () => {
     const trimmedBody = body.trim();
@@ -512,14 +533,14 @@ export default function MessageBoard() {
                 <BubbleIcon className="size-5" />
               </span>
               <span className="font-data text-[10px] font-medium uppercase tracking-[0.3em]">
-                Community Board
+                Post
               </span>
             </div>
             <h1 className="mt-4 font-display text-[clamp(2rem,5vw,3.25rem)] font-bold leading-[1.08] tracking-[-0.035em] text-ink">
-              留言板
+              我要发帖
             </h1>
             <p className="mt-3 max-w-xl text-[14px] leading-relaxed text-ink-2 sm:text-[15px]">
-              分享你的发现，追问一条信号，或和同路人聊聊正在发生的事。这里是 autoNews 的开放讨论区。
+              写下你的发现、追问一条信号，或把正在验证的想法发出来。
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-5 sm:pb-1">
@@ -538,7 +559,11 @@ export default function MessageBoard() {
 
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_260px] lg:items-start">
         <div className="min-w-0">
-          <section className="rounded-pop border border-line bg-surface/90 p-4 shadow-card backdrop-blur-sm sm:p-5">
+          <section
+            id="compose"
+            ref={composeRef}
+            className="rounded-pop border border-line bg-surface/90 p-4 shadow-card backdrop-blur-sm sm:p-5"
+          >
             <div className="flex items-start gap-3">
               <UserAvatar
                 userId={user?.id}
@@ -551,9 +576,9 @@ export default function MessageBoard() {
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <div>
                     <p className="font-data text-[10px] uppercase tracking-[0.25em] text-brand/75">
-                      Start a thread
+                      Write a post
                     </p>
-                    <h2 className="mt-1 text-[15px] font-semibold text-ink">发起一条讨论</h2>
+                    <h2 className="mt-1 text-[15px] font-semibold text-ink">写一篇帖子</h2>
                   </div>
                   {!user && !authLoading && (
                     <button
@@ -574,6 +599,7 @@ export default function MessageBoard() {
                     }}
                   >
                     <input
+                      ref={titleInputRef}
                       value={title}
                       onChange={(event) => setTitle(event.target.value)}
                       maxLength={120}
@@ -600,18 +626,19 @@ export default function MessageBoard() {
                           disabled={posting || (!body.trim() && !title.trim())}
                           className={`rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-canvas transition-all duration-[180ms] hover:bg-brand-ink hover:glow-brand disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`}
                         >
-                          {posting ? "发布中…" : "发布讨论"}
+                          {posting ? "发布中…" : "发帖"}
                         </button>
                       </div>
                     </div>
                   </form>
                 ) : (
                   <button
+                    ref={guestCtaRef}
                     type="button"
                     onClick={requestLogin}
                     className={`mt-3 flex min-h-16 w-full items-center justify-between rounded-card border border-dashed border-line-2/80 bg-surface-2/35 px-3.5 text-left text-sm text-ink-3 transition-colors duration-[180ms] hover:border-brand/50 hover:bg-brand-soft/30 hover:text-brand-ink ${FOCUS_RING}`}
                   >
-                    <span>登录后就可以发起一条讨论，和大家交流。</span>
+                    <span>登录后就可以发帖，和大家交流。</span>
                     <span aria-hidden="true" className="text-lg text-brand-ink">→</span>
                   </button>
                 )}
@@ -621,10 +648,10 @@ export default function MessageBoard() {
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="font-data text-[10px] uppercase tracking-[0.26em] text-brand/75">The Lounge</p>
-              <h2 className="mt-1 text-lg font-semibold tracking-[-0.01em] text-ink">大家正在聊</h2>
+              <p className="font-data text-[10px] uppercase tracking-[0.26em] text-brand/75">The Feed</p>
+              <h2 className="mt-1 text-lg font-semibold tracking-[-0.01em] text-ink">大家的帖子</h2>
             </div>
-            <div className="inline-flex rounded-chip border border-line bg-surface-2/70 p-1" role="group" aria-label="留言排序">
+            <div className="inline-flex rounded-chip border border-line bg-surface-2/70 p-1" role="group" aria-label="帖子排序">
               <button
                 type="button"
                 onClick={() => setSort("latest")}
@@ -665,8 +692,8 @@ export default function MessageBoard() {
             ) : posts.length === 0 ? (
               <div className="rounded-pop border border-dashed border-line-2/80 bg-surface/65 px-6 py-14 text-center">
                 <BubbleIcon className="mx-auto size-9 text-ink-3/60" />
-                <p className="mt-4 text-sm font-medium text-ink">还没有讨论</p>
-                <p className="mt-1.5 text-xs text-ink-3">成为第一个发起话题的人吧。</p>
+                <p className="mt-4 text-sm font-medium text-ink">还没有帖子</p>
+                <p className="mt-1.5 text-xs text-ink-3">成为第一个发帖的人吧。</p>
               </div>
             ) : (
               <motion.div
@@ -713,7 +740,7 @@ export default function MessageBoard() {
                 disabled={loadingMore}
                 className={`min-h-9 rounded-chip border border-line-2/80 bg-surface px-5 text-xs font-medium text-ink-2 transition-all duration-[180ms] hover:border-brand/60 hover:text-brand-ink hover:glow-brand disabled:cursor-wait disabled:opacity-60 ${FOCUS_RING}`}
               >
-                {loadingMore ? "接入更多讨论…" : "加载更多"}
+                {loadingMore ? "加载更多帖子…" : "加载更多"}
               </button>
             </div>
           )}
@@ -722,7 +749,7 @@ export default function MessageBoard() {
         <aside className="space-y-3 lg:sticky lg:top-24">
           <section className="rounded-pop border border-line bg-surface/80 p-4 shadow-card backdrop-blur-sm">
             <p className="font-data text-[10px] uppercase tracking-[0.24em] text-accent/75">How it works</p>
-            <h2 className="mt-1.5 text-sm font-semibold text-ink">把好问题留在这里</h2>
+            <h2 className="mt-1.5 text-sm font-semibold text-ink">把好帖子留在这里</h2>
             <ol className="mt-3 space-y-3 text-xs leading-relaxed text-ink-2">
               <li className="flex gap-2.5"><span className="font-data text-brand-ink">01</span><span>从一条新闻、一个研究发现或一个正在验证的想法开始。</span></li>
               <li className="flex gap-2.5"><span className="font-data text-brand-ink">02</span><span>用回复补充证据、提出不同观点，保持讨论清晰。</span></li>
@@ -733,7 +760,7 @@ export default function MessageBoard() {
             <div className="flex items-start gap-2.5">
               <BubbleIcon className="mt-0.5 size-4 shrink-0 text-brand-ink" />
               <p className="text-xs leading-relaxed text-ink-2">
-                讨论区对所有人开放阅读。登录后，你可以发帖并回复其他成员。
+                帖子对所有人开放阅读。登录后，你可以发帖并回复其他成员。
               </p>
             </div>
           </section>
