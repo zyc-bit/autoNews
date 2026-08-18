@@ -23,20 +23,20 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, type Variants } from "framer-motion";
-import * as adminApi from "@/lib/adminApi";
+import * as adminApi from "@/lib/admin/adminApi";
 import type {
   AdminOverview,
   AdminRegistrationRequest,
   AdminUserDetail,
   AdminUserSummary,
-} from "@/lib/adminApi";
+} from "@/lib/admin/adminApi";
 import { isApiError } from "@/lib/api";
-import { buildAlerts, countBySeverity } from "@/lib/adminAlerts";
-import { ADMIN_TABS, tabFromHash, type AdminTab } from "@/lib/adminTabs";
-import { formatDateTime } from "@/lib/format";
-import AmbientBackground from "@/components/AmbientBackground";
-import DataError from "@/components/DataError";
-import ThemeToggle from "@/components/ThemeToggle";
+import { buildAlerts, countBySeverity } from "@/lib/admin/adminAlerts";
+import { ADMIN_TABS, tabFromHash, type AdminTab } from "@/lib/admin/adminTabs";
+import { formatDateTime } from "@/lib/shared/format";
+import AmbientBackground from "@/components/ui/AmbientBackground";
+import DataError from "@/components/ui/DataError";
+import ThemeToggle from "@/components/ui/ThemeToggle";
 import AlertRail from "@/components/admin/AlertRail";
 import ConfigTab from "@/components/admin/ConfigTab";
 import LiveRail from "@/components/admin/LiveRail";

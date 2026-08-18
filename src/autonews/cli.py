@@ -10,18 +10,18 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from autonews import localdb
-from autonews.exceptions import AutoNewsError
-from autonews.settings import load_project_settings
-from autonews.sources import load_sources, validate_sources_config, validate_sources_live
-from autonews.storage import (
+from autonews.db import localdb
+from autonews.core.exceptions import AutoNewsError
+from autonews.core.settings import load_project_settings
+from autonews.pipeline.sources import load_sources, validate_sources_config, validate_sources_live
+from autonews.pipeline.storage import (
     cleanup_expired_report_files,
     cleanup_expired_storage,
     load_item_last_seen_dates,
     validate_report_cleanup_root,
 )
-from autonews.topics import load_topics
-from autonews.workflow import rerender_report_for_date, run_news_workflow
+from autonews.pipeline.topics import load_topics
+from autonews.pipeline.workflow import rerender_report_for_date, run_news_workflow
 
 app = typer.Typer(help="Build academic-first frontier news briefs.")
 sources_app = typer.Typer(help="Validate and inspect source configuration.")

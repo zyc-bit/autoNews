@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
-import AmbientBackground from "@/components/AmbientBackground";
-import MessageBoard from "@/components/MessageBoard";
-import ThemeToggle from "@/components/ThemeToggle";
-import UserMenu from "@/components/UserMenu";
+import AmbientBackground from "@/components/ui/AmbientBackground";
+import MessageBoard from "@/components/board/MessageBoard";
+import ThemeToggle from "@/components/ui/ThemeToggle";
+import UserMenu from "@/components/auth/UserMenu";
 
 export const metadata: Metadata = {
   title: "留言板 · autoNews",

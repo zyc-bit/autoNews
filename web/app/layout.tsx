@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
-import { UserProvider } from "@/lib/user";
-import AskAssistant from "@/components/AskAssistant";
-import MotionProvider from "@/components/MotionProvider";
-import PageViewTracker from "@/components/PageViewTracker";
+import { UserProvider } from "@/lib/auth/user";
+import AskAssistant from "@/components/ui/AskAssistant";
+import MotionProvider from "@/components/ui/MotionProvider";
+import PageViewTracker from "@/components/ui/PageViewTracker";
 import "./globals.css";
 
 export const metadata: Metadata = {

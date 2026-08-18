@@ -7,8 +7,8 @@
 //   * 失败频次是「这个源抓不抓得到」——来自 runs 的 sources_failed，与内容质量无关；
 //   * 一个源可以口碑很好但天天抓失败，反之亦然，所以两张表不合并。
 
-import type { AdminRun, AdminSourceHealth } from "@/lib/adminApi";
-import { failedSourceTally, wilsonBuckets } from "@/lib/adminMetrics";
+import type { AdminRun, AdminSourceHealth } from "@/lib/admin/adminApi";
+import { failedSourceTally, wilsonBuckets } from "@/lib/admin/adminMetrics";
 import {
   BucketBars,
   Meter,

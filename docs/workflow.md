@@ -18,7 +18,7 @@
 
 ## ① 端到端主流程
 
-`run_news_workflow`(`src/autonews/workflow.py:96`)编排全程。三条路径:**默认(完整 AI)**、**`--no-ai`(确定性打分)**、**`--dry-run`(样例数据)**。
+`run_news_workflow`(`src/autonews/pipeline/workflow.py:96`)编排全程。三条路径:**默认(完整 AI)**、**`--no-ai`(确定性打分)**、**`--dry-run`(样例数据)**。
 
 ```mermaid
 %%{init: {'theme':'default'}}%%
@@ -64,7 +64,7 @@ flowchart TD
 
 ## ② 六阶段多智能体管线
 
-`OpenAINewsOrchestrator.run_pipeline`(`src/autonews/openai_agents.py:433`)。每阶段并发 + 超时 + 单点失败回退(`_run_structured`,`openai_agents.py:178`);`CandidateItem` 作为贯穿对象被各阶段**逐步富集**(写回 `title_zh` / `key_points` / `body_zh` 等)。
+`OpenAINewsOrchestrator.run_pipeline`(`src/autonews/agents/openai_agents.py:433`)。每阶段并发 + 超时 + 单点失败回退(`_run_structured`,`openai_agents.py:178`);`CandidateItem` 作为贯穿对象被各阶段**逐步富集**(写回 `title_zh` / `key_points` / `body_zh` 等)。
 
 ```mermaid
 %%{init: {'theme':'default'}}%%
@@ -119,7 +119,7 @@ flowchart TD
 
 ## ③ 信源抓取拓扑
 
-`fetch_all_sources`(`src/autonews/fetchers.py:534`),信号量并发上限 10;OpenAlex / Semantic Scholar 限流严格,用 `strict_lock` **串行 + 1.1s 礼貌间隔**避免 429。
+`fetch_all_sources`(`src/autonews/pipeline/fetchers.py:534`),信号量并发上限 10;OpenAlex / Semantic Scholar 限流严格,用 `strict_lock` **串行 + 1.1s 礼貌间隔**避免 429。
 
 ```mermaid
 %%{init: {'theme':'default'}}%%

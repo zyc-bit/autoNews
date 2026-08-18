@@ -8,11 +8,11 @@
 // 告警的判定逻辑全在 lib/adminAlerts.ts，这里只负责呈现。
 
 import { motion, useReducedMotion } from "framer-motion";
-import type { AdminAlert, AlertSeverity } from "@/lib/adminAlerts";
-import type { AdminOverview } from "@/lib/adminApi";
-import type { AdminTab } from "@/lib/adminTabs";
-import { editionCompleteness, joinCapped, sourceRatio } from "@/lib/adminMetrics";
-import { formatDateTime, relativeTime } from "@/lib/format";
+import type { AdminAlert, AlertSeverity } from "@/lib/admin/adminAlerts";
+import type { AdminOverview } from "@/lib/admin/adminApi";
+import type { AdminTab } from "@/lib/admin/adminTabs";
+import { editionCompleteness, joinCapped, sourceRatio } from "@/lib/admin/adminMetrics";
+import { formatDateTime, relativeTime } from "@/lib/shared/format";
 import {
   Dial,
   RailCard,

@@ -5,8 +5,8 @@
 // 确认的新内容发出去；任何编辑都会退出确认态，要求重新预览。
 
 import { useState, type FormEvent } from "react";
-import { broadcastAdminMessage } from "@/lib/adminApi";
-import { formatDateTime } from "@/lib/format";
+import { broadcastAdminMessage } from "@/lib/admin/adminApi";
+import { formatDateTime } from "@/lib/shared/format";
 import { Panel, SectionTitle } from "./Primitives";
 
 const TITLE_MAX_LENGTH = 100;

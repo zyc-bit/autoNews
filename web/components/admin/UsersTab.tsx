@@ -12,16 +12,16 @@ import type {
   AdminPendingRequest,
   AdminRegistrationRequest,
   AdminUserSummary,
-} from "@/lib/adminApi";
+} from "@/lib/admin/adminApi";
 import {
   activeUsersWithin,
   activityBuckets,
   newUsersWithin,
   profileCoverage,
   subscriptionBuckets,
-} from "@/lib/adminMetrics";
-import { formatDateTime, relativeTime } from "@/lib/format";
-import UserAvatar from "@/components/UserAvatar";
+} from "@/lib/admin/adminMetrics";
+import { formatDateTime, relativeTime } from "@/lib/shared/format";
+import UserAvatar from "@/components/auth/UserAvatar";
 import {
   BucketBars,
   compactNumber,

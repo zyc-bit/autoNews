@@ -10,14 +10,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { motion, useReducedMotion, type Variants } from "framer-motion";
 import * as api from "@/lib/api";
-import { AvatarImageError, normalizeAvatarFile } from "@/lib/avatarImage";
-import { relativeTime } from "@/lib/format";
-import { getTopicLabel } from "@/lib/topics";
-import { useUser } from "@/lib/user";
-import DataError from "@/components/DataError";
-import UserAvatar from "@/components/UserAvatar";
-import ThemeToggle from "@/components/ThemeToggle";
-import AmbientBackground from "@/components/AmbientBackground";
+import { AvatarImageError, normalizeAvatarFile } from "@/lib/auth/avatarImage";
+import { relativeTime } from "@/lib/shared/format";
+import { getTopicLabel } from "@/lib/brief/topics";
+import { useUser } from "@/lib/auth/user";
+import DataError from "@/components/ui/DataError";
+import UserAvatar from "@/components/auth/UserAvatar";
+import ThemeToggle from "@/components/ui/ThemeToggle";
+import AmbientBackground from "@/components/ui/AmbientBackground";
 
 /** 入场编排：整体交错淡入上移，缓动与设计令牌 --ease-emphasized 一致。 */
 const container: Variants = {

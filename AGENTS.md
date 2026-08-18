@@ -12,9 +12,9 @@ Academic-first daily brief: a Python pipeline plus an intranet web app. Backend 
 
 ## Layout
 
-- `src/autonews/` — Python package (CLI, fetchers, agent pipeline, FastAPI, SQLite).
-- `tests/` — pytest. `pythonpath` is `src`; asyncio mode is auto.
-- `web/` — Next.js static frontend. Build output is `web/out`.
+- `src/autonews/` — Python package. `cli.py` stays at the root; FastAPI lives in `web/`, shared utilities in `core/`, SQLite in `db/`, agent SDK wrappers in `agents/`, and fetch/score/render in `pipeline/`. `webapi.py` is a thin shim for `uvicorn autonews.webapi:app`.
+- `tests/` — pytest, nested to match those modules. `conftest.py` stays at `tests/`. `pythonpath` is `src`; asyncio mode is auto.
+- `web/` — Next.js static frontend (`lib/api.ts` stays the browser access layer; other helpers live under `lib/{admin,auth,brief,shared}` and UI under `components/{admin,auth,board,brief,ui}`). Build output is `web/out`.
 - `config/sources.yaml`, `config/topics.yaml` — public sources and topic taxonomy.
 - `reports/` — generated daily artifacts. Do not hand-edit production reports unless asked.
 - `.runtime/` — local SQLite, PIDs, and web logs. Not source.

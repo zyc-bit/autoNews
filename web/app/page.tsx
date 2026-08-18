@@ -7,7 +7,7 @@
 // 侧栏与详情栏都已删除，导航能力收进 ⌘K 命令面板 + 长河顶部的一行状态条。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BriefRun, ItemSummary } from "@/lib/types";
+import type { BriefRun, ItemSummary } from "@/lib/brief/types";
 import {
   DataQueryError,
   getBriefPicks,
@@ -16,22 +16,22 @@ import {
   normalizeQueryError,
   queryErrorMessage,
   type SignalSort,
-} from "@/lib/queries";
-import { getTopicLabel, TOPICS } from "@/lib/topics";
-import { useLocalIdSet } from "@/lib/useLocalIdSet";
-import { useSignalDetails } from "@/lib/useSignalDetails";
-import { categoryOf, countCategories, type CategoryCount } from "@/lib/category";
-import { useSignalRiver } from "@/lib/useSignalRiver";
-import { useUser } from "@/lib/user";
-import AmbientBackground from "@/components/AmbientBackground";
-import Broadsheet from "@/components/Broadsheet";
-import CategoryRail from "@/components/CategoryRail";
-import CommandPalette, { type RiverView } from "@/components/CommandPalette";
-import EmptyState from "@/components/EmptyState";
-import Masthead from "@/components/Masthead";
-import River from "@/components/River";
-import RiverItem from "@/components/RiverItem";
-import SourceRequestDialog from "@/components/SourceRequestDialog";
+} from "@/lib/brief/queries";
+import { getTopicLabel, TOPICS } from "@/lib/brief/topics";
+import { useLocalIdSet } from "@/lib/shared/useLocalIdSet";
+import { useSignalDetails } from "@/lib/brief/useSignalDetails";
+import { categoryOf, countCategories, type CategoryCount } from "@/lib/brief/category";
+import { useSignalRiver } from "@/lib/brief/useSignalRiver";
+import { useUser } from "@/lib/auth/user";
+import AmbientBackground from "@/components/ui/AmbientBackground";
+import Broadsheet from "@/components/brief/Broadsheet";
+import CategoryRail from "@/components/brief/CategoryRail";
+import CommandPalette, { type RiverView } from "@/components/brief/CommandPalette";
+import EmptyState from "@/components/ui/EmptyState";
+import Masthead from "@/components/brief/Masthead";
+import River from "@/components/brief/River";
+import RiverItem from "@/components/brief/RiverItem";
+import SourceRequestDialog from "@/components/brief/SourceRequestDialog";
 
 /** 头条轮播的条数：多到值得轮播，又不至于把太多今日条目从长河里藏走。 */
 const LEAD_COUNT = 4;

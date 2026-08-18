@@ -8,8 +8,8 @@
 // 图表约定见 Primitives.tsx 顶部：小图组各格独立纵轴、共用品牌单色，
 // 量级差一到两个数量级的指标绝不共用双轴。
 
-import type { AdminOverview, AdminUserSummary } from "@/lib/adminApi";
-import type { AdminTab } from "@/lib/adminTabs";
+import type { AdminOverview, AdminUserSummary } from "@/lib/admin/adminApi";
+import type { AdminTab } from "@/lib/admin/adminTabs";
 import {
   activeUsersWithin,
   activitySeries,
@@ -23,7 +23,7 @@ import {
   runSeries,
   selectionRate,
   sourceRatio,
-} from "@/lib/adminMetrics";
+} from "@/lib/admin/adminMetrics";
 import {
   compactNumber,
   DateAxis,

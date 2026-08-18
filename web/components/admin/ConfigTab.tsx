@@ -6,8 +6,8 @@
 // 的布尔值，任何 key/token/URL/密码的值都不会出现在这里。所以这一栏可以放心
 // 摊开展示，不需要像旧版那样默认折叠。
 
-import type { AdminConfig, AdminSite } from "@/lib/adminApi";
-import { formatDateTime, relativeTime } from "@/lib/format";
+import type { AdminConfig, AdminSite } from "@/lib/admin/adminApi";
+import { formatDateTime, relativeTime } from "@/lib/shared/format";
 import {
   Panel,
   SectionTitle,

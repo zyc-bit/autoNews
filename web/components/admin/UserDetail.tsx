@@ -5,10 +5,10 @@
 
 import { useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
-import type { AdminUserDetail } from "@/lib/adminApi";
-import { formatDateTime, relativeTime } from "@/lib/format";
-import { getTopicLabel } from "@/lib/topics";
-import UserAvatar from "@/components/UserAvatar";
+import type { AdminUserDetail } from "@/lib/admin/adminApi";
+import { formatDateTime, relativeTime } from "@/lib/shared/format";
+import { getTopicLabel } from "@/lib/brief/topics";
+import UserAvatar from "@/components/auth/UserAvatar";
 import {
   DivergingBar,
   Legend,

@@ -13,8 +13,8 @@ import type {
   AdminComment,
   AdminPendingRequest,
   AdminUserSummary,
-} from "@/lib/adminApi";
-import { relativeTime } from "@/lib/format";
+} from "@/lib/admin/adminApi";
+import { relativeTime } from "@/lib/shared/format";
 import { Meter, RailCard, RailTitle } from "./Primitives";
 
 const FOCUS_RING =

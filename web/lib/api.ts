@@ -23,7 +23,7 @@ export function isApiError(error: unknown, status?: number): error is ApiError {
   return error instanceof ApiError && (status === undefined || error.status === status);
 }
 
-/** 内部请求原语。导出仅供同层的 adminApi.ts 复用（共享 ApiError 与同源凭据语义）。 */
+/** 内部请求原语。导出仅供 admin/adminApi.ts 复用（共享 ApiError 与同源凭据语义）。 */
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
   try {

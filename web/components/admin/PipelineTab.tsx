@@ -10,7 +10,7 @@
 // 里专属于「阈值」，网格线一律实线。
 
 import { useState, type ReactNode } from "react";
-import type { AdminRun } from "@/lib/adminApi";
+import type { AdminRun } from "@/lib/admin/adminApi";
 import {
   arxivOverTarget,
   ascending,
@@ -18,7 +18,7 @@ import {
   providerTally,
   sourceRatio,
   stageValue,
-} from "@/lib/adminMetrics";
+} from "@/lib/admin/adminMetrics";
 import {
   BucketBars,
   compactNumber,
