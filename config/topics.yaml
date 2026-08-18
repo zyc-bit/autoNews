@@ -52,7 +52,6 @@ topics:
       - planning
       - alignment
       - scalable oversight
-      - world model
       - multimodal agent
       - reinforcement learning
     keywords_zh:
@@ -62,7 +61,6 @@ topics:
       - 推理模型
       - 大模型
       - 多模态
-      - 世界模型
       - 对齐
       - 强化学习
       - 工具调用
@@ -351,3 +349,53 @@ topics:
       wechat: 0.95
       rss: 0.90
     min_score: 0.50
+  - id: world_model
+    name: World Models
+    name_zh: 世界模型
+    description: Learned models of environment dynamics used for prediction, planning, and simulated interaction (video/generative/latent/action-conditioned world models; JEPA-style predictive representations).
+    keywords:
+      - world model
+      - world models
+      - video world model
+      - generative world model
+      - learned world model
+      - latent world model
+      - action-conditioned world model
+      - world simulator
+      - JEPA
+      - V-JEPA
+      - I-JEPA
+      - DreamerV3
+      - Dreamer-V3
+      - neural world model
+      - predictive world model
+      - spatial world model
+    keywords_zh:
+      - 世界模型
+      - 视频世界模型
+      - 生成式世界模型
+      - 潜空间世界模型
+      - 动作条件世界模型
+      - 世界模拟器
+      - 联合嵌入预测架构
+    negative_keywords:
+      - Earth system model
+      - Earth system models
+      - climate model
+      - CMIP
+      - CMIP6
+      - CMIP7
+      - enterprise service management
+      - tutorial
+      - course
+      - beginner guide
+      - marketing
+      - stock price
+    source_weights:
+      arxiv: 1.15
+      openalex: 1.05
+      semantic_scholar: 1.05
+      hf_papers: 1.10
+      wechat: 0.95
+      rss: 0.90
+    min_score: 0.48

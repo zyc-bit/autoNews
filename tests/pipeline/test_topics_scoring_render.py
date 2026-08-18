@@ -32,6 +32,7 @@ def test_production_topic_catalog_matches_web():
         "ai_hpc_convergence",
         "frontier_labs",
         "quantum_computing",
+        "world_model",
     ]
 
     web_source = (repository_root / "web" / "lib" / "brief" / "topics.ts").read_text(encoding="utf-8")
@@ -153,6 +154,84 @@ def test_production_ai_hpc_query_and_scoring():
     assert "ai_hpc_convergence" in selected_by_url["https://example.org/ai-hpc-zh"].topic_ids
     assert "https://example.org/generic-ai-hardware" not in selected_by_url
     assert "https://example.org/pure-hpc" not in selected_by_url
+
+
+def test_production_world_model_query_and_scoring():
+    repository_root = Path(__file__).resolve().parents[2]
+    topics = load_topics(repository_root / "config" / "topics.yaml")
+    world_model = topics.by_id()["world_model"]
+    query = build_topic_query(world_model)
+
+    assert query == (
+        '"world model" OR "world models" OR "video world model" OR '
+        '"generative world model" OR "learned world model" OR '
+        '"latent world model" OR "action-conditioned world model" OR '
+        '"world simulator"'
+    )
+    assert "世界模型" not in query
+    assert "JEPA" not in query
+
+    records = [
+        SourceRecord(
+            id="wm-en",
+            title="A video world model learns environment dynamics",
+            summary=(
+                "The generative world model predicts latent world model rollouts "
+                "for simulated interaction."
+            ),
+            url="https://example.org/wm-en",
+            source="Example",
+            source_type="arxiv",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="wm-zh",
+            title="视频世界模型用于环境动态预测",
+            summary="该生成式世界模型在潜空间世界模型中进行模拟交互。",
+            url="https://example.org/wm-zh",
+            source="Example",
+            source_type="rss",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="esm-cmip",
+            title="New Earth system model joins CMIP climate projections",
+            summary=(
+                "The coupled climate model links atmosphere-ocean processes with a carbon cycle model."
+            ),
+            url="https://example.org/esm-cmip",
+            source="Example",
+            source_type="arxiv",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="generic-agi",
+            title="Autonomous agent improves tool use and reasoning",
+            summary="An agentic reasoning model demonstrates scalable oversight.",
+            url="https://example.org/generic-agi",
+            source="Example",
+            source_type="arxiv",
+            published_at=utc_now(),
+        ),
+        SourceRecord(
+            id="wm-agent",
+            title="Autonomous agent uses a video world model",
+            summary="The agentic system uses a learned world model for simulated interaction.",
+            url="https://example.org/wm-agent",
+            source="Example",
+            source_type="arxiv",
+            published_at=utc_now(),
+        ),
+    ]
+
+    selected = score_and_dedupe(records, topics.topics, set(), limit=10)
+    selected_by_url = {item.url: item for item in selected}
+
+    assert "world_model" in selected_by_url["https://example.org/wm-en"].topic_ids
+    assert "world_model" in selected_by_url["https://example.org/wm-zh"].topic_ids
+    assert "world_model" not in selected_by_url["https://example.org/esm-cmip"].topic_ids
+    assert "world_model" not in selected_by_url["https://example.org/generic-agi"].topic_ids
+    assert "world_model" in selected_by_url["https://example.org/wm-agent"].topic_ids
 
 
 def test_ai_hpc_and_esm_can_form_a_cross_topic_signal():

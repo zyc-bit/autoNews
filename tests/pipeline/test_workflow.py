@@ -50,6 +50,7 @@ async def test_dry_run_workflow_writes_report_without_key(project_root):
     assert run.items
     assert any("earth_system_model" in item.topic_ids for item in run.items)
     assert any("ai_hpc_convergence" in item.topic_ids for item in run.items)
+    assert any("world_model" in item.topic_ids for item in run.items)
     assert "dry-run 样例" in run.markdown
     assert settings.database_path.exists()
     assert load_run_json(settings.output_dir, run.generated_at.date().isoformat()).id == run.id

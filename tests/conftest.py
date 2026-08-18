@@ -42,6 +42,12 @@ topics:
     negative_keywords: ["consumer GPU"]
     source_weights: {arxiv: 1.1, rss: 0.95}
     min_score: 0.4
+  - id: world_model
+    name: World Models
+    keywords: ["world model", "video world model"]
+    keywords_zh: ["世界模型"]
+    negative_keywords: ["Earth system model", "CMIP"]
+    min_score: 0.4
 """,
         encoding="utf-8",
     )

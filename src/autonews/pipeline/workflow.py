@@ -103,6 +103,14 @@ def sample_records(now: datetime | None = None) -> list[SourceRecord]:
             "2606.00004",
             ["E. Systems Researcher"],
         ),
+        (
+            "Video world model learns action-conditioned environment dynamics",
+            "A learned video world model predicts latent environment dynamics for simulated interaction.",
+            "https://example.org/world-model",
+            "arxiv",
+            "2606.00005",
+            ["F. Simulator"],
+        ),
     ]
     records = []
     for title, summary, url, source_type, arxiv_id, authors in rows:

@@ -7,6 +7,7 @@ export const TOPICS = [
   { id: "ai_hpc_convergence", label: "AI 与 HPC 融合" },
   { id: "frontier_labs", label: "前沿实验室与产业" },
   { id: "quantum_computing", label: "量子计算" },
+  { id: "world_model", label: "世界模型" },
 ] as const;
 
 export type TopicId = (typeof TOPICS)[number]["id"];
