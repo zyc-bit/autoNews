@@ -44,7 +44,7 @@ type BriefPicksState = {
 };
 
 export default function Home() {
-  const { user, authLoading, requestLogin, favorites, trackClick } = useUser();
+  const { user, authLoading, requestLogin, favorites, trackClick, trackExpand } = useUser();
 
   const [brief, setBrief] = useState<BriefRun | null>(null);
   const [briefLoading, setBriefLoading] = useState(true);
@@ -65,6 +65,8 @@ export default function Home() {
   const [sortMode, setSortMode] = useState<SignalSort>("personal");
   // 展开态是全首页互斥的：头条、长河和定位条目共用这一个单选集合。
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  // 与 state 同步更新，供连续点击即时判断状态迁移；避免在 React state updater 里执行上报副作用。
+  const expandedIdRef = useRef<string | null>(null);
   // 通知/命令面板可能指向当前长河窗口之外的条目，单独钉在长河顶部展示。
   const [focusId, setFocusId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -211,25 +213,29 @@ export default function Home() {
 
   const expand = useCallback(
     (id: string) => {
-      setExpandedIds((prev) => {
-        if (prev.size === 1 && prev.has(id)) return prev;
-        return new Set([id]);
-      });
+      if (expandedIdRef.current !== id) {
+        expandedIdRef.current = id;
+        setExpandedIds(new Set([id]));
+        trackExpand(id);
+      }
       details.load(id);
       markRead(id);
     },
-    [details, markRead],
+    [details, markRead, trackExpand],
   );
 
   const toggleExpanded = useCallback(
     (id: string) => {
-      setExpandedIds((prev) => (prev.has(id) ? new Set() : new Set([id])));
+      const expanding = expandedIdRef.current !== id;
+      expandedIdRef.current = expanding ? id : null;
+      setExpandedIds(expanding ? new Set([id]) : new Set());
+      if (expanding) trackExpand(id);
       // 收起时重复调用是无害的（详情层会按缓存/请求中状态去重），同时让快速连续点击
-      // 也完全由函数式状态更新决定，不依赖上一帧闭包里的 expandedIds。
+      // 也由同步 ref 决定，不依赖上一帧闭包里的 expandedIds。
       details.load(id);
       markRead(id);
     },
-    [details, markRead],
+    [details, markRead, trackExpand],
   );
 
   /** 从导读要点、通知、命令面板打开一条信号：展开它（RiverItem 展开时会自己滚过去）。 */

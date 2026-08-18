@@ -40,11 +40,19 @@ const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand";
 
 /** 用户表排序维度。 */
-type SortKey = "id" | "active" | "feedback" | "subscriptions";
+type SortKey =
+  | "id"
+  | "visited"
+  | "pageViews"
+  | "active"
+  | "feedback"
+  | "subscriptions";
 
 const SORTS: { key: SortKey; label: string }[] = [
   { key: "id", label: "注册顺序" },
-  { key: "active", label: "最近活跃" },
+  { key: "visited", label: "最近访问" },
+  { key: "pageViews", label: "访问 PV" },
+  { key: "active", label: "最近互动" },
   { key: "feedback", label: "反馈量" },
   { key: "subscriptions", label: "订阅量" },
 ];
@@ -59,7 +67,12 @@ const REGISTRATION_STATUS = {
 
 function sortUsers(users: AdminUserSummary[], key: SortKey): AdminUserSummary[] {
   const sorted = [...users];
-  if (key === "active") {
+  if (key === "visited") {
+    // 从未访问的排在最后。
+    sorted.sort((a, b) => (b.lastVisitedAt ?? "").localeCompare(a.lastVisitedAt ?? ""));
+  } else if (key === "pageViews") {
+    sorted.sort((a, b) => b.pageViewCount30d - a.pageViewCount30d);
+  } else if (key === "active") {
     // 从未活跃的排在最后，而不是被当成「最久未活跃」排到最前。
     sorted.sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? ""));
   } else if (key === "feedback") {
@@ -109,6 +122,10 @@ export default function UsersTab({
   const coverage = profileCoverage(users);
   const active7d = activeUsersWithin(users, 24 * 7);
   const active24h = activeUsersWithin(users, 24);
+  const visitors30d = users.filter((user) => user.pageViewCount30d > 0).length;
+  const pageViews30d = users.reduce((sum, user) => sum + user.pageViewCount30d, 0);
+  const sessions30d = users.reduce((sum, user) => sum + user.sessionCount30d, 0);
+  const visitDays30d = users.reduce((sum, user) => sum + user.visitActiveDays30d, 0);
   const confirmingReject = registrationRequests.find(
     (request) => request.id === confirmingRejectId,
   );
@@ -284,12 +301,36 @@ export default function UsersTab({
         </div>
       </Panel>
 
-      {/* 分布 */}
-      <div className="grid gap-4 xl:grid-cols-3">
+      {/* 访问与互动分开：前者是 page view，后者是点赞/展开/收藏等内容行为。 */}
+      <div className="grid gap-4 xl:grid-cols-4">
+        <Panel>
+          <SectionTitle
+            kicker="Visits · 30 Days"
+            title="注册用户访问"
+            aside={
+              <span className="font-data text-[11px] text-ink-3">
+                {visitors30d} / {users.length} 位访问过
+              </span>
+            }
+          />
+          <div className="mt-4 grid grid-cols-2 gap-2.5">
+            <StatTile label="页面 PV" value={compactNumber(pageViews30d)} tone="brand" />
+            <StatTile label="会话" value={compactNumber(sessions30d)} />
+            <StatTile label="访问用户" value={String(visitors30d)} />
+            <StatTile
+              label="人均访问天"
+              value={visitors30d > 0 ? (visitDays30d / visitors30d).toFixed(1) : "—"}
+            />
+          </div>
+          <p className="mt-3 text-[11px] leading-relaxed text-ink-3">
+            这里只含可下钻到账号的注册访客；匿名 UV 见概览。
+          </p>
+        </Panel>
+
         <Panel>
           <SectionTitle
             kicker="Recency"
-            title="活跃度分布"
+            title="互动活跃度分布"
             aside={
               <span className="font-data text-[11px] text-ink-3">
                 共 {users.length} 位
@@ -310,9 +351,9 @@ export default function UsersTab({
             emptyText="还没有用户注册。"
           />
           <div className="mt-4 grid grid-cols-2 gap-2.5">
-            <StatTile label="24 小时活跃" value={String(active24h)} tone="brand" />
+            <StatTile label="24 小时互动" value={String(active24h)} tone="brand" />
             <StatTile
-              label="7 天活跃"
+              label="7 天互动"
               value={String(active7d)}
               hint={
                 users.length > 0
@@ -436,9 +477,16 @@ export default function UsersTab({
           <thead>
             <tr>
               <Th>昵称</Th>
+              <Th numeric>访问 PV · 30天</Th>
+              <Th numeric>会话 · 30天</Th>
+              <Th numeric>访问日 · 30天</Th>
+              <Th>常访页面</Th>
+              <Th>最后访问</Th>
               <Th numeric>赞</Th>
               <Th numeric>踩</Th>
-              <Th numeric>点击</Th>
+              <Th numeric>原文去重</Th>
+              <Th numeric>原文打开 · 30天</Th>
+              <Th numeric>展开 · 30天</Th>
               <Th numeric>收藏</Th>
               <Th numeric>评论</Th>
               <Th numeric>源</Th>
@@ -446,7 +494,7 @@ export default function UsersTab({
               <Th numeric>主题</Th>
               <Th>个人版</Th>
               <Th>注册</Th>
-              <Th>最后活跃</Th>
+              <Th>最后互动</Th>
               <Th />
             </tr>
           </thead>
@@ -494,9 +542,31 @@ export default function UsersTab({
                     ) : null}
                   </span>
                 </Td>
+                <Td numeric>{user.pageViewCount30d || "—"}</Td>
+                <Td numeric>{user.sessionCount30d || "—"}</Td>
+                <Td numeric>{user.visitActiveDays30d || "—"}</Td>
+                <Td>
+                  {user.topPaths30d[0] ? (
+                    <span
+                      className="block max-w-[150px] truncate font-data text-[11px] text-ink-3"
+                      title={`${user.topPaths30d[0].path} · ${user.topPaths30d[0].pageViews} PV`}
+                    >
+                      {user.topPaths30d[0].path}
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-ink-3">—</span>
+                  )}
+                </Td>
+                <Td>
+                  <span className="whitespace-nowrap text-[11px] text-ink-3">
+                    {user.lastVisitedAt ? relativeTime(user.lastVisitedAt) : "从未"}
+                  </span>
+                </Td>
                 <Td numeric>{user.likeCount || "—"}</Td>
                 <Td numeric>{user.dislikeCount || "—"}</Td>
                 <Td numeric>{user.clickCount || "—"}</Td>
+                <Td numeric>{user.originalOpenCount30d || "—"}</Td>
+                <Td numeric>{user.expandCount30d || "—"}</Td>
                 <Td numeric>{user.favoriteCount || "—"}</Td>
                 <Td numeric>{user.commentCount || "—"}</Td>
                 <Td numeric>{user.sourceCount || "—"}</Td>

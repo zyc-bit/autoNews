@@ -205,15 +205,14 @@ async def _generate_profile_text(
         max_retries=0,
     )
     try:
-        response = await client.chat.completions.create(
+        response = await client.responses.create(
             model=openai_env["OPENAI_MODEL"],
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=PROFILE_LLM_MAX_TOKENS,
+            input=prompt,
+            max_output_tokens=PROFILE_LLM_MAX_TOKENS,
         )
     finally:
         await client.close()
-    content = response.choices[0].message.content if response.choices else None
-    text = (content or "").strip()
+    text = (response.output_text or "").strip()
     return text or None
 
 

@@ -356,5 +356,5 @@ async def test_run_agent_injects_project_credentials_without_global_env(project_
     assert captured["provider"] == {
         "api_key": "project-key",
         "base_url": "https://gateway.example/v1",
-        "use_responses": False,
+        "use_responses": True,
     }

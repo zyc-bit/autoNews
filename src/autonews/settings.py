@@ -104,6 +104,9 @@ class AppSettings(BaseSettings):
     # Site inbox calendar.  "Yesterday" source-update notices use a complete
     # local calendar day in this timezone, independently of UTC report dates.
     mailbox_timezone: str = "Asia/Shanghai"
+    # First-party page analytics use this local calendar for daily PV/UV and
+    # session reporting. Event timestamps remain UTC in storage.
+    analytics_timezone: str = "Asia/Shanghai"
     # 多智能体管线调参（可用 .env 覆盖）
     fetch_timeout: float = Field(default=45.0, ge=1.0, le=300.0)
     enrich_timeout: float = Field(default=60.0, ge=1.0, le=600.0)
@@ -173,6 +176,19 @@ class AppSettings(BaseSettings):
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise ConfigError(
                 "AUTO_NEWS_MAILBOX_TIMEZONE is not a valid IANA timezone: "
+                f"{normalized}"
+            ) from exc
+        return normalized
+
+    @field_validator("analytics_timezone")
+    @classmethod
+    def validate_analytics_timezone(cls, value: str) -> str:
+        normalized = value.strip()
+        try:
+            ZoneInfo(normalized)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ConfigError(
+                "AUTO_NEWS_ANALYTICS_TIMEZONE is not a valid IANA timezone: "
                 f"{normalized}"
             ) from exc
         return normalized
@@ -387,6 +403,9 @@ def load_project_settings(
         ),
         mailbox_timezone=(
             raw_env.get("AUTO_NEWS_MAILBOX_TIMEZONE") or "Asia/Shanghai"
+        ),
+        analytics_timezone=(
+            raw_env.get("AUTO_NEWS_ANALYTICS_TIMEZONE") or "Asia/Shanghai"
         ),
         fetch_timeout=float(raw_env.get("AUTO_NEWS_FETCH_TIMEOUT") or 45),
         enrich_timeout=float(raw_env.get("AUTO_NEWS_ENRICH_TIMEOUT") or 60),

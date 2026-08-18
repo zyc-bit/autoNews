@@ -1,7 +1,7 @@
 """Security and contract tests for the site-wide discussion board.
 
 The board is deliberately separate from article comments: reading a board is
-public, while creating/replying/deleting requires the passwordless user
+public, while creating/replying/deleting requires the password-authenticated
 session established by ``POST /api/users``.  Keep these tests in a separate
 module so the board contract remains easy to audit as the news feed evolves.
 """
@@ -19,6 +19,8 @@ from autonews.webapi import (
     BOARD_TITLE_MAX_LENGTH,
     create_app,
 )
+
+TEST_PASSWORD = "board-test-password"
 
 
 @pytest.fixture()
@@ -56,7 +58,14 @@ async def make_board_client(board_app):
 
 
 async def _login(client: httpx.AsyncClient, nickname: str) -> None:
-    response = await client.post("/api/users", json={"nickname": nickname})
+    response = await client.post(
+        "/api/users",
+        json={
+            "nickname": nickname,
+            "password": TEST_PASSWORD,
+            "passwordConfirmation": TEST_PASSWORD,
+        },
+    )
     assert response.status_code == 200, response.text
 
 

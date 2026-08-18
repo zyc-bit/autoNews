@@ -20,6 +20,21 @@ from autonews.settings import load_project_settings
 from autonews.webapi import MAX_AVATAR_BODY_BYTES, create_app
 
 
+USER_PASSWORD = "webapi-user-password"
+
+
+def _credentials(
+    nickname: str,
+    password: str = USER_PASSWORD,
+    *,
+    confirm: bool = True,
+) -> dict[str, str]:
+    payload = {"nickname": nickname, "password": password}
+    if confirm:
+        payload["passwordConfirmation"] = password
+    return payload
+
+
 def _item(
     item_id: str,
     *,
@@ -102,7 +117,7 @@ async def make_client(app):
 
 
 async def test_register_login_idempotent_and_me(client):
-    response = await client.post("/api/users", json={"nickname": "贺泽宇"})
+    response = await client.post("/api/users", json=_credentials("贺泽宇"))
     assert response.status_code == 200
     data = response.json()
     assert data["user"]["nickname"] == "贺泽宇"
@@ -110,7 +125,7 @@ async def test_register_login_idempotent_and_me(client):
     assert data["stats"] == {"feedbackCount": 0, "favoriteCount": 0}
     assert "autonews_token" in response.cookies
 
-    again = await client.post("/api/users", json={"nickname": "贺泽宇"})
+    again = await client.post("/api/users", json=_credentials("贺泽宇"))
     assert again.status_code == 200
     assert again.json()["user"]["id"] == data["user"]["id"]
 
@@ -126,7 +141,7 @@ async def test_register_accepts_every_allowlisted_name_and_trims_edges(
     client, nickname
 ):
     response = await client.post(
-        "/api/users", json={"nickname": f"  {nickname}  "}
+        "/api/users", json=_credentials(f"  {nickname}  ")
     )
 
     assert response.status_code == 200
@@ -145,7 +160,7 @@ async def test_register_accepts_every_allowlisted_name_and_trims_edges(
     ],
 )
 async def test_register_submits_non_allowlisted_variants_for_review(client, nickname):
-    response = await client.post("/api/users", json={"nickname": nickname})
+    response = await client.post("/api/users", json=_credentials(nickname))
 
     assert response.status_code == 202
     request = response.json()["registrationRequest"]
@@ -157,9 +172,11 @@ async def test_register_submits_non_allowlisted_variants_for_review(client, nick
 
 
 async def test_register_validates_nickname(client):
-    assert (await client.post("/api/users", json={"nickname": ""})).status_code == 422
     assert (
-        await client.post("/api/users", json={"nickname": "x" * 33})
+        await client.post("/api/users", json=_credentials(""))
+    ).status_code == 422
+    assert (
+        await client.post("/api/users", json=_credentials("x" * 33))
     ).status_code == 422
 
 
@@ -168,7 +185,7 @@ async def test_register_validates_nickname(client):
     ["张宇常", "zhangyuchang", "ZHANG-YU-CHANG", "宇常", "张雨常", "yu常"],
 )
 async def test_register_rejects_reserved_nickname_variants(client, nickname):
-    response = await client.post("/api/users", json={"nickname": nickname})
+    response = await client.post("/api/users", json=_credentials(nickname))
     assert response.status_code == 403
     assert response.json() == {"detail": nickname_policy.NICKNAME_UNAVAILABLE_MESSAGE}
     assert "autonews_token" not in response.cookies
@@ -185,7 +202,7 @@ async def test_reserved_nickname_cannot_log_in_even_if_a_legacy_row_exists(clien
         )
         db.commit()
 
-    response = await client.post("/api/users", json={"nickname": "张宇常"})
+    response = await client.post("/api/users", json=_credentials("张宇常"))
     assert response.status_code == 403
     assert response.json() == {"detail": nickname_policy.NICKNAME_UNAVAILABLE_MESSAGE}
 
@@ -213,7 +230,7 @@ async def test_brief_latest_404_then_content(client, settings):
 
 async def test_feedback_mutual_exclusion_and_profile_update(client, settings):
     await _seed_run(settings.local_web_db_path, "2026-07-20", [_item("p1")], "run-1")
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
 
     response = await client.post(
         "/api/feedback", json={"itemId": "p1", "signal": "like", "on": True}
@@ -250,7 +267,7 @@ async def test_feedback_requires_auth_and_known_item(client, settings):
     )
     assert response.status_code == 401
 
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     response = await client.post(
         "/api/feedback", json={"itemId": "missing", "signal": "like", "on": True}
     )
@@ -259,7 +276,7 @@ async def test_feedback_requires_auth_and_known_item(client, settings):
 
 async def test_click_idempotent_weak_signal(client, settings):
     await _seed_run(settings.local_web_db_path, "2026-07-20", [_item("p1")], "run-1")
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
 
     for _ in range(2):
         response = await client.post("/api/click", json={"itemId": "p1"})
@@ -267,17 +284,106 @@ async def test_click_idempotent_weak_signal(client, settings):
 
     profile = (await client.get("/api/profile/me")).json()
     assert profile["stats"]["clickCount"] == 1
+    assert profile["stats"]["originalOpenCount30d"] == 2
+    assert profile["stats"]["expandCount30d"] == 0
     assert profile["stats"]["feedbackCount"] == 1
     weights = {row["topicId"]: row for row in profile["topicWeights"]}
     assert weights["ai4s"]["weight"] == pytest.approx(0.06)  # 只计一次 0.2*0.3
     assert weights["ai4s"]["n"] == 1
+    with sqlite3.connect(settings.local_web_db_path) as connection:
+        events = connection.execute(
+            """
+            SELECT event_type, legacy_feedback_id
+            FROM interaction_events ORDER BY id
+            """
+        ).fetchall()
+    # Raw PV counts both requests. The first event is linked to the one
+    # idempotent feedback row so a later migration cannot duplicate it.
+    assert [row[0] for row in events] == ["original_open", "original_open"]
+    assert events[0][1] is not None
+    assert events[1][1] is None
+
+
+async def test_expand_records_every_visible_open_without_profile_signal(
+    client, settings
+):
+    await _seed_run(settings.local_web_db_path, "2026-07-20", [_item("p1")], "run-1")
+
+    response = await client.post("/api/expand", json={"itemId": "p1"})
+    assert response.status_code == 401
+
+    await client.post("/api/users", json=_credentials("贺泽宇"))
+    for _ in range(2):
+        response = await client.post("/api/expand", json={"itemId": "p1"})
+        assert response.json() == {"ok": True}
+    assert (
+        await client.post("/api/expand", json={"itemId": "missing"})
+    ).status_code == 404
+
+    profile = (await client.get("/api/profile/me")).json()
+    assert profile["stats"]["feedbackCount"] == 0
+    assert profile["stats"]["clickCount"] == 0
+    assert profile["stats"]["originalOpenCount30d"] == 0
+    assert profile["stats"]["expandCount30d"] == 2
+    assert profile["topicWeights"] == []
+    with sqlite3.connect(settings.local_web_db_path) as connection:
+        events = connection.execute(
+            """
+            SELECT item_id, event_type, legacy_feedback_id
+            FROM interaction_events ORDER BY id
+            """
+        ).fetchall()
+    assert events == [("p1", "expand", None), ("p1", "expand", None)]
+
+
+@pytest.mark.parametrize("path", ["/api/click", "/api/expand"])
+async def test_interactions_only_accept_items_visible_to_that_user(
+    client, make_client, settings, path
+):
+    owner_response = await client.post("/api/users", json=_credentials("贺泽宇"))
+    owner_id = owner_response.json()["user"]["id"]
+    private_item = _item("private")
+    await localdb.replace_user_edition_items(
+        settings.local_web_db_path,
+        "2026-07-20",
+        owner_id,
+        [{**localdb.item_row_from_candidate(private_item), "rank": 0}],
+    )
+
+    assert (await client.post(path, json={"itemId": "private"})).status_code == 200
+
+    other = await make_client()
+    await other.post("/api/users", json=_credentials("马振翔"))
+    response = await other.post(path, json={"itemId": "private"})
+    assert response.status_code == 404
+    assert response.json() == {"detail": "item not found"}
+
+
+async def test_interaction_endpoints_report_user_deletion_race(
+    client, settings, monkeypatch
+):
+    await _seed_run(settings.local_web_db_path, "2026-07-20", [_item("p1")], "run-1")
+    await client.post("/api/users", json=_credentials("贺泽宇"))
+
+    async def missing_user(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(localdb, "record_original_open", missing_user)
+    click = await client.post("/api/click", json={"itemId": "p1"})
+    assert click.status_code == 409
+    assert click.json() == {"detail": "user no longer exists"}
+
+    monkeypatch.setattr(localdb, "record_interaction_event", missing_user)
+    expand = await client.post("/api/expand", json={"itemId": "p1"})
+    assert expand.status_code == 409
+    assert expand.json() == {"detail": "user no longer exists"}
 
 
 async def test_favorites_roundtrip(client, settings, make_client):
     await _seed_run(
         settings.local_web_db_path, "2026-07-20", [_item("p1"), _item("p2")], "run-1"
     )
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
 
     assert (await client.get("/api/favorites")).json() == {"items": []}
     response = await client.post("/api/favorites", json={"itemId": "p1", "on": True})
@@ -304,7 +410,7 @@ async def test_comments_public_read_auth_write(client, settings, make_client):
         await anonymous.post("/api/comments", json={"itemId": "p1", "body": "x"})
     ).status_code == 401
 
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     posted = await client.post("/api/comments", json={"itemId": "p1", "body": "好文"})
     assert posted.status_code == 200
     comment = posted.json()["comment"]
@@ -381,7 +487,7 @@ async def test_new_user_after_daily_run_keeps_exact_public_order(client, setting
         ],
         "run-before-registration",
     )
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
 
     global_page = await client.get("/api/signals", params={"sort": "global"})
     personal = await client.get("/api/signals", params={"sort": "personal"})
@@ -403,7 +509,7 @@ async def test_signals_personal_reranks_latest_edition(client, settings):
     ]
     await _seed_run(db_path, "2026-07-20", latest, "run-new")
 
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     for i in range(5):
         await client.post(
             "/api/feedback", json={"itemId": f"old{i}", "signal": "like", "on": True}
@@ -531,7 +637,7 @@ async def test_source_endpoints_require_auth(client):
 
 
 async def test_source_request_validates_input(client):
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     # url 非 http(s) 开头 → 422
     bad_url = await client.post(
         "/api/source-requests",
@@ -551,7 +657,7 @@ async def test_source_request_validates_input(client):
 
 
 async def test_source_request_happy_path(client, monkeypatch):
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     calls = {}
 
     async def fake_handle(settings, db_path, **kwargs):
@@ -640,7 +746,7 @@ async def test_source_requests_mine_lists_only_own(client, settings):
         duration="long",
     )
 
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     response = await client.get("/api/source-requests/mine")
     assert response.status_code == 200
     requests = response.json()["requests"]
@@ -687,7 +793,7 @@ async def test_sources_mine_list_and_delete(client, settings):
         expires_at="2026-08-01T00:00:00+00:00",
     )
 
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     listed = await client.get("/api/sources/mine")
     assert listed.status_code == 200
     sources = listed.json()["sources"]
@@ -749,7 +855,7 @@ async def test_interests_mine_list_and_delete_is_user_scoped(client, settings):
         expires_at=None,
     )
 
-    await client.post("/api/users", json={"nickname": "interest-alice"})
+    await client.post("/api/users", json=_credentials("interest-alice"))
     response = await client.get("/api/interests/mine")
     assert response.status_code == 200
     interests = response.json()["interests"]
@@ -777,7 +883,7 @@ async def test_personal_signals_merge_user_edition_items(client, settings):
         db_path, "2026-07-20", alice["id"], [personal_row]
     )
 
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
     personal = await client.get("/api/signals", params={"sort": "personal"})
     assert personal.status_code == 200
     by_id = {item["id"]: item for item in personal.json()["items"]}
@@ -820,7 +926,7 @@ async def test_complete_personal_edition_is_exact_and_explainable(
         db_path, "2026-07-20", alice["id"], rows, complete=True
     )
 
-    await client.post("/api/users", json={"nickname": "complete-alice"})
+    await client.post("/api/users", json=_credentials("complete-alice"))
     response = await client.get("/api/signals", params={"sort": "personal"})
     assert response.status_code == 200
     items = response.json()["items"]
@@ -853,7 +959,7 @@ async def test_complete_personal_edition_is_exact_and_explainable(
 
     anonymous = await make_client()
     bob_client = await make_client()
-    await bob_client.post("/api/users", json={"nickname": "马振翔"})
+    await bob_client.post("/api/users", json=_credentials("马振翔"))
     assert (await anonymous.get("/api/signals/u1")).status_code == 404
     assert (
         await anonymous.get("/api/comments", params={"itemId": "u1"})
@@ -898,7 +1004,7 @@ async def test_personal_pagination_keeps_historical_personal_editions(client, se
         await localdb.replace_user_edition_items(
             db_path, date, user["id"], [row], complete=True
         )
-    await client.post("/api/users", json={"nickname": "history-user"})
+    await client.post("/api/users", json=_credentials("history-user"))
 
     first = await client.get(
         "/api/signals", params={"sort": "personal", "limit": 1}
@@ -932,7 +1038,7 @@ async def test_empty_latest_personal_page_continues_to_older_history(client, set
     db_path = settings.local_web_db_path
     await _seed_run(db_path, "2026-07-26", [_item("older-item")], "run-older")
     await _seed_run(db_path, "2026-07-27", [], "run-empty")
-    await client.post("/api/users", json={"nickname": "贺泽宇"})
+    await client.post("/api/users", json=_credentials("贺泽宇"))
 
     response = await client.get("/api/signals", params={"sort": "personal"})
 
@@ -947,7 +1053,7 @@ async def test_empty_latest_personal_page_continues_to_older_history(client, set
 
 
 async def _login(client: httpx.AsyncClient, nickname: str) -> None:
-    response = await client.post("/api/users", json={"nickname": nickname})
+    response = await client.post("/api/users", json=_credentials(nickname))
     assert response.status_code == 200
 
 
@@ -1459,7 +1565,7 @@ async def test_comment_payload_carries_author_id_and_avatar_version(
 async def test_login_response_includes_avatar_version_for_a_brand_new_user(client):
     """守 _user_payload 的 .get()：首次注册走的是手工构造的 user dict。"""
 
-    response = await client.post("/api/users", json={"nickname": "贺泽宇"})
+    response = await client.post("/api/users", json=_credentials("贺泽宇"))
 
     assert response.status_code == 200
     assert response.json()["user"]["avatarVersion"] is None

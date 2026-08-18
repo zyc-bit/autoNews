@@ -66,11 +66,13 @@ export type AdminRun = {
 
 export type AdminSite = {
   serverTime: string;
+  /** 访问统计的 IANA 站点时区，用于 activity 自然日分桶。 */
+  analyticsTimezone: string;
   freshness: AdminFreshness;
   latestRun: AdminRun | null;
   latestRunAgeHours: number | null;
   todayHasRun: boolean;
-  /** 近 14 天里没有日报的日期。 */
+  /** activity 窗口里没有日报的日期。 */
   missingDates: string[];
   database: AdminFileState;
   databaseWal: AdminFileState;
@@ -91,6 +93,18 @@ export type AdminTotals = {
   userEditions: number;
   feedback: number;
   feedbackBySignal: Record<string, number>;
+  /** 最近 30 天 append-only 阅读行为事件总数。 */
+  interactionEvents30d: number;
+  /** 最近 30 天阅读行为按 original_open / expand 分组。 */
+  interactionEventsByType30d: Record<string, number>;
+  /** 最近 30 个站点日的页面访问 PV。 */
+  pageViews30d: number;
+  /** 最近 30 个站点日的去重访客（注册用户或匿名访客）。 */
+  uniqueVisitors30d: number;
+  /** 最近 30 个站点日的会话数。 */
+  sessions30d: number;
+  registeredVisitors30d: number;
+  anonymousVisitors30d: number;
   favorites: number;
   comments: number;
   notifications: number;
@@ -101,14 +115,22 @@ export type AdminTotals = {
   sourceRequestsByStatus: Record<string, number>;
 };
 
-/** 近 14 天逐日活跃度；日期为 UTC 日历日，与日报 reportDate 同基准。 */
+/** 近 30 个站点日逐日访问与互动；日期按后端配置的站点时区聚合。 */
 export type AdminActivityDay = {
   date: string;
   hasRun: boolean;
   runId: string | null;
   editionItems: number;
   feedback: number;
+  /** 当日产生内容互动的注册用户，不是站点访客 UV。 */
   activeUsers: number;
+  pageViews: number;
+  uniqueVisitors: number;
+  sessions: number;
+  registeredVisitors: number;
+  anonymousVisitors: number;
+  originalOpens: number;
+  expands: number;
   comments: number;
   personalEditions: number;
   completePersonalEditions: number;
@@ -134,8 +156,17 @@ export type AdminTopItem = {
   likes: number;
   dislikes: number;
   clicks: number;
+  originalOpens30d: number;
+  expands30d: number;
   favorites: number;
   comments: number;
+};
+
+export type AdminTopPage = {
+  path: string;
+  pageViews: number;
+  uniqueVisitors: number;
+  sessions: number;
 };
 
 export type AdminComment = {
@@ -183,6 +214,8 @@ export type AdminOverview = {
   runs: AdminRun[];
   sourceHealth: AdminSourceHealth[];
   topItems: AdminTopItem[];
+  /** 近 30 个站点日按 PV 降序的页面。 */
+  topPages30d: AdminTopPage[];
   recentComments: AdminComment[];
   pendingSourceRequests: AdminPendingRequest[];
   config: AdminConfig;
@@ -199,12 +232,24 @@ export type AdminUserSummary = {
   createdAt: string;
   lastActiveAt: string | null;
   lastActiveAgeHours: number | null;
+  /** 站点访问与内容互动分开计算。下列字段均为近 30 个站点日。 */
+  pageViewCount30d: number;
+  sessionCount30d: number;
+  visitActiveDays30d: number;
+  lastVisitedAt: string | null;
+  lastVisitAgeHours: number | null;
+  topPaths30d: { path: string; pageViews: number }[];
   hasProfile: boolean;
   profileUpdatedAt: string | null;
   feedbackCount: number;
   likeCount: number;
   dislikeCount: number;
+  /** 去重后的原文点击画像信号。 */
   clickCount: number;
+  /** 最近 30 天原文打开事件总数。 */
+  originalOpenCount30d: number;
+  /** 最近 30 天条目展开事件总数。 */
+  expandCount30d: number;
   favoriteCount: number;
   commentCount: number;
   sourceCount: number;
@@ -242,6 +287,15 @@ export type AdminEditionOrigins = {
 
 export type AdminUserDetail = {
   user: AdminUserSummary | null;
+  /** 该用户近 30 个站点日的访问日明细，无访问的日期不返回。 */
+  visitHistory: {
+    date: string;
+    pageViews: number;
+    sessions: number;
+  }[];
+  firstVisitedAt: string | null;
+  lastVisitedAt: string | null;
+  topPath: { path: string; pageViews: number } | null;
   /** 每次成功注册/登录各留一条，按时间倒序。 */
   loginHistory: {
     id: number;

@@ -1,36 +1,50 @@
 """FastAPI backend for the intranet autoNews site.
 
 Serves the JSON API consumed by the web frontend (same origin, so no CORS)
-and hosts the static Next.js export from ``web/out``. Identity is nickname
-only: a per-user opaque token rides in the ``autonews_token`` HttpOnly
-cookie. All API payloads are camelCase; the frontend builds against the
-field names below and they are part of the contract.
+and hosts the static Next.js export from ``web/out``. Users authenticate with
+their nickname and password; a per-user opaque session token rides in the
+``autonews_token`` HttpOnly cookie. All API payloads are camelCase; the
+frontend builds against the field names below and they are part of the
+contract.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import logging
+import re
 import secrets
 import time
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import orjson
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     ValidationError,
     field_validator,
     model_validator,
 )
 
-from autonews import admin, avatars, localdb, nickname_policy, personalize, source_agent
+from autonews import (
+    admin,
+    avatars,
+    localdb,
+    nickname_policy,
+    passwords,
+    personalize,
+    source_agent,
+)
 from autonews.exceptions import StaleContentError
 from autonews.settings import AppSettings, load_project_settings
 from autonews.url_safety import configure_allowed_special_networks
@@ -39,6 +53,11 @@ logger = logging.getLogger(__name__)
 
 COOKIE_NAME = "autonews_token"
 COOKIE_MAX_AGE_SECONDS = 90 * 24 * 3600
+ANALYTICS_VISITOR_COOKIE_NAME = "autonews_visitor"
+ANALYTICS_SESSION_COOKIE_NAME = "autonews_analytics_session"
+ANALYTICS_VISITOR_MAX_AGE_SECONDS = 365 * 24 * 3600
+ANALYTICS_SESSION_MAX_AGE_SECONDS = 30 * 60
+_ANALYTICS_COOKIE_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}\Z")
 DEFAULT_PAGE_SIZE = 15
 MAX_PAGE_SIZE = 50
 RECENT_FEEDBACK_LIMIT = 20
@@ -53,6 +72,9 @@ BOARD_DEFAULT_PAGE_SIZE = 20
 MAX_AVATAR_BODY_BYTES = avatars.MAX_AVATAR_BASE64_CHARS + 4096
 REGISTRATION_REJECTION_LIMIT_MESSAGE = "该网络地址的注册申请已达到拒绝上限"
 REGISTRATION_REQUEST_ALREADY_RESOLVED_MESSAGE = "注册申请已处理"
+ADMIN_PASSWORD_SETUP_MESSAGE = (
+    "管理员账号首次设密前，请先使用管理员共享口令验证身份"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -61,9 +83,28 @@ REGISTRATION_REQUEST_ALREADY_RESOLVED_MESSAGE = "注册申请已处理"
 
 
 class CreateUserRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(populate_by_name=True)
 
     nickname: str = Field(min_length=1, max_length=32)
+    # SecretStr keeps model repr/logging safe.  The validation handler below
+    # also removes rejected values from FastAPI's otherwise echoing 422 body.
+    password: SecretStr = Field(
+        min_length=passwords.MIN_PASSWORD_LENGTH,
+        max_length=passwords.MAX_PASSWORD_LENGTH,
+    )
+    password_confirmation: SecretStr | None = Field(
+        default=None,
+        alias="passwordConfirmation",
+        min_length=passwords.MIN_PASSWORD_LENGTH,
+        max_length=passwords.MAX_PASSWORD_LENGTH,
+    )
+
+    @field_validator("nickname", mode="before")
+    @classmethod
+    def _strip_nickname_only(cls, value: Any) -> Any:
+        # Password whitespace is significant and must never be silently
+        # changed by the nickname's normalisation rule.
+        return value.strip() if isinstance(value, str) else value
 
 
 class FeedbackRequest(BaseModel):
@@ -78,6 +119,33 @@ class ClickRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     item_id: str = Field(alias="itemId", min_length=1)
+
+
+class PageViewRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, str_strip_whitespace=True)
+
+    event_id: str = Field(
+        alias="eventId",
+        min_length=8,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+    path: str = Field(min_length=1, max_length=512)
+
+    @field_validator("path")
+    @classmethod
+    def _normalise_path(cls, value: str) -> str:
+        if any(ord(character) < 32 for character in value):
+            raise ValueError("path contains control characters")
+        parsed = urlsplit(value)
+        if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
+            raise ValueError("path must be an absolute application path")
+        path = re.sub(r"/{2,}", "/", parsed.path)
+        if path != "/":
+            path = path.rstrip("/") or "/"
+        if len(path) > 512:
+            raise ValueError("path is too long")
+        return path
 
 
 class FavoriteRequest(BaseModel):
@@ -473,6 +541,51 @@ def _if_none_match_matches(header: str | None, etag: str) -> bool:
     return False
 
 
+def _analytics_cookie_token(request: Request, name: str) -> str | None:
+    """Return one well-formed server-issued analytics token, if present."""
+
+    value = request.cookies.get(name)
+    if not value or _ANALYTICS_COOKIE_TOKEN_PATTERN.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _analytics_cookie_hash(kind: Literal["visitor", "session"], token: str) -> str:
+    """Domain-separate anonymous identifiers before they reach SQLite."""
+
+    prefix = f"autonews:analytics:{kind}:v1\0".encode()
+    return hashlib.sha256(prefix + token.encode()).hexdigest()
+
+
+def _analytics_cookie_token_from_event(
+    kind: Literal["visitor", "session"], event_id: str
+) -> str:
+    """Derive a stable fallback so a lost Set-Cookie retry keeps its identity."""
+
+    prefix = f"autonews:analytics:{kind}:cookie:v1\0".encode()
+    digest = hashlib.sha256(prefix + event_id.encode()).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _set_analytics_cookie(
+    response: Response,
+    request: Request,
+    *,
+    name: str,
+    value: str,
+    max_age: int,
+) -> None:
+    response.set_cookie(
+        name,
+        value,
+        max_age=max_age,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
@@ -488,6 +601,27 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.state.static_dir = settings.web_static_dir
     # 管理面板的口令爆破节流器（进程内，见 admin.FailureTracker）。
     app.state.admin_failures = admin.FailureTracker()
+    # 普通账号密码失败使用独立计数，避免面板恢复口令和个人登录互相锁定。
+    app.state.user_login_failures = admin.FailureTracker()
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_response(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        """Preserve FastAPI's 422 shape without reflecting submitted secrets."""
+
+        sensitive_fields = {"password", "passwordConfirmation", "token"}
+        errors: list[dict[str, Any]] = []
+        for raw_error in exc.errors():
+            error = dict(raw_error)
+            location = {str(part) for part in error.get("loc", ())}
+            if location & sensitive_fields and "input" in error:
+                error["input"] = "[redacted]"
+            errors.append(error)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(errors)},
+        )
 
     @app.exception_handler(StaleContentError)
     async def stale_content_response(
@@ -512,6 +646,10 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def ensure_db() -> Path:
         if not app.state.db_ready:
             await localdb.init_web_db(app.state.db_path)
+            await localdb.ensure_page_view_analytics_timezone(
+                app.state.db_path,
+                app.state.settings.analytics_timezone,
+            )
             app.state.db_ready = True
         return app.state.db_path
 
@@ -594,7 +732,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def create_or_login(
         payload: CreateUserRequest, response: Response, request: Request
     ) -> dict:
-        """Register on first use; the same nickname always logs back in."""
+        """Register, set a legacy account's first password, or log in."""
+
+        submitted_password = payload.password.get_secret_value()
+        submitted_confirmation = (
+            payload.password_confirmation.get_secret_value()
+            if payload.password_confirmation is not None
+            else None
+        )
 
         try:
             nickname_policy.ensure_nickname_allowed(payload.nickname)
@@ -654,28 +799,106 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 user = await localdb.create_or_get_user(
                     db_path, payload.nickname, token=localdb.new_user_token()
                 )
-        if (
-            user.get("is_admin")
-            and not owns_user_session(request, user)
-            and not has_shared_admin_session(request)
-        ):
-            # Nicknames are otherwise passwordless.  Once an account carries
-            # administrator privileges, knowing its public nickname must not
-            # be enough to obtain its long-lived user token.  A valid existing
-            # user session may renew itself; recovery on a new device first
-            # authenticates through the shared administrator password.
-            logger.warning(
-                "blocked passwordless administrator nickname login from %s",
-                client_host(request),
+
+        host = client_host(request)
+        failure_key = f"{host}\0{payload.nickname.casefold()}"
+        if not user.get("password_hash"):
+            allow_admin_setup = owns_user_session(
+                request, user
+            ) or has_shared_admin_session(request)
+            if user.get("is_admin") and not allow_admin_setup:
+                logger.warning(
+                    "blocked administrator password setup without recovery session from %s",
+                    host,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=ADMIN_PASSWORD_SETUP_MESSAGE,
+                )
+            if submitted_confirmation is None:
+                # Do not issue a transitional user cookie.  The second request
+                # confirms the desired password before the account is claimed.
+                return {
+                    "passwordSetupRequired": {
+                        "nickname": user["nickname"],
+                    }
+                }
+            if not secrets.compare_digest(
+                submitted_password.encode(), submitted_confirmation.encode()
+            ):
+                raise HTTPException(status_code=400, detail="两次输入的密码不一致")
+
+            encoded_hash = await passwords.hash_password(submitted_password)
+            setup_status, updated_user = await localdb.set_initial_user_password(
+                db_path,
+                user["id"],
+                password_hash=encoded_hash,
+                allow_admin_setup=allow_admin_setup,
             )
-            raise HTTPException(
-                status_code=403,
-                detail="管理员账号不能通过昵称免密登录，请先使用管理员共享口令",
-            )
+            if setup_status == "missing" or updated_user is None:
+                raise HTTPException(status_code=409, detail="user no longer exists")
+            if setup_status == "admin_authorization_required":
+                raise HTTPException(
+                    status_code=403,
+                    detail=ADMIN_PASSWORD_SETUP_MESSAGE,
+                )
+            if setup_status == "already_set" and not await passwords.verify_password(
+                submitted_password, str(updated_user.get("password_hash") or "")
+            ):
+                delay = app.state.user_login_failures.record_failure(failure_key)
+                logger.warning(
+                    "failed user login after concurrent password setup from %s "
+                    "(next attempt delayed %.0fs)",
+                    host,
+                    delay,
+                )
+                raise HTTPException(status_code=401, detail="姓名或密码错误")
+            user = updated_user
+        else:
+            retry_after = app.state.user_login_failures.retry_after(failure_key)
+            if retry_after > 0:
+                logger.warning(
+                    "throttled user login attempt from %s (%.0fs remaining)",
+                    host,
+                    retry_after,
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="尝试过于频繁，请稍后再试",
+                    headers={"Retry-After": str(int(retry_after) + 1)},
+                )
+            if not await passwords.verify_password(
+                submitted_password, str(user["password_hash"])
+            ):
+                delay = app.state.user_login_failures.record_failure(failure_key)
+                logger.warning(
+                    "failed user login from %s (next attempt delayed %.0fs)",
+                    host,
+                    delay,
+                )
+                raise HTTPException(status_code=401, detail="姓名或密码错误")
+
+        app.state.user_login_failures.record_success(failure_key)
+        analytics_visitor_token = _analytics_cookie_token(
+            request, ANALYTICS_VISITOR_COOKIE_NAME
+        )
+        analytics_session_token = _analytics_cookie_token(
+            request, ANALYTICS_SESSION_COOKIE_NAME
+        )
         login = await localdb.record_user_login(
             db_path,
             user["id"],
-            ip_address=client_host(request),
+            ip_address=host,
+            analytics_visitor_hash=(
+                _analytics_cookie_hash("visitor", analytics_visitor_token)
+                if analytics_visitor_token and analytics_session_token
+                else None
+            ),
+            analytics_session_hash=(
+                _analytics_cookie_hash("session", analytics_session_token)
+                if analytics_visitor_token and analytics_session_token
+                else None
+            ),
         )
         if login is None:
             # An administrator may have deleted the account between nickname
@@ -687,6 +910,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             user["token"],
             max_age=COOKIE_MAX_AGE_SECONDS,
             httponly=True,
+            secure=request.url.scheme == "https",
             samesite="lax",
             path="/",
         )
@@ -699,6 +923,56 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         user = await require_user(request)
         stats = await localdb.user_stats(db_path, user["id"])
         return _user_payload(user, stats)
+
+    @app.post("/api/analytics/page-view")
+    async def record_analytics_page_view(
+        payload: PageViewRequest, request: Request, response: Response
+    ) -> dict:
+        """Record one real frontend navigation, including anonymous visits."""
+
+        # The management interface observes traffic; it must not generate its
+        # own traffic.  Match case-insensitively because the static SPA fallback
+        # also serves paths whose casing differs from the canonical route.
+        analytics_path = payload.path
+        folded_path = analytics_path.casefold()
+        if folded_path == "/admin" or folded_path.startswith("/admin/"):
+            return {"ok": True, "recorded": False}
+
+        db_path = await ensure_db()
+        user = await current_user(request)
+        visitor_token = _analytics_cookie_token(
+            request, ANALYTICS_VISITOR_COOKIE_NAME
+        ) or _analytics_cookie_token_from_event("visitor", payload.event_id)
+        session_token = _analytics_cookie_token(
+            request, ANALYTICS_SESSION_COOKIE_NAME
+        ) or _analytics_cookie_token_from_event("session", payload.event_id)
+        recorded = await localdb.record_page_view(
+            db_path,
+            event_id=payload.event_id,
+            user_id=int(user["id"]) if user else None,
+            visitor_hash=_analytics_cookie_hash("visitor", visitor_token),
+            session_hash=_analytics_cookie_hash("session", session_token),
+            path=analytics_path,
+            analytics_timezone=app.state.settings.analytics_timezone,
+        )
+        # Both cookies slide on actual navigation.  The visitor cookie therefore
+        # stays stable for a year since the person's most recent visit, while a
+        # 30-minute gap naturally starts a new shared browser session.
+        _set_analytics_cookie(
+            response,
+            request,
+            name=ANALYTICS_VISITOR_COOKIE_NAME,
+            value=visitor_token,
+            max_age=ANALYTICS_VISITOR_MAX_AGE_SECONDS,
+        )
+        _set_analytics_cookie(
+            response,
+            request,
+            name=ANALYTICS_SESSION_COOKIE_NAME,
+            value=session_token,
+            max_age=ANALYTICS_SESSION_MAX_AGE_SECONDS,
+        )
+        return {"ok": True, "recorded": recorded}
 
     @app.get("/api/users/{user_id}/avatar")
     async def user_avatar(
@@ -988,22 +1262,32 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         db_path = await ensure_db()
         user = await require_user(request)
         await require_visible_item(db_path, payload.item_id, user)
-        # click 是弱信号，同一用户同一条目只计一次（UNIQUE 幂等）。
-        if await localdb.add_feedback(
+        # 每次打开原文都保留 raw event；画像用 click 弱信号仍按用户/条目
+        # 去重。事件、首次信号与画像重放在数据层的同一事务内提交。
+        feedback_added = await localdb.record_original_open(
             db_path,
             user["id"],
             payload.item_id,
-            "click",
             require_item=True,
-        ):
-            await personalize.apply_feedback(
-                db_path,
-                user["id"],
-                payload.item_id,
-                "click",
-                on=True,
-                recompute=True,
-            )
+        )
+        if feedback_added is None:
+            raise HTTPException(status_code=409, detail="user no longer exists")
+        return {"ok": True}
+
+    @app.post("/api/expand")
+    async def submit_expand(payload: ClickRequest, request: Request) -> dict:
+        db_path = await ensure_db()
+        user = await require_user(request)
+        await require_visible_item(db_path, payload.item_id, user)
+        event_id = await localdb.record_interaction_event(
+            db_path,
+            user["id"],
+            payload.item_id,
+            "expand",
+            require_item=True,
+        )
+        if event_id is None:
+            raise HTTPException(status_code=409, detail="user no longer exists")
         return {"ok": True}
 
     @app.get("/api/favorites")
@@ -1334,6 +1618,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 "likeCount": stats["like_count"],
                 "dislikeCount": stats["dislike_count"],
                 "clickCount": stats["click_count"],
+                "originalOpenCount30d": stats["original_open_count_30d"],
+                "expandCount30d": stats["expand_count_30d"],
                 "favoriteCount": stats["favorite_count"],
             },
             "recentFeedback": [
@@ -1460,6 +1746,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             admin.session_value(configured),
             max_age=admin.COOKIE_MAX_AGE_SECONDS,
             httponly=True,
+            secure=request.url.scheme == "https",
             samesite="lax",
             path="/",
         )
@@ -1482,7 +1769,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def admin_users(request: Request) -> dict:
         await require_admin(request)
         db_path = await ensure_db()
-        return await admin.build_user_list(db_path)
+        return await admin.build_user_list(
+            db_path, analytics_timezone=app.state.settings.analytics_timezone
+        )
 
     @app.post("/api/admin/notifications/broadcast")
     async def admin_broadcast_notification(request: Request) -> dict:
@@ -1579,7 +1868,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     async def admin_user(user_id: int, request: Request) -> dict:
         await require_admin(request)
         db_path = await ensure_db()
-        detail = await admin.build_user_detail(db_path, user_id)
+        detail = await admin.build_user_detail(
+            db_path,
+            user_id,
+            analytics_timezone=app.state.settings.analytics_timezone,
+        )
         if detail is None:
             raise HTTPException(status_code=404, detail="user not found")
         return detail

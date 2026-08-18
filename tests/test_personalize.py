@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
+import openai
 import pytest
 
 from autonews import localdb, personalize
 from autonews.models import CandidateItem, NewsRun, ScoreBreakdown, SourceRecord
 from autonews.scoring import score_record
+from autonews.settings import load_project_settings
 from autonews.topics import TopicConfig
 
 
@@ -40,6 +43,52 @@ async def _seed_items(db, items: list[CandidateItem]) -> None:
 async def _topic_weight(db, user_id: int, topic_id: str) -> dict:
     weights = await localdb.list_user_topic_weights(db, user_id)
     return next(row for row in weights if row["topic_id"] == topic_id)
+
+
+async def test_generate_profile_text_uses_responses_api(project_root, monkeypatch):
+    (project_root / ".env").write_text(
+        "OPENAI_API_KEY=test-key\n"
+        "OPENAI_BASE_URL=https://gateway.example/v1\n"
+        "OPENAI_MODEL=test-responses-model\n",
+        encoding="utf-8",
+    )
+    settings = load_project_settings(project_root)
+    calls: list[tuple[str, dict]] = []
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            calls.append(("create", kwargs))
+            return SimpleNamespace(output_text="  关注 AI for Science。  ")
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            calls.append(("init", kwargs))
+            self.responses = FakeResponses()
+
+        async def close(self):
+            calls.append(("close", {}))
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", FakeOpenAI)
+
+    text = await personalize._generate_profile_text(
+        settings,
+        [
+            {
+                "signal": "like",
+                "topic_ids": ["ai4s"],
+                "title": "Protein design",
+                "item_id": "paper-1",
+            }
+        ],
+    )
+
+    assert text == "关注 AI for Science。"
+    assert calls[1][0] == "create"
+    assert calls[1][1]["model"] == "test-responses-model"
+    assert "Protein design" in calls[1][1]["input"]
+    assert calls[1][1]["max_output_tokens"] == personalize.PROFILE_LLM_MAX_TOKENS
+    assert "messages" not in calls[1][1]
+    assert "max_tokens" not in calls[1][1]
 
 
 async def test_ema_update_and_rollback(tmp_path):

@@ -154,6 +154,7 @@ def test_timeout_defaults_are_relaxed(project_root):
     assert settings.personal_global_query_limit == 200
     assert settings.personal_global_analysis_limit == 500
     assert settings.mailbox_timezone == "Asia/Shanghai"
+    assert settings.analytics_timezone == "Asia/Shanghai"
     assert settings.general_search_provider == "auto"
     assert settings.openai_web_search_model == "gpt-5.6-luna"
 
@@ -172,6 +173,7 @@ def test_personal_edition_quota_settings(project_root):
         "AUTO_NEWS_PERSONAL_GLOBAL_QUERY_LIMIT=0\n"
         "AUTO_NEWS_PERSONAL_GLOBAL_ANALYSIS_LIMIT=17\n"
         "AUTO_NEWS_MAILBOX_TIMEZONE=Asia/Tokyo\n"
+        "AUTO_NEWS_ANALYTICS_TIMEZONE=America/New_York\n"
         "AUTO_NEWS_GENERAL_SEARCH_PROVIDER=brave\n"
         "BRAVE_SEARCH_API_KEY=brave-key\n",
         encoding="utf-8",
@@ -191,6 +193,7 @@ def test_personal_edition_quota_settings(project_root):
     assert settings.personal_global_query_limit == 0
     assert settings.personal_global_analysis_limit == 17
     assert settings.mailbox_timezone == "Asia/Tokyo"
+    assert settings.analytics_timezone == "America/New_York"
     assert settings.general_search_provider == "brave"
     assert settings.brave_search_api_key == "brave-key"
 
@@ -202,6 +205,16 @@ def test_mailbox_timezone_must_be_valid_iana_name(project_root):
     )
 
     with pytest.raises(ConfigError, match="AUTO_NEWS_MAILBOX_TIMEZONE"):
+        load_project_settings(project_root, require_openai_key=False)
+
+
+def test_analytics_timezone_must_be_valid_iana_name(project_root):
+    (project_root / ".env").write_text(
+        "AUTO_NEWS_ANALYTICS_TIMEZONE=not/a-zone\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="AUTO_NEWS_ANALYTICS_TIMEZONE"):
         load_project_settings(project_root, require_openai_key=False)
 
 

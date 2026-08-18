@@ -30,6 +30,9 @@ export async function request<T>(method: string, path: string, body?: unknown): 
     res = await fetch(`${API_BASE}${path}`, {
       method,
       credentials: "same-origin",
+      // API responses are live SQLite views; manual admin refresh and profile
+      // reloads must never be satisfied from a browser/proxy HTTP cache.
+      cache: method === "GET" ? "no-store" : undefined,
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
@@ -74,9 +77,17 @@ export type ApiRegistrationRequest = {
   createdAt: string;
 };
 
+/** 旧账号或刚创建的白名单账号需要再次确认密码后才能取得会话。 */
+export type ApiPasswordSetupRequired = {
+  passwordSetupRequired: {
+    nickname: string;
+  };
+};
+
 export type ApiLoginResponse =
   | ApiMeResponse
-  | { registrationRequest: ApiRegistrationRequest };
+  | { registrationRequest: ApiRegistrationRequest }
+  | ApiPasswordSetupRequired;
 
 export type ApiBriefLatest = {
   reportDate: string | null;
@@ -226,7 +237,12 @@ export type ApiProfile = {
     feedbackCount: number;
     likeCount: number;
     dislikeCount: number;
+    /** 去重后的原文点击画像信号（同一用户、同一条目只计一次）。 */
     clickCount: number;
+    /** 最近 30 天原文打开事件总数（不去重）。 */
+    originalOpenCount30d: number;
+    /** 最近 30 天条目展开事件总数（不去重）。 */
+    expandCount30d: number;
     favoriteCount: number;
   };
   recentFeedback: { itemId: string; title: string; signal: string; createdAt: string }[];
@@ -283,11 +299,19 @@ export type ApiInterestSubscription = {
 // ---------- 端点 ----------
 
 /**
- * 昵称登录：已有用户/白名单姓名返回身份并种下 cookie；名单外姓名返回待审核申请，
- * 不会创建登录会话。
+ * 密码登录：已有用户校验密码；尚未设密的旧用户/白名单新用户先返回确认步骤；
+ * 名单外姓名返回待审核申请且不会保存密码或创建登录会话。
  */
-export function login(nickname: string): Promise<ApiLoginResponse> {
-  return request("POST", "/api/users", { nickname });
+export function login(
+  nickname: string,
+  password: string,
+  passwordConfirmation?: string,
+): Promise<ApiLoginResponse> {
+  return request("POST", "/api/users", {
+    nickname,
+    password,
+    ...(passwordConfirmation === undefined ? {} : { passwordConfirmation }),
+  });
 }
 
 /** 当前身份；未登录抛 ApiError(401)。 */
@@ -319,17 +343,58 @@ export function postFeedback(
 }
 
 /**
- * 记录原文点击（弱反馈信号）。fire-and-forget：keepalive 保证跳转途中也能发出，
- * 失败静默吞掉——点击追踪绝不应该影响阅读动线。
+ * 访问/阅读事件上报使用 keepalive，确保路由切换、打开新页面或离开
+ * 当前页时请求仍有机会完成。与普通 request() 一样，网络错误和
+ * non-2xx 都抛 ApiError，调用方可选择记录或忽略。
  */
-export function trackClick(itemId: string): void {
-  fetch(`${API_BASE}/api/click`, {
-    method: "POST",
-    credentials: "same-origin",
-    keepalive: true,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ itemId }),
-  }).catch(() => {});
+async function trackEvent(
+  path: "/api/click" | "/api/expand" | "/api/analytics/page-view",
+  body: Record<string, string>,
+): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      credentials: "same-origin",
+      keepalive: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (cause) {
+    throw new ApiError(0, "无法连接后端服务", { cause });
+  }
+
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const data: unknown = await res.json();
+      if (typeof data === "object" && data !== null) {
+        const value = (data as Record<string, unknown>).detail;
+        if (typeof value === "string") detail = value;
+      }
+    } catch {
+      // 非 JSON 错误体，使用状态码兜底。
+    }
+    throw new ApiError(res.status, detail || `HTTP ${res.status}`);
+  }
+}
+
+/** 记录原文打开；服务端同时维护去重画像信号与原始事件计数。 */
+export function trackClick(itemId: string): Promise<void> {
+  return trackEvent("/api/click", { itemId });
+}
+
+/** 记录条目从折叠态变为展开态。 */
+export function trackExpand(itemId: string): Promise<void> {
+  return trackEvent("/api/expand", { itemId });
+}
+
+/**
+ * 记录一次页面访问。eventId 由浏览器每次生成，供服务端幂等去重；
+ * path 只含路由 pathname，不上报查询串或页面内容。
+ */
+export function trackPageView(eventId: string, path: string): Promise<void> {
+  return trackEvent("/api/analytics/page-view", { eventId, path });
 }
 
 /** 我的收藏列表。需登录。 */

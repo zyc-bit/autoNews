@@ -28,7 +28,7 @@ import {
 const SIGNAL_STYLE: Record<string, { dot: string; label: string }> = {
   like: { dot: "bg-success", label: "赞" },
   dislike: { dot: "bg-danger", label: "踩" },
-  click: { dot: "bg-brand", label: "点击" },
+  click: { dot: "bg-brand", label: "原文去重" },
 };
 
 function statusTone(status: string): "success" | "warning" | "danger" | "neutral" {
@@ -204,10 +204,51 @@ export default function UserDetail({
           </div>
         ) : null}
 
-        <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+        <p className="mt-5 font-data text-[10px] uppercase tracking-[0.16em] text-ink-3">
+          Site Visits · 站点访问
+        </p>
+        <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          <StatTile
+            label="页面 PV · 30天"
+            value={String(user?.pageViewCount30d ?? 0)}
+            tone="brand"
+          />
+          <StatTile label="会话 · 30天" value={String(user?.sessionCount30d ?? 0)} />
+          <StatTile label="访问天数 · 30天" value={String(user?.visitActiveDays30d ?? 0)} />
+          <StatTile
+            label="保留期内最早"
+            value={detail.firstVisitedAt ? relativeTime(detail.firstVisitedAt) : "从未"}
+            hint={detail.firstVisitedAt ? formatDateTime(detail.firstVisitedAt) : undefined}
+          />
+          <StatTile
+            label="最后留存访问"
+            value={detail.lastVisitedAt ? relativeTime(detail.lastVisitedAt) : "从未"}
+            hint={detail.lastVisitedAt ? formatDateTime(detail.lastVisitedAt) : undefined}
+          />
+          <StatTile
+            label="最常访页面 · 30天"
+            value={detail.topPath ? `${detail.topPath.pageViews} PV` : "—"}
+            hint={detail.topPath?.path}
+          />
+        </div>
+
+        <p className="mt-5 font-data text-[10px] uppercase tracking-[0.16em] text-ink-3">
+          Content Engagement · 内容互动
+        </p>
+        <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-8">
           <StatTile label="赞" value={String(user?.likeCount ?? 0)} tone="success" />
           <StatTile label="踩" value={String(user?.dislikeCount ?? 0)} tone="danger" />
-          <StatTile label="点击" value={String(user?.clickCount ?? 0)} tone="brand" />
+          <StatTile label="原文去重" value={String(user?.clickCount ?? 0)} tone="brand" />
+          <StatTile
+            label="近30天原文打开"
+            value={String(user?.originalOpenCount30d ?? 0)}
+            tone="brand"
+          />
+          <StatTile
+            label="近30天展开"
+            value={String(user?.expandCount30d ?? 0)}
+            tone="brand"
+          />
           <StatTile label="收藏" value={String(user?.favoriteCount ?? 0)} />
           <StatTile label="评论" value={String(user?.commentCount ?? 0)} />
           <StatTile
@@ -215,6 +256,68 @@ export default function UserDetail({
             value={`${user?.sourceCount ?? 0} / ${user?.interestCount ?? 0}`}
           />
         </div>
+      </Panel>
+
+      {/* 逐日访问明细：只列有访问的站点日。 */}
+      <Panel>
+        <SectionTitle
+          kicker="Visit History · 30 Days"
+          title="逐日访问与页面分布"
+          aside={
+            <span className="font-data text-[11px] text-ink-3">
+              {detail.visitHistory.length} 个访问日
+            </span>
+          }
+        />
+        {detail.visitHistory.length === 0 ? (
+          <Empty>近30个站点日没有访问记录。</Empty>
+        ) : (
+          <TableScroll>
+            <thead>
+              <tr>
+                <Th>日期</Th>
+                <Th numeric>页面 PV</Th>
+                <Th numeric>会话</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {detail.visitHistory.map((entry) => (
+                <tr key={entry.date}>
+                  <Td>
+                    <span className="whitespace-nowrap font-data text-[11px] tabular-nums text-ink-2">
+                      {entry.date}
+                    </span>
+                  </Td>
+                  <Td numeric>{entry.pageViews}</Td>
+                  <Td numeric>{entry.sessions}</Td>
+                </tr>
+              ))}
+            </tbody>
+          </TableScroll>
+        )}
+        {user && user.topPaths30d.length > 0 ? (
+          <div className="mt-4 border-t border-line pt-3">
+            <p className="text-[11px] font-medium text-ink-2">常访页面</p>
+            <ul className="mt-2 grid gap-x-5 gap-y-1.5 sm:grid-cols-2">
+              {user.topPaths30d.map((entry) => (
+                <li key={entry.path} className="flex items-baseline gap-3 text-[11px]">
+                  <code
+                    className="min-w-0 flex-1 truncate font-data text-ink-3"
+                    title={entry.path}
+                  >
+                    {entry.path}
+                  </code>
+                  <span className="shrink-0 font-data tabular-nums text-ink-2">
+                    {entry.pageViews} PV
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        <p className="mt-3 text-[11px] leading-relaxed text-ink-3">
+          这里是页面访问；下方「历次登录 IP」只是认证审计，不等于每次访问。
+        </p>
       </Panel>
 
       {/* 登录审计：每次成功注册或登录保留一行，同一 IP 不合并。 */}
@@ -546,7 +649,7 @@ export default function UserDetail({
               entries={[
                 { key: "like", label: "赞", color: "var(--success)" },
                 { key: "dislike", label: "踩", color: "var(--danger)" },
-                { key: "click", label: "点击", color: "var(--brand)" },
+                { key: "click", label: "原文去重", color: "var(--brand)" },
               ]}
             />
           }

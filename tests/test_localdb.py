@@ -220,6 +220,102 @@ async def test_cleanup_uses_last_seen_date_and_strict_30_day_boundary(tmp_path):
     assert old_run_payload == (None, None, "{}")
 
 
+async def test_cleanup_interaction_events_have_independent_rolling_retention(
+    tmp_path,
+):
+    db = tmp_path / "web.sqlite3"
+    await localdb.save_run_localdb(
+        db, "2026-06-28", _run("old-run", [_item("doomed")])
+    )
+    await localdb.save_run_localdb(
+        db, "2026-06-29", _run("edge-run", [_item("retained")])
+    )
+    user = await localdb.create_user(db, "event-cleanup", token="event-cleanup-token")
+    fresh_doomed = await localdb.record_interaction_event(
+        db, user["id"], "doomed", "expand", require_item=True
+    )
+    expired_retained = await localdb.record_interaction_event(
+        db, user["id"], "retained", "expand", require_item=True
+    )
+    boundary_retained = await localdb.record_interaction_event(
+        db, user["id"], "retained", "expand", require_item=True
+    )
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "UPDATE interaction_events SET created_at = ? WHERE id = ?",
+            [
+                ("2026-07-20T00:00:00+00:00", fresh_doomed),
+                ("2026-06-29T11:59:59+00:00", expired_retained),
+                ("2026-06-29T12:00:00+00:00", boundary_retained),
+            ],
+        )
+        connection.commit()
+
+    result = await localdb.cleanup_stale_content(
+        db,
+        as_of=datetime(2026, 7, 29, 12, 0, tzinfo=UTC),
+    )
+
+    assert result.items_deleted == 1
+    assert result.interaction_events_deleted == 1
+    assert await localdb.get_item(db, "doomed") is None
+    assert await localdb.get_item(db, "retained") is not None
+    with sqlite3.connect(db) as connection:
+        events = connection.execute(
+            "SELECT id, item_id FROM interaction_events ORDER BY id"
+        ).fetchall()
+    # The fresh event survives its item's eviction; the event exactly on the
+    # rolling cutoff also survives. Only the independently stale event goes.
+    assert events == [
+        (fresh_doomed, "doomed"),
+        (boundary_retained, "retained"),
+    ]
+
+
+async def test_cleanup_prunes_30_day_events_even_without_item_candidates(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.save_run_localdb(
+        db, "2026-07-23", _run("recent-run", [_item("retained")])
+    )
+    user = await localdb.create_user(db, "event-only-cleanup", token="event-only-token")
+    expired_event_id = await localdb.record_interaction_event(
+        db, user["id"], "retained", "expand", require_item=True
+    )
+    younger_event_id = await localdb.record_interaction_event(
+        db, user["id"], "retained", "expand", require_item=True
+    )
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "UPDATE interaction_events SET created_at = ? WHERE id = ?",
+            [
+                ("2026-06-28T00:00:00+00:00", expired_event_id),
+                ("2026-07-10T00:00:00+00:00", younger_event_id),
+            ],
+        )
+        connection.commit()
+
+    # A custom article-retention window must not change the fixed 30-day raw
+    # event policy. There are no item candidates, so this also covers the
+    # cleanup function's early-return branch.
+    result = await localdb.cleanup_stale_content(
+        db,
+        retention_days=7,
+        as_of=datetime(2026, 7, 29, 12, 0, tzinfo=UTC),
+    )
+
+    assert result.items_deleted == 0
+    assert result.interaction_events_deleted == 1
+    assert result.related_rows_deleted == 1
+    assert await localdb.get_item(db, "retained") is not None
+    with sqlite3.connect(db) as connection:
+        events = connection.execute(
+            "SELECT id, created_at FROM interaction_events"
+        ).fetchall()
+    # Nineteen days old is outside the custom 7-day *content* window but must
+    # stay inside the event table's fixed 30-day window.
+    assert events == [(younger_event_id, "2026-07-10T00:00:00+00:00")]
+
+
 async def test_cleanup_removes_dependents_but_preserves_any_like_or_favorite(tmp_path):
     db = tmp_path / "web.sqlite3"
     doomed = _item("doomed")
@@ -375,6 +471,155 @@ async def test_feedback_unique_constraint_idempotent(tmp_path):
     assert await localdb.list_user_item_feedback(db, user["id"], "item-1") == ["click"]
 
 
+async def test_init_backfills_legacy_click_event_once(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    with sqlite3.connect(db) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nickname TEXT UNIQUE NOT NULL,
+                token TEXT UNIQUE NOT NULL,
+                profile_text TEXT,
+                profile_updated_at TEXT,
+                profile_feedback_cursor INTEGER NOT NULL DEFAULT 0,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                avatar_version TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                item_id TEXT NOT NULL,
+                signal TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (user_id, item_id, signal)
+            );
+            INSERT INTO users (id, nickname, token, created_at)
+            VALUES (1, 'legacy-click', 'legacy-click-token',
+                    '2026-07-20T00:00:00+00:00');
+            """
+        )
+        connection.executemany(
+            """
+            INSERT INTO feedback (user_id, item_id, signal, created_at)
+            VALUES (1, ?, 'click', ?)
+            """,
+            [
+                ("legacy-item", datetime.now(UTC).isoformat()),
+                ("expired-item", "2020-01-01T00:00:00+00:00"),
+            ],
+        )
+        connection.commit()
+
+    # The old database has click feedback but no interaction_events table.
+    await localdb.init_web_db(db)
+    await localdb.init_web_db(db)
+
+    with sqlite3.connect(db) as connection:
+        feedback = connection.execute(
+            """
+            SELECT id, created_at FROM feedback
+            WHERE signal = 'click' AND item_id = 'legacy-item'
+            """
+        ).fetchone()
+        events = connection.execute(
+            """
+            SELECT user_id, item_id, event_type, created_at, legacy_feedback_id
+            FROM interaction_events
+            """
+        ).fetchall()
+        indexes = {
+            row[1] for row in connection.execute("PRAGMA index_list(interaction_events)")
+        }
+    assert events == [
+        (
+            1,
+            "legacy-item",
+            "original_open",
+            feedback[1],
+            feedback[0],
+        )
+    ]
+    assert {
+        "interaction_events_created_idx",
+        "interaction_events_user_type_created_idx",
+    } <= indexes
+
+
+async def test_original_open_raw_events_and_weak_signal_share_one_transaction(
+    tmp_path,
+):
+    db = tmp_path / "web.sqlite3"
+    await localdb.save_run_localdb(db, "2026-07-20", _run("run", [_item("item-1")]))
+    user = await localdb.create_user(db, "raw-click", token="raw-click-token")
+
+    assert await localdb.record_original_open(
+        db, user["id"], "item-1", require_item=True
+    ) is True
+    assert await localdb.record_original_open(
+        db, user["id"], "item-1", require_item=True
+    ) is False
+
+    with sqlite3.connect(db) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM interaction_events WHERE event_type = 'original_open'"
+        ).fetchone()[0] == 2
+        assert connection.execute(
+            "SELECT COUNT(*) FROM feedback WHERE signal = 'click'"
+        ).fetchone()[0] == 1
+    weights = await localdb.list_user_topic_weights(db, user["id"])
+    assert [(row["topic_id"], row["weight"], row["n"]) for row in weights] == [
+        ("ai4s", pytest.approx(0.06), 1)
+    ]
+
+
+async def test_original_open_rolls_back_event_and_feedback_when_rebuild_fails(
+    tmp_path, monkeypatch
+):
+    db = tmp_path / "web.sqlite3"
+    await localdb.save_run_localdb(db, "2026-07-20", _run("run", [_item("item-1")]))
+    user = await localdb.create_user(db, "failed-click", token="failed-click-token")
+
+    async def fail_rebuild(*_args, **_kwargs):
+        raise RuntimeError("rebuild failed")
+
+    monkeypatch.setattr(
+        localdb, "_rebuild_user_topic_weights_in_connection", fail_rebuild
+    )
+    with pytest.raises(RuntimeError, match="rebuild failed"):
+        await localdb.record_original_open(
+            db, user["id"], "item-1", require_item=True
+        )
+
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM interaction_events").fetchone()[
+            0
+        ] == 0
+        assert connection.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM user_topic_weights"
+        ).fetchone()[0] == 0
+
+
+async def test_raw_interactions_do_not_recreate_deleted_user_data(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.save_run_localdb(db, "2026-07-20", _run("run", [_item("item-1")]))
+    user = await localdb.create_user(db, "deleted-event", token="deleted-event-token")
+    assert await localdb.delete_user(db, user["id"]) is True
+
+    assert await localdb.record_original_open(
+        db, user["id"], "item-1", require_item=True
+    ) is None
+    assert await localdb.record_interaction_event(
+        db, user["id"], "item-1", "expand", require_item=True
+    ) is None
+
+    with sqlite3.connect(db) as connection:
+        for table in ("interaction_events", "feedback", "user_topic_weights"):
+            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
 async def test_interaction_write_recheck_prevents_post_cleanup_orphans(tmp_path):
     db = tmp_path / "web.sqlite3"
     await localdb.init_web_db(db)
@@ -396,10 +641,28 @@ async def test_interaction_write_recheck_prevents_post_cleanup_orphans(tmp_path)
             on=True,
             require_item=True,
         )
+    with pytest.raises(StaleContentError):
+        await localdb.record_interaction_event(
+            db,
+            user["id"],
+            "already-cleaned",
+            "expand",
+            require_item=True,
+        )
+    with pytest.raises(StaleContentError):
+        await localdb.record_original_open(
+            db,
+            user["id"],
+            "already-cleaned",
+            require_item=True,
+        )
 
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT COUNT(*) FROM feedback").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM favorites").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM interaction_events").fetchone()[
+            0
+        ] == 0
 
 
 async def test_like_dislike_switch_is_atomic_under_concurrency(tmp_path):
@@ -1515,6 +1778,30 @@ async def test_delete_user_removes_the_avatar_blob(tmp_path):
     assert await localdb.get_user_avatar(db, alice["id"]) is None
     # 只删被删账号的那一张
     assert await localdb.get_user_avatar(db, bob["id"]) is not None
+
+
+async def test_delete_user_removes_only_their_interaction_events(tmp_path):
+    db = tmp_path / "web.sqlite3"
+    await localdb.save_run_localdb(db, "2026-07-20", _run("run", [_item("item-1")]))
+    alice = await localdb.create_user(db, "event-alice", token="event-alice-token")
+    bob = await localdb.create_user(db, "event-bob", token="event-bob-token")
+    await localdb.record_interaction_event(
+        db, alice["id"], "item-1", "expand", require_item=True
+    )
+    await localdb.record_original_open(
+        db, alice["id"], "item-1", require_item=True
+    )
+    await localdb.record_interaction_event(
+        db, bob["id"], "item-1", "expand", require_item=True
+    )
+
+    assert await localdb.delete_user(db, alice["id"]) is True
+
+    with sqlite3.connect(db) as connection:
+        events = connection.execute(
+            "SELECT user_id, event_type FROM interaction_events ORDER BY id"
+        ).fetchall()
+    assert events == [(bob["id"], "expand")]
 
 
 async def test_avatar_storage_totals_sums_byte_sizes(tmp_path):

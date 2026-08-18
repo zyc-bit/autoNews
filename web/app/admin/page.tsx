@@ -21,7 +21,7 @@
 // 图表全部是纯 SVG/CSS（见 components/admin/Primitives.tsx），量级不同的指标
 // 一律分开画（small multiples），不做双轴。
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, type Variants } from "framer-motion";
 import * as adminApi from "@/lib/adminApi";
 import type {
@@ -162,10 +162,50 @@ export default function AdminPage() {
   const [tab, setTab] = useState<AdminTab>("overview");
   const [refreshing, setRefreshing] = useState(false);
   const [loadedAt, setLoadedAt] = useState<string | null>(null);
+  // 当前希望展示的用户与请求序号同步维护：快速切换/关闭时，旧响应不能重新打开旧详情。
+  const detailUserIdRef = useRef<number | null>(null);
+  const detailRequestEpoch = useRef(0);
 
-  const load = useCallback(async () => {
+  const closeDetail = useCallback(() => {
+    detailUserIdRef.current = null;
+    detailRequestEpoch.current += 1;
+    setDetail(null);
+    setDetailLoading(false);
+  }, []);
+
+  const loadUserDetail = useCallback(async (userId: number) => {
+    const epoch = ++detailRequestEpoch.current;
+    if (detailUserIdRef.current !== userId) setDetail(null);
+    detailUserIdRef.current = userId;
+    setDetailLoading(true);
+    try {
+      const nextDetail = await adminApi.getAdminUser(userId);
+      if (epoch !== detailRequestEpoch.current || detailUserIdRef.current !== userId) return;
+      setDetail(nextDetail);
+    } catch (cause) {
+      if (epoch !== detailRequestEpoch.current || detailUserIdRef.current !== userId) return;
+      if (isApiError(cause, 401)) {
+        closeDetail();
+        setGate("locked");
+      } else if (isApiError(cause, 404)) {
+        // 用户在列表加载后被删除，不代表整个管理面板未启用。
+        closeDetail();
+        setError("该用户已不存在，详情已关闭");
+      } else {
+        setError(cause instanceof Error ? cause.message : "加载用户详情失败");
+      }
+    } finally {
+      if (epoch === detailRequestEpoch.current) setDetailLoading(false);
+    }
+  }, [closeDetail]);
+
+  const load = useCallback(async (detailUserId: number | null = null) => {
     setError(null);
     setRefreshing(true);
+    // 详情请求自行处理 404/401，并与面板主请求并行；不能让详情 404 落入下面的
+    // “面板未启用”分支，也不能让它阻止列表与总览更新。
+    const detailPromise =
+      detailUserId === null ? Promise.resolve() : loadUserDetail(detailUserId);
     try {
       const [overviewData, userData, registrationData] = await Promise.all([
         adminApi.getAdminOverview(),
@@ -179,17 +219,26 @@ export default function AdminPage() {
       setGate("ready");
     } catch (cause) {
       if (isApiError(cause, 404)) {
+        closeDetail();
         setGate("disabled");
       } else if (isApiError(cause, 401)) {
+        closeDetail();
         setGate("locked");
       } else {
         setGate("ready");
         setError(cause instanceof Error ? cause.message : "加载失败");
       }
     } finally {
+      await detailPromise;
       setRefreshing(false);
     }
-  }, []);
+  }, [closeDetail, loadUserDetail]);
+
+  /** 顶部手动刷新要连同当前打开的用户详情一起更新，避免继续展示旧快照。 */
+  const refresh = useCallback(
+    () => load(detailUserIdRef.current),
+    [load],
+  );
 
   useEffect(() => {
     void load();
@@ -207,9 +256,9 @@ export default function AdminPage() {
 
   const selectTab = useCallback((next: AdminTab) => {
     setTab(next);
-    setDetail(null);
+    closeDetail();
     window.history.replaceState(null, "", `#${next}`);
-  }, []);
+  }, [closeDetail]);
 
   const alerts = useMemo(
     () => (overview ? buildAlerts(overview, users) : []),
@@ -217,16 +266,13 @@ export default function AdminPage() {
   );
   const severity = useMemo(() => countBySeverity(alerts), [alerts]);
 
-  const openUser = useCallback(async (userId: number) => {
-    setDetailLoading(true);
-    try {
-      setDetail(await adminApi.getAdminUser(userId));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "加载用户详情失败");
-    } finally {
-      setDetailLoading(false);
-    }
-  }, []);
+  const openUser = useCallback(
+    async (userId: number) => {
+      setError(null);
+      await loadUserDetail(userId);
+    },
+    [loadUserDetail],
+  );
 
   const deleteUser = useCallback(
     async (userId: number) => {
@@ -234,7 +280,7 @@ export default function AdminPage() {
       setError(null);
       try {
         await adminApi.deleteAdminUser(userId);
-        setDetail(null);
+        if (detailUserIdRef.current === userId) closeDetail();
         await load();
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "删除用户失败");
@@ -242,7 +288,7 @@ export default function AdminPage() {
         setDeletingUserId(null);
       }
     },
-    [load],
+    [closeDetail, load],
   );
 
   const clearUserAvatar = useCallback(
@@ -252,8 +298,7 @@ export default function AdminPage() {
       try {
         await adminApi.clearAdminUserAvatar(userId);
         // 详情与列表都带 avatarVersion，两份都要刷新才不会显示已清除的头像。
-        setDetail(await adminApi.getAdminUser(userId));
-        await load();
+        await load(detailUserIdRef.current === userId ? userId : null);
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "清除头像失败");
       } finally {
@@ -282,7 +327,7 @@ export default function AdminPage() {
       setOverview(null);
       setUsers([]);
       setRegistrationRequests([]);
-      setDetail(null);
+      closeDetail();
       await load();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "清除共享口令会话失败");
@@ -349,7 +394,7 @@ export default function AdminPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => void load()}
+                  onClick={() => void refresh()}
                   disabled={refreshing}
                   className={`rounded-chip border border-line-2/60 px-2.5 py-1 text-[12px] text-ink-2 transition-colors hover:border-brand/60 hover:text-brand-ink disabled:opacity-50 ${FOCUS_RING}`}
                 >
@@ -396,7 +441,7 @@ export default function AdminPage() {
           <motion.div variants={container} initial="hidden" animate="show">
             {error ? (
               <motion.div variants={item} className="mb-4">
-                <DataError message={error} onRetry={() => void load()} compact />
+                <DataError message={error} onRetry={() => void refresh()} compact />
               </motion.div>
             ) : null}
 
@@ -421,7 +466,7 @@ export default function AdminPage() {
                     <UserDetail
                       key={detail.user?.id ?? "missing-user"}
                       detail={detail}
-                      onClose={() => setDetail(null)}
+                      onClose={closeDetail}
                       onDelete={(userId) => void deleteUser(userId)}
                       deleting={deletingUserId === detail.user?.id}
                       onClearAvatar={(userId) => void clearUserAvatar(userId)}
@@ -472,7 +517,8 @@ export default function AdminPage() {
                     </p>
                   ) : null}
                   <p className="mt-4 pb-2 text-center text-[11px] leading-relaxed text-ink-3">
-                    用户删除操作需二次确认且无法撤销 · 日期均为 UTC 日历日，时刻按北京时间显示
+                    用户删除操作需二次确认且无法撤销 · 访问日期按
+                    {overview.site.analyticsTimezone} 自然日聚合，时刻按北京时间显示
                   </p>
                 </motion.div>
 

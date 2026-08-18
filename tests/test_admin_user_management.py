@@ -12,6 +12,15 @@ from autonews.webapi import COOKIE_NAME, create_app
 
 
 ADMIN_TOKEN = "admin-user-management-0123456789"
+USER_PASSWORD = "managed-user-password"
+
+
+def _credentials(nickname: str) -> dict[str, str]:
+    return {
+        "nickname": nickname,
+        "password": USER_PASSWORD,
+        "passwordConfirmation": USER_PASSWORD,
+    }
 
 
 @pytest.fixture()
@@ -43,7 +52,7 @@ async def test_login_history_records_every_successful_login_and_uses_peer_ip(app
     ):
         first_login = await first.post(
             "/api/users",
-            json={"nickname": "贺泽宇"},
+            json=_credentials("贺泽宇"),
             # Application code must not trust a caller-supplied forwarding
             # header. A trusted reverse proxy is handled by the ASGI server.
             headers={"x-forwarded-for": "203.0.113.99"},
@@ -52,8 +61,12 @@ async def test_login_history_records_every_successful_login_and_uses_peer_ip(app
         user_id = first_login.json()["user"]["id"]
 
         # Reusing a nickname is another successful login, even from the same IP.
-        assert (await first.post("/api/users", json={"nickname": "贺泽宇"})).status_code == 200
-        assert (await second.post("/api/users", json={"nickname": "贺泽宇"})).status_code == 200
+        assert (
+            await first.post("/api/users", json=_credentials("贺泽宇"))
+        ).status_code == 200
+        assert (
+            await second.post("/api/users", json=_credentials("贺泽宇"))
+        ).status_code == 200
 
         await _admin_login(operator)
         response = await operator.get(f"/api/admin/users/{user_id}")
@@ -275,9 +288,11 @@ async def test_admin_delete_atomically_cleans_user_data_and_dangling_references(
         _client(app) as operator,
     ):
         alice_response = await alice_client.post(
-            "/api/users", json={"nickname": "贺泽宇"}
+            "/api/users", json=_credentials("贺泽宇")
         )
-        bob_response = await bob_client.post("/api/users", json={"nickname": "马振翔"})
+        bob_response = await bob_client.post(
+            "/api/users", json=_credentials("马振翔")
+        )
         alice_id = alice_response.json()["user"]["id"]
         bob_id = bob_response.json()["user"]["id"]
         old_alice_token = alice_client.cookies[COOKIE_NAME]
@@ -345,14 +360,18 @@ async def test_admin_delete_atomically_cleans_user_data_and_dangling_references(
 
     # The nickname becomes available again, but it is a new account and audit trail.
     async with _client(app, "203.0.113.44") as replacement:
-        recreated = await replacement.post("/api/users", json={"nickname": "贺泽宇"})
+        recreated = await replacement.post(
+            "/api/users", json=_credentials("贺泽宇")
+        )
     assert recreated.status_code == 200
     assert recreated.json()["user"]["id"] != alice_id
 
 
 async def test_deleting_the_user_logged_into_admin_client_clears_only_user_cookie(app):
     async with _client(app) as client:
-        logged_in = await client.post("/api/users", json={"nickname": "贺泽宇"})
+        logged_in = await client.post(
+            "/api/users", json=_credentials("贺泽宇")
+        )
         user_id = logged_in.json()["user"]["id"]
         await _admin_login(client)
 
@@ -374,7 +393,7 @@ async def test_legacy_non_allowlisted_user_can_login_then_reapply_after_delete(
     )
     async with _client(app) as legacy_client, _client(app) as operator:
         login = await legacy_client.post(
-            "/api/users", json={"nickname": "legacy-colleague"}
+            "/api/users", json=_credentials("legacy-colleague")
         )
         assert login.status_code == 200
         assert login.json()["user"]["id"] == legacy["id"]
@@ -385,7 +404,7 @@ async def test_legacy_non_allowlisted_user_can_login_then_reapply_after_delete(
         ).status_code == 200
 
         recreate = await legacy_client.post(
-            "/api/users", json={"nickname": "legacy-colleague"}
+            "/api/users", json=_credentials("legacy-colleague")
         )
 
     assert recreate.status_code == 202
@@ -420,11 +439,11 @@ async def test_admin_can_clear_one_users_avatar_without_deleting_the_account(app
         _client(app) as operator,
     ):
         alice_id = (
-            await alice.post("/api/users", json={"nickname": "贺泽宇"})
+            await alice.post("/api/users", json=_credentials("贺泽宇"))
         ).json()["user"]["id"]
-        bob_id = (await bob.post("/api/users", json={"nickname": "马振翔"})).json()[
-            "user"
-        ]["id"]
+        bob_id = (
+            await bob.post("/api/users", json=_credentials("马振翔"))
+        ).json()["user"]["id"]
         for client in (alice, bob):
             assert (
                 await client.post("/api/profile/avatar", json=_avatar_payload())
@@ -474,7 +493,7 @@ async def test_admin_clear_avatar_requires_auth_and_preserves_the_disabled_404(
 async def test_admin_user_views_expose_the_avatar_version(app):
     async with _client(app, "198.51.100.43") as alice, _client(app) as operator:
         alice_id = (
-            await alice.post("/api/users", json={"nickname": "贺泽宇"})
+            await alice.post("/api/users", json=_credentials("贺泽宇"))
         ).json()["user"]["id"]
         version = (
             await alice.post("/api/profile/avatar", json=_avatar_payload())
@@ -495,7 +514,7 @@ async def test_admin_overview_reports_avatar_storage(app):
         assert empty["avatars"] == 0
         assert empty["avatarBytes"] == 0
 
-        await alice.post("/api/users", json={"nickname": "贺泽宇"})
+        await alice.post("/api/users", json=_credentials("贺泽宇"))
         await alice.post("/api/profile/avatar", json=_avatar_payload())
 
         totals = (await operator.get("/api/admin/overview")).json()["totals"]

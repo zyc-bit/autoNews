@@ -10,6 +10,17 @@ from autonews.webapi import COOKIE_NAME, create_app
 
 
 ADMIN_TOKEN = "user-role-admin-token-0123456789"
+USER_PASSWORD = "role-user-password"
+
+
+def _credentials(
+    nickname: str, password: str = USER_PASSWORD
+) -> dict[str, str]:
+    return {
+        "nickname": nickname,
+        "password": password,
+        "passwordConfirmation": password,
+    }
 
 
 def _client(app) -> httpx.AsyncClient:
@@ -46,12 +57,14 @@ async def test_users_role_column_migrates_existing_database_idempotently(tmp_pat
     with sqlite3.connect(db_path) as db:
         columns = {row[1]: row for row in db.execute("PRAGMA table_info(users)")}
         row = db.execute(
-            "SELECT nickname, token, is_admin FROM users WHERE nickname = 'legacy'"
+            "SELECT nickname, token, is_admin, password_hash "
+            "FROM users WHERE nickname = 'legacy'"
         ).fetchone()
 
     assert columns["is_admin"][3] == 1  # NOT NULL
     assert columns["is_admin"][4] == "0"  # DEFAULT 0
-    assert row == ("legacy", "legacy-token", 0)
+    assert columns["password_hash"][3] == 0  # nullable legacy setup marker
+    assert row == ("legacy", "legacy-token", 0, None)
 
 
 async def test_role_changes_are_immediate_and_promotion_can_rotate_credentials(
@@ -105,7 +118,9 @@ async def test_admin_user_session_authorizes_panel_and_demotion_revokes_it(
     app = create_app(settings)
 
     async with _client(app) as browser:
-        login = await browser.post("/api/users", json={"nickname": "贺泽宇"})
+        login = await browser.post(
+            "/api/users", json=_credentials("贺泽宇")
+        )
         assert login.status_code == 200
         assert login.json()["user"]["isAdmin"] is False
         user = await localdb.get_user_by_nickname(
@@ -144,7 +159,7 @@ async def test_admin_user_session_authorizes_panel_and_demotion_revokes_it(
         assert (await browser.get("/api/admin/overview")).status_code == 401
 
 
-async def test_admin_nickname_cannot_be_claimed_without_an_elevated_session(
+async def test_admin_password_login_requires_the_correct_password(
     project_root,
 ):
     base = load_project_settings(project_root, require_openai_key=False)
@@ -157,7 +172,9 @@ async def test_admin_nickname_cannot_be_claimed_without_an_elevated_session(
         _client(app) as ordinary,
         _client(app) as recovery,
     ):
-        initial = await original.post("/api/users", json={"nickname": "贺泽宇"})
+        initial = await original.post(
+            "/api/users", json=_credentials("贺泽宇")
+        )
         assert initial.status_code == 200
         old_cookie = original.cookies.get(COOKIE_NAME)
         user = await localdb.get_user_by_nickname(
@@ -174,29 +191,38 @@ async def test_admin_nickname_cannot_be_claimed_without_an_elevated_session(
         assert promoted["token"] != old_cookie
         assert (await original.get("/api/me")).status_code == 401
 
-        claim = await anonymous.post("/api/users", json={"nickname": "贺泽宇"})
-        assert claim.status_code == 403
-        assert "管理员账号" in claim.json()["detail"]
+        claim = await anonymous.post(
+            "/api/users", json=_credentials("贺泽宇", "incorrect-password")
+        )
+        assert claim.status_code == 401
+        assert claim.json() == {"detail": "姓名或密码错误"}
         assert anonymous.cookies.get(COOKIE_NAME) is None
 
         ordinary_login = await ordinary.post(
-            "/api/users", json={"nickname": "马振翔"}
+            "/api/users", json=_credentials("马振翔")
         )
         assert ordinary_login.status_code == 200
         ordinary_cookie = ordinary.cookies.get(COOKIE_NAME)
         blocked_switch = await ordinary.post(
-            "/api/users", json={"nickname": "贺泽宇"}
+            "/api/users", json=_credentials("贺泽宇", "incorrect-password")
         )
-        assert blocked_switch.status_code == 403
+        assert blocked_switch.status_code == 401
         assert ordinary.cookies.get(COOKIE_NAME) == ordinary_cookie
         assert (await ordinary.get("/api/me")).json()["user"]["nickname"] == "马振翔"
+
+        password_login = await anonymous.post(
+            "/api/users", json=_credentials("贺泽宇")
+        )
+        assert password_login.status_code == 200
+        assert password_login.json()["user"]["isAdmin"] is True
+        assert (await anonymous.get("/api/admin/overview")).status_code == 200
 
         admin_login = await recovery.post(
             "/api/admin/session", json={"token": ADMIN_TOKEN}
         )
         assert admin_login.status_code == 200
         recovered = await recovery.post(
-            "/api/users", json={"nickname": "贺泽宇"}
+            "/api/users", json=_credentials("贺泽宇")
         )
         assert recovered.status_code == 200
         assert recovered.json()["user"]["isAdmin"] is True
@@ -204,10 +230,9 @@ async def test_admin_nickname_cannot_be_claimed_without_an_elevated_session(
         assert recovery.cookies.get(COOKIE_NAME) == promoted["token"]
         assert (await recovery.get("/api/admin/overview")).status_code == 200
 
-        # Reissuing the same administrator session is allowed once the caller
-        # already owns that opaque user cookie.
+        # Reissuing the same administrator session still requires its password.
         assert (
-            await recovery.post("/api/users", json={"nickname": "贺泽宇"})
+            await recovery.post("/api/users", json=_credentials("贺泽宇"))
         ).status_code == 200
 
 

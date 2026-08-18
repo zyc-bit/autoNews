@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,6 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 import orjson
@@ -35,8 +37,13 @@ from autonews.storage import report_date
 logger = logging.getLogger(__name__)
 
 _FEEDBACK_SIGNAL_VALUES = {"like": 1.0, "click": 0.3, "dislike": -1.0}
+_INTERACTION_EVENT_TYPES = {"original_open", "expand"}
 FEEDBACK_EMA_LAMBDA = 0.2
 DEFAULT_CONTENT_RETENTION_DAYS = 30
+INTERACTION_EVENT_RETENTION_DAYS = 30
+PAGE_VIEW_EVENT_RETENTION_DAYS = 90
+PAGE_VIEW_ANALYTICS_DAYS = 30
+PAGE_VIEW_ANALYTICS_TIMEZONE_META_KEY = "page_view_analytics_timezone"
 MAX_REGISTRATION_REJECTIONS_PER_IP = 3
 REDACTED_REGISTRATION_NICKNAME = "[redacted]"
 # Board limits are duplicated in the HTTP request models so direct data-layer
@@ -58,6 +65,11 @@ CREATE TABLE IF NOT EXISTS runs (
     summary_markdown TEXT,
     brief_zh TEXT,
     metadata_json TEXT
+);
+CREATE TABLE IF NOT EXISTS app_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS items (
     id TEXT PRIMARY KEY,
@@ -101,6 +113,10 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     nickname TEXT UNIQUE NOT NULL,
     token TEXT UNIQUE NOT NULL,
+    -- NULL marks an account created before password login (or approved but
+    -- not yet claimed).  The first successful setup writes an Argon2id hash
+    -- and rotates token in one transaction.
+    password_hash TEXT,
     profile_text TEXT,
     profile_updated_at TEXT,
     profile_feedback_cursor INTEGER NOT NULL DEFAULT 0,
@@ -159,6 +175,48 @@ CREATE TABLE IF NOT EXISTS feedback (
     UNIQUE (user_id, item_id, signal)
 );
 CREATE INDEX IF NOT EXISTS feedback_item_id_idx ON feedback (item_id, signal);
+-- Append-only interaction events preserve real activity volume separately
+-- from ``feedback``.  A click feedback row remains the idempotent weak
+-- personalization signal, while every original-open/expand request gets its
+-- own event row. ``item_id`` intentionally has no foreign key: recent events
+-- survive article eviction until their own retention window expires.
+CREATE TABLE IF NOT EXISTS interaction_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    item_id TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK(event_type IN ('original_open', 'expand')),
+    created_at TEXT NOT NULL,
+    legacy_feedback_id INTEGER UNIQUE
+);
+CREATE INDEX IF NOT EXISTS interaction_events_user_type_created_idx
+    ON interaction_events (user_id, event_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS interaction_events_created_idx
+    ON interaction_events (created_at);
+-- Page views are deliberately separate from article interactions.  They cover
+-- anonymous and authenticated navigation, use a client event id for retry
+-- idempotency, and retain only hashes of the server-issued visitor/session
+-- cookies. ``analytics_date`` is the configured local calendar date while
+-- ``created_at`` remains an absolute UTC instant.
+CREATE TABLE IF NOT EXISTS page_view_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT UNIQUE NOT NULL,
+    user_id INTEGER,
+    visitor_hash TEXT NOT NULL,
+    session_hash TEXT NOT NULL,
+    path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    analytics_date TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS page_view_events_created_idx
+    ON page_view_events (created_at);
+CREATE INDEX IF NOT EXISTS page_view_events_date_idx
+    ON page_view_events (analytics_date);
+CREATE INDEX IF NOT EXISTS page_view_events_user_date_idx
+    ON page_view_events (user_id, analytics_date, created_at DESC);
+CREATE INDEX IF NOT EXISTS page_view_events_visitor_date_idx
+    ON page_view_events (visitor_hash, analytics_date);
+CREATE INDEX IF NOT EXISTS page_view_events_session_date_idx
+    ON page_view_events (session_hash, analytics_date);
 CREATE TABLE IF NOT EXISTS favorites (
     user_id INTEGER NOT NULL,
     item_id TEXT NOT NULL,
@@ -355,6 +413,57 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _interaction_analytics_cutoff() -> str:
+    """UTC ISO lower bound shared by every rolling interaction aggregate."""
+
+    return (
+        datetime.now(UTC) - timedelta(days=INTERACTION_EVENT_RETENTION_DAYS)
+    ).isoformat()
+
+
+def _analytics_calendar_window(
+    timezone_name: str,
+    *,
+    days: int = PAGE_VIEW_ANALYTICS_DAYS,
+    now: datetime | None = None,
+) -> tuple[list[str], str, str]:
+    """Return local calendar dates plus their half-open UTC time bounds."""
+
+    if days < 1:
+        raise ValueError("analytics days must be at least 1")
+    zone = ZoneInfo(timezone_name)
+    reference = now or datetime.now(UTC)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=UTC)
+    local_today = reference.astimezone(zone).date()
+    first = local_today - timedelta(days=days - 1)
+    after_last = local_today + timedelta(days=1)
+    first_local = datetime(first.year, first.month, first.day, tzinfo=zone)
+    after_last_local = datetime(
+        after_last.year,
+        after_last.month,
+        after_last.day,
+        tzinfo=zone,
+    )
+    window = [
+        (first + timedelta(days=offset)).isoformat() for offset in range(days)
+    ]
+    return (
+        window,
+        first_local.astimezone(UTC).isoformat(),
+        after_last_local.astimezone(UTC).isoformat(),
+    )
+
+
+def _analytics_date(created_at: str, timezone_name: str) -> str:
+    """Convert one stored UTC instant to the configured analytics date."""
+
+    parsed = datetime.fromisoformat(created_at)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(ZoneInfo(timezone_name)).date().isoformat()
+
+
 def _json_dumps(value: object) -> str:
     return orjson.dumps(value).decode("utf-8")
 
@@ -453,6 +562,96 @@ async def init_web_db(db_path: Path) -> None:
                 await asyncio.sleep(_INIT_RETRY_DELAYS[attempt])
 
 
+async def ensure_page_view_analytics_timezone(
+    db_path: Path, timezone_name: str
+) -> bool:
+    """Re-bucket retained page views once when the configured timezone changes.
+
+    Returns ``True`` when the metadata value changed (including first setup).
+    The metadata check and every date rewrite share ``BEGIN IMMEDIATE`` so two
+    workers starting together cannot both scan/rewrite the event table.  The
+    unchanged fast path reads only the one metadata row.
+
+    ``init_web_db`` must be called first so both the metadata and event tables
+    exist.  Settings validation normally checks the IANA name; resolving it
+    again here keeps direct data-layer callers fail-fast too.
+    """
+
+    zone = ZoneInfo(timezone_name)
+
+    def analytics_date_for_zone(created_at: str) -> str:
+        parsed = datetime.fromisoformat(created_at)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(zone).date().isoformat()
+
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT value FROM app_metadata WHERE key = ?",
+                (PAGE_VIEW_ANALYTICS_TIMEZONE_META_KEY,),
+            )
+            row = await cursor.fetchone()
+            if row is not None and row["value"] == timezone_name:
+                await db.commit()
+                return False
+
+            # A connection-local SQLite function streams the rewrite without
+            # materialising up to 90 days of raw events in Python memory.
+            await db.create_function(
+                "autonews_analytics_date",
+                1,
+                analytics_date_for_zone,
+                deterministic=True,
+            )
+            await db.execute(
+                """
+                UPDATE page_view_events
+                SET analytics_date = autonews_analytics_date(created_at)
+                """
+            )
+            await db.execute(
+                """
+                INSERT INTO app_metadata (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    PAGE_VIEW_ANALYTICS_TIMEZONE_META_KEY,
+                    timezone_name,
+                    _utc_now(),
+                ),
+            )
+            await db.commit()
+            return True
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+def _restrict_db_file_permissions(db_path: Path) -> None:
+    """Keep session credentials and password hashes private on POSIX hosts."""
+
+    if os.name != "posix":
+        return
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ):
+        try:
+            candidate.chmod(0o600)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise LocalDbError(
+                f"cannot restrict local database permissions for {candidate}: {exc}"
+            ) from exc
+
+
 async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
     """Detect/rebuild the inbox schema while the caller holds a write lock.
 
@@ -526,10 +725,40 @@ async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _backfill_legacy_click_events_locked(db: aiosqlite.Connection) -> None:
+    """Create one raw original-open event for each retained pre-event click.
+
+    ``legacy_feedback_id`` is also attached to the first event written by the
+    new click path.  Consequently this migration can run at every startup
+    without mistaking a current click signal for legacy data and adding an
+    extra event later. Clicks already outside the raw-event window are skipped
+    so startup cannot resurrect an event that retention already removed.
+    """
+
+    if not db.in_transaction:
+        raise RuntimeError("interaction-event backfill requires a transaction")
+    cutoff_at = datetime.now(UTC) - timedelta(days=INTERACTION_EVENT_RETENTION_DAYS)
+    await db.execute(
+        """
+        INSERT OR IGNORE INTO interaction_events (
+            user_id, item_id, event_type, created_at, legacy_feedback_id
+        )
+        SELECT f.user_id, f.item_id, 'original_open', f.created_at, f.id
+        FROM feedback f
+        JOIN users u ON u.id = f.user_id
+        WHERE f.signal = 'click' AND f.created_at >= ?
+        """,
+        (cutoff_at.isoformat(),),
+    )
+
+
 async def _init_web_db_locked(db_path: Path) -> None:
     """Initialize/migrate one database while its per-path lock is held."""
 
     async with _connect(db_path) as db:
+        # aiosqlite may have just created the main file using the caller's
+        # umask. Tighten it before WAL/SHM sidecars are created.
+        _restrict_db_file_permissions(db_path)
         await db.execute("PRAGMA journal_mode=WAL")
         await db.executescript(SCHEMA_DDL)
         # ``notifications`` originally only supported comment replies and its
@@ -541,6 +770,7 @@ async def _init_web_db_locked(db_path: Path) -> None:
         await db.execute("BEGIN IMMEDIATE")
         try:
             await _ensure_notification_schema_locked(db)
+            await _backfill_legacy_click_events_locked(db)
             await db.commit()
         except BaseException:
             await db.rollback()
@@ -593,6 +823,8 @@ async def _init_web_db_locked(db_path: Path) -> None:
             )
         if "avatar_version" not in user_columns:
             await db.execute("ALTER TABLE users ADD COLUMN avatar_version TEXT")
+        if "password_hash" not in user_columns:
+            await db.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
 
         cursor = await db.execute("PRAGMA table_info(comments)")
         columns = {row["name"] for row in await cursor.fetchall()}
@@ -830,6 +1062,7 @@ async def _init_web_db_locked(db_path: Path) -> None:
             """
         )
         await db.commit()
+        _restrict_db_file_permissions(db_path)
 
 
 def run_row_from_newsrun(run: NewsRun, date: str) -> dict[str, Any]:
@@ -1287,6 +1520,7 @@ async def create_user(db_path: Path, nickname: str, *, token: str) -> dict[str, 
         "id": user_id,
         "nickname": nickname,
         "token": token,
+        "password_hash": None,
         "is_admin": False,
         "created_at": created_at,
     }
@@ -1335,6 +1569,7 @@ async def create_or_get_user(
                 "id": user_id,
                 "nickname": nickname,
                 "token": token,
+                "password_hash": None,
                 "profile_text": None,
                 "profile_updated_at": None,
                 "profile_feedback_cursor": 0,
@@ -1374,6 +1609,54 @@ async def list_users(db_path: Path) -> list[dict[str, Any]]:
         cursor = await db.execute("SELECT * FROM users ORDER BY id ASC")
         rows = await cursor.fetchall()
     return [_decode_user_row(row) for row in rows]
+
+
+async def set_initial_user_password(
+    db_path: Path,
+    user_id: int,
+    *,
+    password_hash: str,
+    allow_admin_setup: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Atomically set a missing password and rotate the user's session token.
+
+    Returns ``(status, user)`` where status is one of ``set``,
+    ``already_set``, ``admin_authorization_required``, or ``missing``.  A
+    concurrent caller that loses the first-set race receives ``already_set``
+    and must authenticate against the winning hash before any cookie is
+    issued.  Administrator accounts need an existing user session or the
+    shared recovery session; the data-layer recheck closes a promotion race.
+    """
+
+    if not password_hash:
+        raise ValueError("password_hash is required")
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return "missing", None
+            if row["password_hash"]:
+                await db.commit()
+                return "already_set", _decode_user_row(row)
+            if bool(row["is_admin"]) and not allow_admin_setup:
+                await db.rollback()
+                return "admin_authorization_required", _decode_user_row(row)
+
+            await db.execute(
+                "UPDATE users SET password_hash = ?, token = ? WHERE id = ?",
+                (password_hash, new_user_token(), user_id),
+            )
+            cursor = await db.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+            updated = await cursor.fetchone()
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    return "set", _decode_user_row(updated)
 
 
 async def set_user_admin(
@@ -1814,7 +2097,12 @@ async def reject_registration_request(
 
 
 async def record_user_login(
-    db_path: Path, user_id: int, *, ip_address: str
+    db_path: Path,
+    user_id: int,
+    *,
+    ip_address: str,
+    analytics_visitor_hash: str | None = None,
+    analytics_session_hash: str | None = None,
 ) -> dict[str, Any] | None:
     """Append one successful nickname login event.
 
@@ -1826,17 +2114,36 @@ async def record_user_login(
 
     logged_in_at = _utc_now()
     async with _connect(db_path) as db:
-        cursor = await db.execute(
-            """
-            INSERT INTO user_login_history (user_id, ip_address, logged_in_at)
-            SELECT id, ?, ? FROM users WHERE id = ?
-            """,
-            (ip_address, logged_in_at, user_id),
-        )
-        await db.commit()
-        login_id = cursor.lastrowid if cursor.rowcount == 1 else None
-    if login_id is None:
-        return None
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                """
+                INSERT INTO user_login_history (user_id, ip_address, logged_in_at)
+                SELECT id, ?, ? FROM users WHERE id = ?
+                """,
+                (ip_address, logged_in_at, user_id),
+            )
+            login_id = cursor.lastrowid if cursor.rowcount == 1 else None
+            if login_id is None:
+                await db.rollback()
+                return None
+            if analytics_visitor_hash and analytics_session_hash:
+                # Attribute only anonymous views in this exact browser session.
+                # Existing rows owned by another account are never overwritten.
+                await db.execute(
+                    """
+                    UPDATE page_view_events
+                    SET user_id = ?
+                    WHERE user_id IS NULL
+                      AND visitor_hash = ?
+                      AND session_hash = ?
+                    """,
+                    (user_id, analytics_visitor_hash, analytics_session_hash),
+                )
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
     return {
         "id": login_id,
         "user_id": user_id,
@@ -1862,6 +2169,60 @@ async def list_user_login_history(
         )
         rows = await cursor.fetchall()
     return [dict(row) for row in rows]
+
+
+async def record_page_view(
+    db_path: Path,
+    *,
+    event_id: str,
+    user_id: int | None,
+    visitor_hash: str,
+    session_hash: str,
+    path: str,
+    analytics_timezone: str,
+    created_at: str | None = None,
+) -> bool:
+    """Idempotently append one anonymous or authenticated page view.
+
+    The raw cookie tokens never reach this layer.  ``event_id`` is globally
+    unique so a keepalive retry cannot inflate PV.  If an account disappears
+    while an authenticated request waits for SQLite's write lock, the page view
+    is retained as anonymous rather than leaving an orphaned user id.
+    """
+
+    observed_at = created_at or _utc_now()
+    analytics_date = _analytics_date(observed_at, analytics_timezone)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            effective_user_id = user_id
+            if effective_user_id is not None and not await _user_exists_in_write_transaction(
+                db, effective_user_id
+            ):
+                effective_user_id = None
+            cursor = await db.execute(
+                """
+                INSERT OR IGNORE INTO page_view_events (
+                    event_id, user_id, visitor_hash, session_hash, path,
+                    created_at, analytics_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    effective_user_id,
+                    visitor_hash,
+                    session_hash,
+                    path,
+                    observed_at,
+                    analytics_date,
+                ),
+            )
+            recorded = cursor.rowcount > 0
+            await db.commit()
+            return recorded
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 async def delete_user(db_path: Path, user_id: int) -> bool:
@@ -1954,6 +2315,8 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
             )
 
             for table in (
+                "page_view_events",
+                "interaction_events",
                 "feedback",
                 "favorites",
                 "comments",
@@ -2011,6 +2374,7 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
 
 
 async def user_stats(db_path: Path, user_id: int) -> dict[str, int]:
+    interaction_cutoff = _interaction_analytics_cutoff()
     async with _connect(db_path) as db:
         cursor = await db.execute(
             """
@@ -2025,6 +2389,18 @@ async def user_stats(db_path: Path, user_id: int) -> dict[str, int]:
             "SELECT COUNT(*) AS n FROM favorites WHERE user_id = ?", (user_id,)
         )
         favorite_row = await cursor.fetchone()
+        cursor = await db.execute(
+            """
+            SELECT event_type, COUNT(*) AS n
+            FROM interaction_events
+            WHERE user_id = ? AND created_at >= ?
+            GROUP BY event_type
+            """,
+            (user_id, interaction_cutoff),
+        )
+        interaction_counts = {
+            row["event_type"]: int(row["n"]) for row in await cursor.fetchall()
+        }
     like_count = counts.get("like", 0)
     dislike_count = counts.get("dislike", 0)
     click_count = counts.get("click", 0)
@@ -2033,6 +2409,8 @@ async def user_stats(db_path: Path, user_id: int) -> dict[str, int]:
         "like_count": like_count,
         "dislike_count": dislike_count,
         "click_count": click_count,
+        "original_open_count_30d": interaction_counts.get("original_open", 0),
+        "expand_count_30d": interaction_counts.get("expand", 0),
         "favorite_count": favorite_row["n"] if favorite_row else 0,
     }
 
@@ -2068,6 +2446,16 @@ async def _require_item_in_write_transaction(
         raise StaleContentError("item no longer exists")
 
 
+async def _user_exists_in_write_transaction(
+    db: aiosqlite.Connection,
+    user_id: int,
+) -> bool:
+    """Recheck identity after taking the interaction write lock."""
+
+    cursor = await db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,))
+    return await cursor.fetchone() is not None
+
+
 async def add_feedback(
     db_path: Path,
     user_id: int,
@@ -2091,6 +2479,107 @@ async def add_feedback(
         )
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def record_original_open(
+    db_path: Path,
+    user_id: int,
+    item_id: str,
+    *,
+    ema_lambda: float = FEEDBACK_EMA_LAMBDA,
+    require_item: bool = False,
+) -> bool | None:
+    """Record one raw open and its idempotent weak feedback atomically.
+
+    Every call appends one ``original_open`` event.  The ``click`` feedback
+    row remains unique per user/item and only its first insertion changes the
+    topic profile.  Event insertion, feedback insertion, and the exact profile
+    replay share one transaction so callers never observe a partial click.
+
+    Returns ``True`` when this call inserted the weak feedback row, ``False``
+    when only a repeated raw event was added, and ``None`` if the user was
+    deleted before the transaction acquired its lock.
+    """
+
+    if not 0.0 < ema_lambda <= 1.0:
+        raise ValueError("ema_lambda must be in (0, 1]")
+    now = _utc_now()
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            if not await _user_exists_in_write_transaction(db, user_id):
+                await db.rollback()
+                return None
+            if require_item:
+                await _require_item_in_write_transaction(db, item_id)
+            feedback_cursor = await db.execute(
+                """
+                INSERT OR IGNORE INTO feedback
+                    (user_id, item_id, signal, created_at)
+                VALUES (?, ?, 'click', ?)
+                """,
+                (user_id, item_id, now),
+            )
+            feedback_added = feedback_cursor.rowcount > 0
+            legacy_feedback_id = (
+                int(feedback_cursor.lastrowid) if feedback_added else None
+            )
+            await db.execute(
+                """
+                INSERT INTO interaction_events (
+                    user_id, item_id, event_type, created_at, legacy_feedback_id
+                )
+                VALUES (?, ?, 'original_open', ?, ?)
+                """,
+                (user_id, item_id, now, legacy_feedback_id),
+            )
+            if feedback_added:
+                await _rebuild_user_topic_weights_in_connection(
+                    db,
+                    user_id,
+                    ema_lambda=ema_lambda,
+                )
+            await db.commit()
+            return feedback_added
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def record_interaction_event(
+    db_path: Path,
+    user_id: int,
+    item_id: str,
+    event_type: str,
+    *,
+    require_item: bool = False,
+) -> int | None:
+    """Append one raw event; return ``None`` if its user was just deleted."""
+
+    if event_type not in _INTERACTION_EVENT_TYPES:
+        raise ValueError(f"unsupported interaction event type: {event_type}")
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            if not await _user_exists_in_write_transaction(db, user_id):
+                await db.rollback()
+                return None
+            if require_item:
+                await _require_item_in_write_transaction(db, item_id)
+            cursor = await db.execute(
+                """
+                INSERT INTO interaction_events
+                    (user_id, item_id, event_type, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, item_id, event_type, _utc_now()),
+            )
+            event_id = int(cursor.lastrowid)
+            await db.commit()
+            return event_id
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 async def remove_feedback(
@@ -4176,6 +4665,8 @@ class ContentCleanupResult:
     favorites_deleted: int = 0
     comments_deleted: int = 0
     notifications_deleted: int = 0
+    interaction_events_deleted: int = 0
+    page_view_events_deleted: int = 0
     user_editions_updated: int = 0
     runs_scrubbed: int = 0
     runs_deleted: int = 0
@@ -4189,16 +4680,18 @@ class ContentCleanupResult:
             + self.favorites_deleted
             + self.comments_deleted
             + self.notifications_deleted
+            + self.interaction_events_deleted
+            + self.page_view_events_deleted
         )
 
 
-def _retention_reference_date(value: date | datetime | None) -> date:
+def _retention_reference_datetime(value: date | datetime | None) -> datetime:
     if value is None:
-        return datetime.now(UTC).date()
+        return datetime.now(UTC)
     if isinstance(value, datetime):
         aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return aware.astimezone(UTC).date()
-    return value
+        return aware.astimezone(UTC)
+    return datetime(value.year, value.month, value.day, tzinfo=UTC)
 
 
 async def cleanup_stale_content(
@@ -4224,7 +4717,14 @@ async def cleanup_stale_content(
 
     if retention_days < 1:
         raise ValueError("retention_days must be at least 1")
-    cutoff_date = _retention_reference_date(as_of) - timedelta(days=retention_days)
+    reference_at = _retention_reference_datetime(as_of)
+    cutoff_date = reference_at.date() - timedelta(days=retention_days)
+    event_cutoff_at = reference_at - timedelta(
+        days=INTERACTION_EVENT_RETENTION_DAYS
+    )
+    page_view_cutoff_at = reference_at - timedelta(
+        days=PAGE_VIEW_EVENT_RETENTION_DAYS
+    )
 
     try:
         await init_web_db(db_path)
@@ -4235,6 +4735,26 @@ async def cleanup_stale_content(
             await db.execute("PRAGMA secure_delete=ON")
             await db.execute("BEGIN IMMEDIATE")
             try:
+                # Raw interaction volume has its own rolling retention clock.
+                # It is intentionally unrelated to item eviction: a recent
+                # event can outlive its article, while an old event is removed
+                # even when a like/favorite protects the article indefinitely.
+                cursor = await db.execute(
+                    """
+                    DELETE FROM interaction_events
+                    WHERE created_at < ?
+                    """,
+                    (event_cutoff_at.isoformat(),),
+                )
+                interaction_events_deleted = max(0, cursor.rowcount)
+                cursor = await db.execute(
+                    """
+                    DELETE FROM page_view_events
+                    WHERE created_at < ?
+                    """,
+                    (page_view_cutoff_at.isoformat(),),
+                )
+                page_view_events_deleted = max(0, cursor.rowcount)
                 await db.execute(
                     """
                     CREATE TEMP TABLE retention_candidates (
@@ -4337,6 +4857,8 @@ async def cleanup_stale_content(
                     return ContentCleanupResult(
                         cutoff_date=cutoff_date,
                         deleted_item_ids=deleted_item_ids,
+                        interaction_events_deleted=interaction_events_deleted,
+                        page_view_events_deleted=page_view_events_deleted,
                         runs_scrubbed=runs_scrubbed,
                         runs_deleted=runs_deleted,
                     )
@@ -4474,6 +4996,8 @@ async def cleanup_stale_content(
                     favorites_deleted=favorites_deleted,
                     comments_deleted=comments_deleted,
                     notifications_deleted=notifications_deleted,
+                    interaction_events_deleted=interaction_events_deleted,
+                    page_view_events_deleted=page_view_events_deleted,
                     user_editions_updated=user_editions_updated,
                     runs_scrubbed=runs_scrubbed,
                     runs_deleted=runs_deleted,
@@ -4572,17 +5096,66 @@ async def merge_item_last_seen_dates(
 # ---------------------------------------------------------------------------
 #
 # 这些聚合查询只服务于 /admin 监控面板且全部只读；用户删除另走独立事务。
-# 它们从不 SELECT
-# ``users.token``：那是用户的登录凭据，不能出现在任何面板响应里。
-# ``feedback``/``comments``/``favorites`` 的 ``created_at`` 与 ``report_date``
-# 同为 UTC 日历日（见 ``storage.report_date``），所以按 ``substr(created_at,1,10)``
-# 切片可以和日报日期直接对齐。
+# 它们从不 SELECT ``users.token`` 或 ``users.password_hash``：两者都是用户
+# 的认证凭据，不能出现在任何面板响应里。
+# 互动时间戳以 UTC 保存，逐日面板统一转换到配置的 analytics 时区；日报
+# ``report_date`` 仍沿用管线自己的日期键。
 
 # 面板列表类查询的默认上限，避免库变大后一次性拉全表。
 ADMIN_RUNS_LIMIT = 30
 ADMIN_COMMENTS_LIMIT = 30
 ADMIN_TOP_ITEMS_LIMIT = 15
-ADMIN_ACTIVITY_DAYS = 14
+ADMIN_TOP_PAGES_LIMIT = 10
+ADMIN_USER_TOP_PATHS_LIMIT = 3
+ADMIN_ACTIVITY_DAYS = PAGE_VIEW_ANALYTICS_DAYS
+
+_PAGE_VIEW_IDENTITY_CTES = """
+    WITH window_events AS (
+        SELECT user_id, visitor_hash, session_hash, path, analytics_date,
+               created_at
+        FROM page_view_events
+        WHERE analytics_date >= ? AND analytics_date <= ?
+    ),
+    visitor_users AS (
+        SELECT visitor_hash,
+               CASE WHEN COUNT(DISTINCT user_id) = 1 THEN MIN(user_id) END
+                   AS inferred_user_id
+        FROM window_events
+        WHERE user_id IS NOT NULL
+        GROUP BY visitor_hash
+    ),
+    identified AS (
+        SELECT e.*,
+               COALESCE(e.user_id, vu.inferred_user_id) AS attributed_user_id
+        FROM window_events e
+        LEFT JOIN visitor_users vu ON vu.visitor_hash = e.visitor_hash
+    )
+"""
+
+_PAGE_VIEW_DAILY_IDENTITY_CTES = """
+    WITH window_events AS (
+        SELECT user_id, visitor_hash, session_hash, path, analytics_date,
+               created_at
+        FROM page_view_events
+        WHERE analytics_date >= ? AND analytics_date <= ?
+    ),
+    visitor_users AS (
+        SELECT analytics_date, visitor_hash,
+               CASE WHEN COUNT(DISTINCT user_id) = 1 THEN MIN(user_id) END
+                   AS inferred_user_id
+        FROM window_events
+        WHERE user_id IS NOT NULL
+        GROUP BY analytics_date, visitor_hash
+    ),
+    identified AS (
+        SELECT e.*,
+               COALESCE(e.user_id, vu.inferred_user_id) AS attributed_user_id
+        FROM window_events e
+        LEFT JOIN visitor_users vu
+          ON vu.analytics_date = e.analytics_date
+         AND vu.visitor_hash = e.visitor_hash
+    )
+"""
 
 _ADMIN_USER_COLUMNS = """
     u.id, u.nickname, u.is_admin, u.created_at, u.profile_updated_at,
@@ -4612,16 +5185,26 @@ async def admin_get_user(db_path: Path, user_id: int) -> dict[str, Any] | None:
     return user
 
 
-async def admin_totals(db_path: Path) -> dict[str, Any]:
+async def admin_totals(
+    db_path: Path, *, analytics_timezone: str = "Asia/Shanghai"
+) -> dict[str, Any]:
     """Site-wide row counts, including per-status breakdowns."""
+
+    interaction_cutoff = _interaction_analytics_cutoff()
+    analytics_window, _, _ = _analytics_calendar_window(analytics_timezone)
+    analytics_first, analytics_last = analytics_window[0], analytics_window[-1]
 
     async def scalar(db: aiosqlite.Connection, query: str) -> int:
         cursor = await db.execute(query)
         row = await cursor.fetchone()
         return int(row[0] if row else 0)
 
-    async def grouped(db: aiosqlite.Connection, query: str) -> dict[str, int]:
-        cursor = await db.execute(query)
+    async def grouped(
+        db: aiosqlite.Connection,
+        query: str,
+        params: tuple[Any, ...] = (),
+    ) -> dict[str, int]:
+        cursor = await db.execute(query, params)
         return {str(row[0]): int(row[1]) for row in await cursor.fetchall()}
 
     async with _connect(db_path) as db:
@@ -4643,6 +5226,12 @@ async def admin_totals(db_path: Path) -> dict[str, Any]:
             "feedback_by_signal": await grouped(
                 db, "SELECT signal, COUNT(*) FROM feedback GROUP BY signal"
             ),
+            "interaction_events_by_type_30d": await grouped(
+                db,
+                "SELECT event_type, COUNT(*) FROM interaction_events"
+                " WHERE created_at >= ? GROUP BY event_type",
+                (interaction_cutoff,),
+            ),
             "user_sources_by_status": await grouped(
                 db, "SELECT status, COUNT(*) FROM user_sources GROUP BY status"
             ),
@@ -4655,19 +5244,93 @@ async def admin_totals(db_path: Path) -> dict[str, Any]:
                 db, "SELECT status, COUNT(*) FROM source_requests GROUP BY status"
             ),
         }
+        cursor = await db.execute(
+            _PAGE_VIEW_IDENTITY_CTES
+            + """
+            SELECT COUNT(*) AS page_views,
+                   COUNT(DISTINCT session_hash) AS sessions,
+                   COUNT(DISTINCT CASE WHEN attributed_user_id IS NOT NULL
+                                       THEN attributed_user_id END)
+                       AS registered_visitors,
+                   COUNT(DISTINCT CASE WHEN attributed_user_id IS NULL
+                                       THEN visitor_hash END)
+                       AS anonymous_visitors
+            FROM identified
+            """,
+            (analytics_first, analytics_last),
+        )
+        page_views = await cursor.fetchone()
     totals["feedback"] = sum(totals["feedback_by_signal"].values())
+    totals["interaction_events_30d"] = sum(
+        totals["interaction_events_by_type_30d"].values()
+    )
+    registered_visitors = int(page_views["registered_visitors"] or 0)
+    anonymous_visitors = int(page_views["anonymous_visitors"] or 0)
+    totals.update(
+        {
+            "page_views_30d": int(page_views["page_views"] or 0),
+            "unique_visitors_30d": registered_visitors + anonymous_visitors,
+            "sessions_30d": int(page_views["sessions"] or 0),
+            "registered_visitors_30d": registered_visitors,
+            "anonymous_visitors_30d": anonymous_visitors,
+        }
+    )
     return totals
 
 
-async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
+async def admin_top_pages(
+    db_path: Path,
+    *,
+    analytics_timezone: str = "Asia/Shanghai",
+    limit: int = ADMIN_TOP_PAGES_LIMIT,
+) -> list[dict[str, Any]]:
+    """Most-viewed frontend paths in the current local 30-day window."""
+
+    window, _, _ = _analytics_calendar_window(analytics_timezone)
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            _PAGE_VIEW_IDENTITY_CTES
+            + """
+            SELECT path, COUNT(*) AS page_views,
+                   COUNT(DISTINCT session_hash) AS sessions,
+                   COUNT(DISTINCT CASE WHEN attributed_user_id IS NOT NULL
+                                       THEN attributed_user_id END)
+                       AS registered_visitors,
+                   COUNT(DISTINCT CASE WHEN attributed_user_id IS NULL
+                                       THEN visitor_hash END)
+                       AS anonymous_visitors
+            FROM identified
+            GROUP BY path
+            ORDER BY page_views DESC, path ASC
+            LIMIT ?
+            """,
+            (window[0], window[-1], limit),
+        )
+        rows = await cursor.fetchall()
+    pages = []
+    for row in rows:
+        entry = dict(row)
+        entry["unique_visitors"] = int(entry.pop("registered_visitors")) + int(
+            entry.pop("anonymous_visitors")
+        )
+        pages.append(entry)
+    return pages
+
+
+async def admin_list_users(
+    db_path: Path, *, analytics_timezone: str = "Asia/Shanghai"
+) -> list[dict[str, Any]]:
     """Per-user activity aggregates in one pass (no N+1 over ``user_stats``).
 
-    ``last_active_at`` is the newest of that user's feedback, favorite, and
-    comment timestamps; SQLite's multi-argument ``MAX`` is scalar, and the
-    ``''`` fallbacks sort below any ISO timestamp, so an entirely inactive
-    user yields ``''`` which is normalised to ``None`` here.
+    ``last_active_at`` is the newest of that user's feedback, recent raw
+    interaction, favorite, and comment timestamps; SQLite's multi-argument
+    ``MAX`` is scalar, and the ``''`` fallbacks sort below any ISO timestamp,
+    so an entirely inactive user yields ``''`` which is normalised to ``None``.
     """
 
+    interaction_cutoff = _interaction_analytics_cutoff()
+    analytics_window, _, _ = _analytics_calendar_window(analytics_timezone)
+    analytics_first, analytics_last = analytics_window[0], analytics_window[-1]
     async with _connect(db_path) as db:
         cursor = await db.execute(
             f"""
@@ -4675,6 +5338,9 @@ async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
                    COALESCE(fb.like_count, 0) AS like_count,
                    COALESCE(fb.dislike_count, 0) AS dislike_count,
                    COALESCE(fb.click_count, 0) AS click_count,
+                   COALESCE(ev.original_open_count, 0)
+                       AS original_open_count_30d,
+                   COALESCE(ev.expand_count, 0) AS expand_count_30d,
                    COALESCE(fav.n, 0) AS favorite_count,
                    COALESCE(cm.n, 0) AS comment_count,
                    COALESCE(src.n, 0) AS source_count,
@@ -4685,8 +5351,13 @@ async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
                    ed.report_date AS latest_edition_date,
                    ed.item_count AS latest_edition_item_count,
                    ed.is_complete AS latest_edition_complete,
+                   COALESCE(pv.page_view_count, 0) AS page_view_count_30d,
+                   COALESCE(pv.session_count, 0) AS session_count_30d,
+                   COALESCE(pv.active_days, 0) AS visit_active_days_30d,
+                   pv.last_visited_at,
                    MAX(
                        COALESCE(fb.last_at, ''),
+                       COALESCE(ev.last_at, ''),
                        COALESCE(fav.last_at, ''),
                        COALESCE(cm.last_at, '')
                    ) AS last_active_at
@@ -4701,6 +5372,17 @@ async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
                        MAX(created_at) AS last_at
                 FROM feedback GROUP BY user_id
             ) fb ON fb.user_id = u.id
+            LEFT JOIN (
+                SELECT user_id,
+                       SUM(CASE WHEN event_type = 'original_open' THEN 1 ELSE 0 END)
+                           AS original_open_count,
+                       SUM(CASE WHEN event_type = 'expand' THEN 1 ELSE 0 END)
+                           AS expand_count,
+                       MAX(created_at) AS last_at
+                FROM interaction_events
+                WHERE created_at >= ?
+                GROUP BY user_id
+            ) ev ON ev.user_id = u.id
             LEFT JOIN (
                 SELECT user_id, COUNT(*) AS n, MAX(created_at) AS last_at
                 FROM favorites GROUP BY user_id
@@ -4732,10 +5414,56 @@ async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
                     SELECT MAX(report_date) FROM user_editions e2
                     WHERE e2.user_id = u.id
                 )
+            LEFT JOIN (
+                SELECT user_id,
+                       SUM(CASE WHEN analytics_date >= ? AND analytics_date <= ?
+                                THEN 1 ELSE 0 END) AS page_view_count,
+                       COUNT(DISTINCT CASE
+                           WHEN analytics_date >= ? AND analytics_date <= ?
+                           THEN session_hash END) AS session_count,
+                       COUNT(DISTINCT CASE
+                           WHEN analytics_date >= ? AND analytics_date <= ?
+                           THEN analytics_date END) AS active_days,
+                       MAX(created_at) AS last_visited_at
+                FROM page_view_events
+                WHERE user_id IS NOT NULL
+                GROUP BY user_id
+            ) pv ON pv.user_id = u.id
             ORDER BY u.id ASC
-            """
+            """,
+            (
+                interaction_cutoff,
+                analytics_first,
+                analytics_last,
+                analytics_first,
+                analytics_last,
+                analytics_first,
+                analytics_last,
+            ),
         )
         rows = await cursor.fetchall()
+        cursor = await db.execute(
+            """
+            SELECT user_id, path, COUNT(*) AS page_views
+            FROM page_view_events
+            WHERE user_id IS NOT NULL
+              AND analytics_date >= ? AND analytics_date <= ?
+            GROUP BY user_id, path
+            ORDER BY user_id ASC, page_views DESC, path ASC
+            """,
+            (analytics_first, analytics_last),
+        )
+        path_rows = await cursor.fetchall()
+    top_paths: dict[int, list[dict[str, Any]]] = {}
+    for path_row in path_rows:
+        paths = top_paths.setdefault(int(path_row["user_id"]), [])
+        if len(paths) < ADMIN_USER_TOP_PATHS_LIMIT:
+            paths.append(
+                {
+                    "path": str(path_row["path"]),
+                    "page_views": int(path_row["page_views"]),
+                }
+            )
     users = []
     for row in rows:
         user = dict(row)
@@ -4747,29 +5475,36 @@ async def admin_list_users(db_path: Path) -> list[dict[str, Any]]:
         user["feedback_count"] = (
             user["like_count"] + user["dislike_count"] + user["click_count"]
         )
+        user["top_paths_30d"] = top_paths.get(int(user["id"]), [])
         users.append(user)
     return users
 
 
 async def admin_daily_activity(
-    db_path: Path, *, days: int = ADMIN_ACTIVITY_DAYS
+    db_path: Path,
+    *,
+    days: int = ADMIN_ACTIVITY_DAYS,
+    analytics_timezone: str = "Asia/Shanghai",
 ) -> list[dict[str, Any]]:
-    """Per-day edition size and engagement over the last ``days`` UTC days.
+    """Per-day editions, engagement, and visits on one local-day axis.
 
     The returned list always covers the full calendar window in ascending
     date order, so days without a run appear with ``has_run=False`` instead of
     being silently skipped.
     """
 
-    today = datetime.now(UTC).date()
-    window = [
-        (today - timedelta(days=offset)).isoformat()
-        for offset in range(days - 1, -1, -1)
-    ]
+    window, since_at, until_at = _analytics_calendar_window(
+        analytics_timezone, days=days
+    )
     since = window[0]
+    window_dates = set(window)
 
-    async def by_date(db: aiosqlite.Connection, query: str) -> dict[str, Any]:
-        cursor = await db.execute(query, (since,))
+    async def by_date(
+        db: aiosqlite.Connection,
+        query: str,
+        params: tuple[Any, ...] | None = None,
+    ) -> dict[str, Any]:
+        cursor = await db.execute(query, params or (since,))
         return {str(row[0]): row for row in await cursor.fetchall()}
 
     async with _connect(db_path) as db:
@@ -4783,29 +5518,101 @@ async def admin_daily_activity(
             "SELECT report_date, run_id, generated_at FROM runs"
             " WHERE report_date >= ?",
         )
-        feedback = await by_date(
-            db,
-            "SELECT substr(created_at, 1, 10) AS day, COUNT(*),"
-            " COUNT(DISTINCT user_id) FROM feedback"
-            " WHERE substr(created_at, 1, 10) >= ? GROUP BY day",
+        cursor = await db.execute(
+            "SELECT created_at, user_id FROM feedback"
+            " WHERE created_at >= ? AND created_at < ?",
+            (since_at, until_at),
         )
-        comments = await by_date(
-            db,
-            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) FROM comments"
-            " WHERE substr(created_at, 1, 10) >= ? GROUP BY day",
+        feedback_rows = await cursor.fetchall()
+        cursor = await db.execute(
+            "SELECT created_at, user_id, event_type FROM interaction_events"
+            " WHERE created_at >= ? AND created_at < ?",
+            (since_at, until_at),
         )
+        interaction_rows = await cursor.fetchall()
+        cursor = await db.execute(
+            "SELECT created_at, user_id FROM comments"
+            " WHERE created_at >= ? AND created_at < ?",
+            (since_at, until_at),
+        )
+        comment_rows = await cursor.fetchall()
+        cursor = await db.execute(
+            "SELECT created_at, user_id FROM favorites"
+            " WHERE created_at >= ? AND created_at < ?",
+            (since_at, until_at),
+        )
+        favorite_rows = await cursor.fetchall()
         personal = await by_date(
             db,
             "SELECT report_date, COUNT(*),"
             " SUM(CASE WHEN is_complete = 1 THEN 1 ELSE 0 END)"
             " FROM user_editions WHERE report_date >= ? GROUP BY report_date",
         )
+        cursor = await db.execute(
+            _PAGE_VIEW_DAILY_IDENTITY_CTES
+            + """
+            SELECT analytics_date, COUNT(*) AS page_views,
+                   COUNT(DISTINCT session_hash) AS sessions,
+                   COUNT(DISTINCT CASE WHEN attributed_user_id IS NOT NULL
+                                       THEN attributed_user_id END)
+                       AS registered_visitors,
+                   COUNT(DISTINCT CASE WHEN attributed_user_id IS NULL
+                                       THEN visitor_hash END)
+                       AS anonymous_visitors
+            FROM identified
+            GROUP BY analytics_date
+            """,
+            (window[0], window[-1]),
+        )
+        page_view_rows = await cursor.fetchall()
+
+    feedback_counts: dict[str, int] = {}
+    interaction_counts: dict[str, list[int]] = {}
+    active_user_ids: dict[str, set[int]] = {}
+    comment_counts: dict[str, int] = {}
+
+    def local_day(created_at: str) -> str:
+        return _analytics_date(created_at, analytics_timezone)
+
+    for row in feedback_rows:
+        day = local_day(str(row["created_at"]))
+        if day in window_dates:
+            feedback_counts[day] = feedback_counts.get(day, 0) + 1
+            active_user_ids.setdefault(day, set()).add(int(row["user_id"]))
+    for row in interaction_rows:
+        day = local_day(str(row["created_at"]))
+        if day not in window_dates:
+            continue
+        counts = interaction_counts.setdefault(day, [0, 0])
+        if row["event_type"] == "original_open":
+            counts[0] += 1
+        elif row["event_type"] == "expand":
+            counts[1] += 1
+        active_user_ids.setdefault(day, set()).add(int(row["user_id"]))
+    for row in comment_rows:
+        day = local_day(str(row["created_at"]))
+        if day in window_dates:
+            comment_counts[day] = comment_counts.get(day, 0) + 1
+            active_user_ids.setdefault(day, set()).add(int(row["user_id"]))
+    for row in favorite_rows:
+        day = local_day(str(row["created_at"]))
+        if day in window_dates:
+            active_user_ids.setdefault(day, set()).add(int(row["user_id"]))
+
+    page_views = {str(row["analytics_date"]): dict(row) for row in page_view_rows}
 
     activity = []
     for date in window:
         run_row = runs.get(date)
-        feedback_row = feedback.get(date)
+        interaction_row = interaction_counts.get(date, [0, 0])
+        page_view_row = page_views.get(date)
         personal_row = personal.get(date)
+        registered_visitors = (
+            int(page_view_row["registered_visitors"] or 0) if page_view_row else 0
+        )
+        anonymous_visitors = (
+            int(page_view_row["anonymous_visitors"] or 0) if page_view_row else 0
+        )
         activity.append(
             {
                 "date": date,
@@ -4813,9 +5620,20 @@ async def admin_daily_activity(
                 "run_id": run_row[1] if run_row else None,
                 "generated_at": run_row[2] if run_row else None,
                 "edition_items": int(editions[date][1]) if date in editions else 0,
-                "feedback": int(feedback_row[1]) if feedback_row else 0,
-                "active_users": int(feedback_row[2]) if feedback_row else 0,
-                "comments": int(comments[date][1]) if date in comments else 0,
+                "feedback": feedback_counts.get(date, 0),
+                "active_users": len(active_user_ids.get(date, set())),
+                "original_opens": interaction_row[0],
+                "expands": interaction_row[1],
+                "comments": comment_counts.get(date, 0),
+                "page_views": (
+                    int(page_view_row["page_views"] or 0) if page_view_row else 0
+                ),
+                "unique_visitors": registered_visitors + anonymous_visitors,
+                "sessions": (
+                    int(page_view_row["sessions"] or 0) if page_view_row else 0
+                ),
+                "registered_visitors": registered_visitors,
+                "anonymous_visitors": anonymous_visitors,
                 "personal_editions": int(personal_row[1]) if personal_row else 0,
                 "complete_personal_editions": (
                     int(personal_row[2] or 0) if personal_row else 0
@@ -4881,6 +5699,7 @@ async def admin_top_items(
 ) -> list[dict[str, Any]]:
     """Items with the most crowd engagement, ignoring items nobody touched."""
 
+    interaction_cutoff = _interaction_analytics_cutoff()
     async with _connect(db_path) as db:
         cursor = await db.execute(
             """
@@ -4888,6 +5707,8 @@ async def admin_top_items(
                    COALESCE(fb.likes, 0) AS likes,
                    COALESCE(fb.dislikes, 0) AS dislikes,
                    COALESCE(fb.clicks, 0) AS clicks,
+                   COALESCE(ev.original_opens, 0) AS original_opens_30d,
+                   COALESCE(ev.expands, 0) AS expands_30d,
                    COALESCE(fav.n, 0) AS favorites,
                    COALESCE(cm.n, 0) AS comments,
                    (
@@ -4903,6 +5724,16 @@ async def admin_top_items(
                 FROM feedback GROUP BY item_id
             ) fb ON fb.item_id = i.id
             LEFT JOIN (
+                SELECT item_id,
+                       SUM(CASE WHEN event_type = 'original_open' THEN 1 ELSE 0 END)
+                           AS original_opens,
+                       SUM(CASE WHEN event_type = 'expand' THEN 1 ELSE 0 END)
+                           AS expands
+                FROM interaction_events
+                WHERE created_at >= ?
+                GROUP BY item_id
+            ) ev ON ev.item_id = i.id
+            LEFT JOIN (
                 SELECT item_id, COUNT(*) AS n FROM favorites GROUP BY item_id
             ) fav ON fav.item_id = i.id
             LEFT JOIN (
@@ -4910,12 +5741,16 @@ async def admin_top_items(
             ) cm ON cm.item_id = i.id
             WHERE COALESCE(fb.likes, 0) + COALESCE(fb.dislikes, 0)
                 + COALESCE(fb.clicks, 0) + COALESCE(fav.n, 0)
-                + COALESCE(cm.n, 0) > 0
-            ORDER BY (likes * 3 + favorites * 3 + comments * 2 + clicks) DESC,
+                + COALESCE(cm.n, 0) + COALESCE(ev.original_opens, 0)
+                + COALESCE(ev.expands, 0) > 0
+            ORDER BY (
+                         likes * 3 + favorites * 3 + comments * 2
+                         + original_opens_30d + expands_30d
+                     ) DESC,
                      dislikes ASC, i.total_score DESC
             LIMIT ?
             """,
-            (limit,),
+            (interaction_cutoff, limit),
         )
         rows = await cursor.fetchall()
     return [dict(row) for row in rows]
@@ -4963,6 +5798,60 @@ async def admin_user_comments(
         )
         rows = await cursor.fetchall()
     return [dict(row) for row in rows]
+
+
+async def admin_user_visit_detail(
+    db_path: Path,
+    user_id: int,
+    *,
+    analytics_timezone: str = "Asia/Shanghai",
+) -> dict[str, Any]:
+    """Retained visit bounds plus non-empty daily history for one user."""
+
+    window, _, _ = _analytics_calendar_window(analytics_timezone)
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT MIN(created_at) AS first_visited_at,
+                   MAX(created_at) AS last_visited_at
+            FROM page_view_events
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        bounds = await cursor.fetchone()
+        cursor = await db.execute(
+            """
+            SELECT analytics_date, COUNT(*) AS page_views,
+                   COUNT(DISTINCT session_hash) AS sessions
+            FROM page_view_events
+            WHERE user_id = ?
+              AND analytics_date >= ? AND analytics_date <= ?
+            GROUP BY analytics_date
+            ORDER BY analytics_date DESC
+            """,
+            (user_id, window[0], window[-1]),
+        )
+        history_rows = await cursor.fetchall()
+        cursor = await db.execute(
+            """
+            SELECT path, COUNT(*) AS page_views
+            FROM page_view_events
+            WHERE user_id = ?
+              AND analytics_date >= ? AND analytics_date <= ?
+            GROUP BY path
+            ORDER BY page_views DESC, path ASC
+            LIMIT 1
+            """,
+            (user_id, window[0], window[-1]),
+        )
+        top_path_row = await cursor.fetchone()
+    return {
+        "first_visited_at": bounds["first_visited_at"] if bounds else None,
+        "last_visited_at": bounds["last_visited_at"] if bounds else None,
+        "top_path": dict(top_path_row) if top_path_row else None,
+        "visit_history": [dict(row) for row in history_rows],
+    }
 
 
 async def admin_user_edition_history(

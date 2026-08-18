@@ -21,19 +21,9 @@ def _settings(project_root, *, api_key: bool = True):
     return load_project_settings(project_root, require_openai_key=False)
 
 
-class _FakeMessage:
+class _FakeLLMResponse:
     def __init__(self, content: str):
-        self.content = content
-
-
-class _FakeChoice:
-    def __init__(self, content: str):
-        self.message = _FakeMessage(content)
-
-
-class _FakeCompletion:
-    def __init__(self, content: str):
-        self.choices = [_FakeChoice(content)]
+        self.output_text = content
 
 
 def _mock_llm(monkeypatch, content: str, *, error: Exception | None = None) -> list:
@@ -41,26 +31,44 @@ def _mock_llm(monkeypatch, content: str, *, error: Exception | None = None) -> l
 
     calls = []
 
-    class FakeCompletions:
+    class FakeResponses:
         async def create(self, **kwargs):
             calls.append(("create", kwargs))
             if error is not None:
                 raise error
-            return _FakeCompletion(content)
-
-    class FakeChat:
-        completions = FakeCompletions()
+            return _FakeLLMResponse(content)
 
     class FakeOpenAI:
         def __init__(self, **kwargs):
             calls.append(("init", kwargs))
-            self.chat = FakeChat()
+            self.responses = FakeResponses()
 
         async def close(self):
             return None
 
     monkeypatch.setattr(openai, "AsyncOpenAI", FakeOpenAI)
     return calls
+
+
+async def test_call_llm_uses_responses_api(project_root, monkeypatch):
+    settings = _settings(project_root)
+    calls = _mock_llm(monkeypatch, '{"intent":"watch_topic"}')
+
+    output = await source_agent._call_llm(
+        settings,
+        kind="topic",
+        name="AI for Science",
+        url=None,
+        note="关注新论文",
+    )
+
+    assert output == '{"intent":"watch_topic"}'
+    assert calls[1][0] == "create"
+    assert calls[1][1]["model"] == "test-model"
+    assert "AI for Science" in calls[1][1]["input"]
+    assert calls[1][1]["max_output_tokens"] == source_agent.LLM_MAX_TOKENS
+    assert "messages" not in calls[1][1]
+    assert "max_tokens" not in calls[1][1]
 
 
 class _FakeResponse:

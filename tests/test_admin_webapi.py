@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime
+import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -14,6 +15,7 @@ from autonews.webapi import create_app
 
 # 面板口令：长度合规且足够特征化，便于断言它不出现在任何响应正文里。
 ADMIN_TOKEN = "panel-secret-0123456789abcdef"
+USER_PASSWORD = "panel-user-password"
 
 # 落库的 run metadata：既覆盖 _run_payload 显式建模的键，也带一个未建模的
 # 新键（应出现在 extraKeys）。
@@ -83,7 +85,14 @@ async def _seed_run(
 
 
 async def _login(client: httpx.AsyncClient, nickname: str) -> None:
-    response = await client.post("/api/users", json={"nickname": nickname})
+    response = await client.post(
+        "/api/users",
+        json={
+            "nickname": nickname,
+            "password": USER_PASSWORD,
+            "passwordConfirmation": USER_PASSWORD,
+        },
+    )
     assert response.status_code == 200
 
 
@@ -153,6 +162,10 @@ async def _seed_site(settings, make_client) -> dict[str, Any]:
         "/api/feedback", json={"itemId": "p1", "signal": "like", "on": True}
     )
     await alice_client.post("/api/click", json={"itemId": "p2"})
+    # 原始事件保留真实 PV；同一条原文重复打开不会重复影响画像 click 信号。
+    await alice_client.post("/api/click", json={"itemId": "p2"})
+    await alice_client.post("/api/expand", json={"itemId": "p1"})
+    await alice_client.post("/api/expand", json={"itemId": "p1"})
     await alice_client.post("/api/favorites", json={"itemId": "p1", "on": True})
     await alice_client.post("/api/comments", json={"itemId": "p1", "body": "值得一读"})
 
@@ -341,6 +354,11 @@ async def test_overview_reports_site_status_totals_activity_and_runs(
     assert totals["userEditions"] == 1
     assert totals["feedbackBySignal"] == {"like": 1, "dislike": 1, "click": 1}
     assert totals["feedback"] == 3
+    assert totals["interactionEvents30d"] == 4
+    assert totals["interactionEventsByType30d"] == {
+        "original_open": 2,
+        "expand": 2,
+    }
     assert totals["favorites"] == 1
     assert totals["comments"] == 1
     assert totals["userSourcesByStatus"] == {"active": 1}
@@ -359,6 +377,8 @@ async def test_overview_reports_site_status_totals_activity_and_runs(
     assert today_entry["editionItems"] == 3
     assert today_entry["feedback"] == 3
     assert today_entry["activeUsers"] == 2
+    assert today_entry["originalOpens"] == 2
+    assert today_entry["expands"] == 2
     assert today_entry["comments"] == 1
     assert today_entry["personalEditions"] == 1
     assert today_entry["completePersonalEditions"] == 1
@@ -421,6 +441,8 @@ async def test_overview_reports_engagement_aggregates(
         1,
     )
     assert data["topItems"][1]["clicks"] == 1
+    assert data["topItems"][0]["expands30d"] == 2
+    assert data["topItems"][1]["originalOpens30d"] == 2
 
     assert len(data["recentComments"]) == 1
     comment = data["recentComments"][0]
@@ -439,6 +461,60 @@ async def test_overview_reports_engagement_aggregates(
     assert request["kind"] == "site"
     assert request["name"] == "待处理站点"
     assert request["duration"] == "long"
+
+
+async def test_raw_event_only_activity_is_visible_and_old_events_are_excluded(
+    admin_client, settings, make_client
+):
+    today = datetime.now(UTC).date().isoformat()
+    await _seed_run(
+        settings.local_web_db_path,
+        today,
+        [_item("event-current"), _item("event-old")],
+        "run-events",
+    )
+
+    current_client = await make_client()
+    await _login(current_client, "李恒杰")
+    assert (
+        await current_client.post("/api/expand", json={"itemId": "event-current"})
+    ).status_code == 200
+
+    old_client = await make_client()
+    await _login(old_client, "杨振宇")
+    assert (
+        await old_client.post("/api/expand", json={"itemId": "event-old"})
+    ).status_code == 200
+    old_user = await localdb.get_user_by_nickname(
+        settings.local_web_db_path, "杨振宇"
+    )
+    old_at = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    with sqlite3.connect(settings.local_web_db_path) as connection:
+        connection.execute(
+            "UPDATE interaction_events SET created_at = ? WHERE user_id = ?",
+            (old_at, old_user["id"]),
+        )
+        connection.commit()
+
+    overview = (await admin_client.get("/api/admin/overview")).json()
+    assert overview["totals"]["interactionEvents30d"] == 1
+    assert overview["totals"]["interactionEventsByType30d"] == {"expand": 1}
+    assert overview["activity"][-1]["feedback"] == 0
+    assert overview["activity"][-1]["activeUsers"] == 1
+    assert overview["activity"][-1]["originalOpens"] == 0
+    assert overview["activity"][-1]["expands"] == 1
+    assert [row["id"] for row in overview["topItems"]] == ["event-current"]
+    assert overview["topItems"][0]["expands30d"] == 1
+
+    users = {
+        row["nickname"]: row
+        for row in (await admin_client.get("/api/admin/users")).json()["users"]
+    }
+    assert users["李恒杰"]["feedbackCount"] == 0
+    assert users["李恒杰"]["expandCount30d"] == 1
+    assert users["李恒杰"]["lastActiveAt"] is not None
+    assert users["杨振宇"]["expandCount30d"] == 0
+    assert users["杨振宇"]["lastActiveAt"] is None
 
 
 async def test_overview_reads_localdb_status_from_the_report_json(
@@ -522,6 +598,8 @@ async def test_user_list_aggregates_activity_without_leaking_tokens(
     alice = users["贺泽宇"]
     assert alice["id"] == seeded["贺泽宇"]
     assert (alice["likeCount"], alice["dislikeCount"], alice["clickCount"]) == (1, 0, 1)
+    assert alice["originalOpenCount30d"] == 2
+    assert alice["expandCount30d"] == 2
     assert alice["favoriteCount"] == 1
     assert alice["commentCount"] == 1
     assert alice["feedbackCount"] == 2
@@ -541,6 +619,8 @@ async def test_user_list_aggregates_activity_without_leaking_tokens(
 
     bob = users["马振翔"]
     assert (bob["likeCount"], bob["dislikeCount"], bob["clickCount"]) == (0, 1, 0)
+    assert bob["originalOpenCount30d"] == 0
+    assert bob["expandCount30d"] == 0
     assert bob["feedbackCount"] == 1
     assert bob["favoriteCount"] == 0
     assert bob["commentCount"] == 0
@@ -554,10 +634,23 @@ async def test_user_list_aggregates_activity_without_leaking_tokens(
     assert carol["lastActiveAgeHours"] is None
     assert carol["hasProfile"] is False
     assert carol["feedbackCount"] == 0
+    assert carol["originalOpenCount30d"] == 0
+    assert carol["expandCount30d"] == 0
 
-    # users.token 是登录凭据，绝不能出现在面板响应里
+    # users.token / password_hash 是认证凭据，绝不能出现在面板响应里
     assert "token" not in response.text
+    assert "passwordHash" not in response.text
+    assert "password_hash" not in response.text
     assert seeded["alice_token"] not in response.text
+    with sqlite3.connect(settings.local_web_db_path) as db:
+        hashes = [
+            row[0]
+            for row in db.execute(
+                "SELECT password_hash FROM users WHERE password_hash IS NOT NULL"
+            )
+        ]
+    assert hashes
+    assert all(encoded_hash not in response.text for encoded_hash in hashes)
 
 
 async def test_user_detail_drills_down_into_one_user(
@@ -571,6 +664,9 @@ async def test_user_detail_drills_down_into_one_user(
 
     assert data["user"]["id"] == seeded["贺泽宇"]
     assert data["user"]["nickname"] == "贺泽宇"
+    assert data["user"]["clickCount"] == 1
+    assert data["user"]["originalOpenCount30d"] == 2
+    assert data["user"]["expandCount30d"] == 2
     assert data["profileText"] == "关注 AI for Science 的进展。"
     assert data["profileFeedbackCursor"] == 2
 

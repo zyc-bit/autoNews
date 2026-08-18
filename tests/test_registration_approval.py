@@ -17,6 +17,15 @@ from autonews.webapi import (
 
 
 ADMIN_TOKEN = "registration-review-admin-token-0123456789"
+USER_PASSWORD = "registration-user-password"
+
+
+def _credentials(nickname: str) -> dict[str, str]:
+    return {
+        "nickname": nickname,
+        "password": USER_PASSWORD,
+        "passwordConfirmation": USER_PASSWORD,
+    }
 
 
 @pytest.fixture()
@@ -52,7 +61,7 @@ async def test_pending_submission_is_idempotent_and_canonicalizes_peer_ip(
             *(
                 applicant.post(
                     "/api/users",
-                    json={"nickname": "待审核同事"},
+                    json=_credentials("待审核同事"),
                     headers={"X-Forwarded-For": "198.51.100.99"},
                 )
                 for _ in range(8)
@@ -100,7 +109,7 @@ async def test_admin_approval_creates_login_without_exposing_token_and_is_one_sh
 ):
     async with _client(app, "203.0.113.11") as applicant, _client(app) as operator:
         submitted = await applicant.post(
-            "/api/users", json={"nickname": "新入职同事"}
+            "/api/users", json=_credentials("新入职同事")
         )
         request_id = submitted.json()["registrationRequest"]["id"]
 
@@ -137,7 +146,7 @@ async def test_admin_approval_creates_login_without_exposing_token_and_is_one_sh
             }
 
         login = await applicant.post(
-            "/api/users", json={"nickname": "新入职同事"}
+            "/api/users", json=_credentials("新入职同事")
         )
         assert login.status_code == 200
         assert login.json()["user"]["nickname"] == "新入职同事"
@@ -162,7 +171,7 @@ async def test_three_rejections_block_only_new_non_allowlisted_applications(
     nicknames = ["申请甲", "申请乙", "申请丙", "已在队列的申请"]
     async with _client(app, "198.51.100.23") as applicant, _client(app) as operator:
         submitted = [
-            await applicant.post("/api/users", json={"nickname": nickname})
+            await applicant.post("/api/users", json=_credentials(nickname))
             for nickname in nicknames
         ]
         assert [response.status_code for response in submitted] == [202] * 4
@@ -186,7 +195,7 @@ async def test_three_rejections_block_only_new_non_allowlisted_applications(
         assert queue["requests"][0]["rejectionCount"] == 3
 
         pending_retry = await applicant.post(
-            "/api/users", json={"nickname": "已在队列的申请"}
+            "/api/users", json=_credentials("已在队列的申请")
         )
         assert pending_retry.status_code == 202
         assert (
@@ -194,14 +203,14 @@ async def test_three_rejections_block_only_new_non_allowlisted_applications(
         )
 
         blocked = await applicant.post(
-            "/api/users", json={"nickname": "第四次之后的新申请"}
+            "/api/users", json=_credentials("第四次之后的新申请")
         )
         assert blocked.status_code == 403
         assert blocked.json() == {"detail": REGISTRATION_REJECTION_LIMIT_MESSAGE}
 
         async with _client(app, "198.51.100.24") as other_ip:
             accepted_elsewhere = await other_ip.post(
-                "/api/users", json={"nickname": "另一个 IP 的申请"}
+                "/api/users", json=_credentials("另一个 IP 的申请")
             )
         assert accepted_elsewhere.status_code == 202
 
@@ -212,14 +221,14 @@ async def test_three_rejections_block_only_new_non_allowlisted_applications(
         )
         assert approved.status_code == 200
         existing_login = await applicant.post(
-            "/api/users", json={"nickname": "已在队列的申请"}
+            "/api/users", json=_credentials("已在队列的申请")
         )
         assert existing_login.status_code == 200
 
         # The rejection ceiling does not lock out existing users or names that
         # are explicitly allowlisted.
         allowlisted = await applicant.post(
-            "/api/users", json={"nickname": "贺泽宇"}
+            "/api/users", json=_credentials("贺泽宇")
         )
         assert allowlisted.status_code == 200
 
@@ -244,7 +253,7 @@ async def test_concurrent_admin_decisions_have_exactly_one_winner(app, settings)
         _client(app, "203.0.113.63") as rejecting_operator,
     ):
         submitted = await applicant.post(
-            "/api/users", json={"nickname": "并发审核申请"}
+            "/api/users", json=_credentials("并发审核申请")
         )
         request_id = submitted.json()["registrationRequest"]["id"]
         await _admin_login(approving_operator)
@@ -275,7 +284,7 @@ async def test_concurrent_admin_decisions_have_exactly_one_winner(app, settings)
 async def test_reserved_names_never_enter_queue_and_invalid_peer_is_rejected(app):
     async with _client(app, "203.0.113.31") as applicant, _client(app) as operator:
         reserved = await applicant.post(
-            "/api/users", json={"nickname": "张宇常"}
+            "/api/users", json=_credentials("张宇常")
         )
         assert reserved.status_code == 403
         assert reserved.json() == {
@@ -289,7 +298,7 @@ async def test_reserved_names_never_enter_queue_and_invalid_peer_is_rejected(app
 
     async with _client(app, "not-an-ip") as invalid_peer:
         invalid = await invalid_peer.post(
-            "/api/users", json={"nickname": "来源不明申请"}
+            "/api/users", json=_credentials("来源不明申请")
         )
     assert invalid.status_code == 400
 
@@ -298,7 +307,7 @@ async def test_reserved_names_never_enter_queue_and_invalid_peer_is_rejected(app
         transport=transport, base_url="http://testserver"
     ) as missing_peer:
         missing = await missing_peer.post(
-            "/api/users", json={"nickname": "无法识别来源的申请"}
+            "/api/users", json=_credentials("无法识别来源的申请")
         )
     assert missing.status_code == 503
 
@@ -311,7 +320,7 @@ async def test_registration_review_endpoints_are_hidden_when_admin_is_disabled(
     app = create_app(settings)
     async with _client(app, "203.0.113.41") as client:
         submitted = await client.post(
-            "/api/users", json={"nickname": "等待隐藏后台审核"}
+            "/api/users", json=_credentials("等待隐藏后台审核")
         )
         request_id = submitted.json()["registrationRequest"]["id"]
 
@@ -335,8 +344,8 @@ async def test_allowlisted_first_registration_is_safe_under_concurrency(app):
         app, "203.0.113.52"
     ) as second:
         responses = await asyncio.gather(
-            first.post("/api/users", json={"nickname": "马振翔"}),
-            second.post("/api/users", json={"nickname": "马振翔"}),
+            first.post("/api/users", json=_credentials("马振翔")),
+            second.post("/api/users", json=_credentials("马振翔")),
         )
 
     assert [response.status_code for response in responses] == [200, 200]

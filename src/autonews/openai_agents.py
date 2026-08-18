@@ -253,7 +253,7 @@ class OpenAINewsOrchestrator:
             model_provider=OpenAIProvider(
                 api_key=openai_env["OPENAI_API_KEY"],
                 base_url=openai_env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                use_responses=False,
+                use_responses=True,
             ),
             tracing_disabled=True,
         )

@@ -266,7 +266,7 @@ export function buildAlerts(
         id: "all-dormant",
         severity: "info",
         title: "全部用户已 30 天无互动",
-        detail: `${users.length} 位注册用户近 30 天都没有任何反馈或点击。`,
+        detail: `${users.length} 位注册用户近 30 天都没有任何站内互动。`,
         tab: "users",
       });
     }

@@ -88,6 +88,16 @@ function IconClick({ className }: IconProps) {
     </SvgBase>
   );
 }
+function IconExpand({ className }: IconProps) {
+  return (
+    <SvgBase className={className}>
+      <path d="M8 3H3v5" />
+      <path d="m3 3 6 6" />
+      <path d="M16 21h5v-5" />
+      <path d="m21 21-6-6" />
+    </SvgBase>
+  );
+}
 function IconStar({ className }: IconProps) {
   return (
     <SvgBase className={className}>
@@ -131,9 +141,21 @@ const STATS: {
   },
   {
     key: "clickCount",
-    label: "点击",
+    label: "原文去重",
     tile: "border-accent/25 bg-accent/10 text-accent",
     icon: <IconClick className="size-4" />,
+  },
+  {
+    key: "originalOpenCount30d",
+    label: "近30天原文打开",
+    tile: "border-brand/25 bg-brand/10 text-brand",
+    icon: <IconClick className="size-4" />,
+  },
+  {
+    key: "expandCount30d",
+    label: "近30天展开",
+    tile: "border-accent/25 bg-accent/10 text-accent",
+    icon: <IconExpand className="size-4" />,
   },
   {
     key: "favoriteCount",
@@ -147,7 +169,7 @@ const STATS: {
 const SIGNAL_META: Record<string, { label: string; dot: string; text: string }> = {
   like: { label: "点赞", dot: "bg-success", text: "text-success" },
   dislike: { label: "点踩", dot: "bg-danger", text: "text-danger" },
-  click: { label: "点击原文", dot: "bg-brand", text: "text-brand" },
+  click: { label: "原文去重", dot: "bg-brand", text: "text-brand" },
 };
 
 const FOCUS_RING =
@@ -397,7 +419,7 @@ export default function ProfilePage() {
               登录后查看你的个人画像
             </p>
             <p className="relative mt-1.5 max-w-sm text-sm leading-relaxed text-ink-3">
-              你的 👍/👎、点击与收藏会汇集成画像，驱动「我的专属内容」排序。
+              你的 👍/👎、原文去重与收藏形成偏好画像；原文打开和展开另计阅读统计。
             </p>
             <button
               type="button"
@@ -432,18 +454,20 @@ export default function ProfilePage() {
               <AvatarEditor nickname={profile.nickname} />
             </motion.header>
 
-            {/* 统计区：反馈/赞/踩/点击/收藏，font-data 大数字 + 语义色图标 */}
+            {/* 统计区：画像信号 + 近 30 天阅读行为，font-data 大数字 + 语义色图标 */}
             <motion.section
               variants={statGrid}
-              aria-label="反馈统计"
-              className="grid grid-cols-2 gap-3 sm:grid-cols-5"
+              aria-label="画像与阅读统计"
+              className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7"
             >
               {STATS.map((s, i) => (
                 <motion.div
                   key={s.key}
                   variants={statItem}
                   className={`rounded-card border border-line bg-surface/80 px-4 py-3.5 shadow-card backdrop-blur-sm transition-colors duration-150 hover:border-line-2 ${
-                    i === STATS.length - 1 ? "col-span-2 sm:col-span-1" : ""
+                    i === STATS.length - 1
+                      ? "col-span-2 sm:col-span-2 lg:col-span-1"
+                      : ""
                   }`}
                 >
                   <span
@@ -579,7 +603,7 @@ export default function ProfilePage() {
                       [
                         ["bg-success", "赞"],
                         ["bg-danger", "踩"],
-                        ["bg-brand", "点击"],
+                        ["bg-brand", "原文去重"],
                       ] as const
                     ).map(([dot, label]) => (
                       <span key={label} className="flex items-center gap-1">

@@ -4,6 +4,7 @@ import { Space_Grotesk, JetBrains_Mono } from "next/font/google";
 import { UserProvider } from "@/lib/user";
 import AskAssistant from "@/components/AskAssistant";
 import MotionProvider from "@/components/MotionProvider";
+import PageViewTracker from "@/components/PageViewTracker";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -45,7 +46,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       </head>
       <body className="font-sans antialiased bg-canvas text-ink">
         <MotionProvider>
-          <UserProvider>{children}</UserProvider>
+          <UserProvider>
+            <PageViewTracker />
+            {children}
+          </UserProvider>
           {/* 面向读者的右下角助手浮标（占位版，见组件注释）。
               组件自己按路由决定是否出现——/admin 运维台不显示。 */}
           <AskAssistant />

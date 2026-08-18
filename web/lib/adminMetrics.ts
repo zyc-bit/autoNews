@@ -305,7 +305,7 @@ export function providerTally(run: AdminRun | null): { provider: string; count: 
 /**
  * 名单拼接，超过 limit 条就折成计数。
  *
- * 空库时「近 14 天缺 14 期」会把 14 个日期全列出来，在 300px 侧栏里能撑成八行，
+ * 空库时整段窗口都缺日报会列出很多日期，在 300px 侧栏里能撑成多行，
  * 把整张卡挤走——名单的作用是提示，不是台账。
  */
 export function joinCapped(names: string[], limit = 3, unit = "项"): string {
@@ -313,7 +313,7 @@ export function joinCapped(names: string[], limit = 3, unit = "项"): string {
   return `${names.slice(0, limit).join("、")} 等 ${names.length} ${unit}`;
 }
 
-/** 近 14 天日报完备率（有日报的天数 / 窗口天数）。 */
+/** 当前趋势窗口的日报完备率（有日报的天数 / 窗口天数）。 */
 export function editionCompleteness(activity: AdminActivityDay[]): number | null {
   return ratio(activity.filter((day) => day.hasRun).length, activity.length);
 }

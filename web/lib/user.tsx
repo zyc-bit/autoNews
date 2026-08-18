@@ -2,7 +2,7 @@
 
 // 用户身份 + 反馈状态的全局 context（在 app/layout.tsx 挂一次，所有页面共享）。
 // 职责：
-//   1. 身份：首渲染调 /api/me 判定登录态；login() 走 POST /api/users（同昵称幂等）。
+//   1. 身份：首渲染调 /api/me 判定登录态；login() 走 POST /api/users 密码认证。
 //   2. 登录引导：任何需要登录的操作（反馈/收藏/评论）在未登录时调 requestLogin()
 //      弹出昵称输入框，由 Provider 统一渲染 <LoginDialog>。
 //   3. 收藏：登录后从 GET /api/favorites 加载为 Set，toggle 乐观更新、失败回滚；
@@ -44,8 +44,12 @@ type UserContextValue = {
   user: AuthUser | null;
   /** 首次 /api/me 判定完成前为 true，消费方据此避免「未登录」态闪烁。 */
   authLoading: boolean;
-  /** 昵称登录；名单外姓名会返回待审核申请，校验/网络失败则抛错。 */
-  login: (nickname: string) => Promise<api.ApiLoginResponse>;
+  /** 密码登录；旧账号首次登录会先返回确认设密步骤。 */
+  login: (
+    nickname: string,
+    password: string,
+    passwordConfirmation?: string,
+  ) => Promise<api.ApiLoginResponse>;
   /** 打开登录框（需要登录的操作在未登录时调用）。 */
   requestLogin: () => void;
   /**
@@ -58,8 +62,10 @@ type UserContextValue = {
   toggleFavorite: (itemId: string) => void;
   feedbackFor: (item: FeedbackTarget) => FeedbackState;
   toggleFeedback: (item: FeedbackTarget, signal: FeedbackSignal) => void;
-  /** 记录原文点击；未登录静默跳过（契约允许）。 */
+  /** 记录原文打开；明确判定为游客后静默跳过。 */
   trackClick: (itemId: string) => void;
+  /** 记录条目从折叠态变为展开态；明确判定为游客后静默跳过。 */
+  trackExpand: (itemId: string) => void;
 };
 
 const UserContext = createContext<UserContextValue | null>(null);
@@ -119,11 +125,11 @@ export function UserProvider({ children }: { children: ReactNode }) {
   }, [refreshFavorites]);
 
   const login = useCallback(
-    async (nickname: string) => {
+    async (nickname: string, password: string, passwordConfirmation?: string) => {
       const switchingUser = user !== null;
-      const data = await api.login(nickname);
-      // 名单外姓名仅进入审核队列，不创建身份 cookie，也不能覆盖当前登录态。
-      if ("registrationRequest" in data) return data;
+      const data = await api.login(nickname, password, passwordConfirmation);
+      // 待审核和首次设密确认都不创建身份 cookie，也不能覆盖当前登录态。
+      if ("registrationRequest" in data || "passwordSetupRequired" in data) return data;
 
       const epoch = ++authEpoch.current;
       setUser(data.user);
@@ -260,10 +266,26 @@ export function UserProvider({ children }: { children: ReactNode }) {
 
   const trackClick = useCallback(
     (itemId: string) => {
-      if (!user) return; // 未登录静默跳过
-      api.trackClick(itemId);
+      // /api/me 尚未返回时 cookie 可能已经有效，照常尝试，避免身份恢复竞态漏报。
+      if (!authLoading && !user) return;
+      void api.trackClick(itemId).catch((cause) => {
+        // 身份恢复最终落到游客时 401 是预期结果，不制造控制台噪音。
+        if (!user && api.isApiError(cause, 401)) return;
+        console.warn("原文打开上报失败", { itemId, cause });
+      });
     },
-    [user],
+    [authLoading, user],
+  );
+
+  const trackExpand = useCallback(
+    (itemId: string) => {
+      if (!authLoading && !user) return;
+      void api.trackExpand(itemId).catch((cause) => {
+        if (!user && api.isApiError(cause, 401)) return;
+        console.warn("条目展开上报失败", { itemId, cause });
+      });
+    },
+    [authLoading, user],
   );
 
   const value = useMemo<UserContextValue>(
@@ -279,6 +301,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
       feedbackFor,
       toggleFeedback,
       trackClick,
+      trackExpand,
     }),
     [
       user,
@@ -292,6 +315,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
       feedbackFor,
       toggleFeedback,
       trackClick,
+      trackExpand,
     ],
   );
 

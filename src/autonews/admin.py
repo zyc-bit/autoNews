@@ -11,8 +11,9 @@ feature's existence is not observable.
 The configured shared secret remains the feature gate and recovery credential.
 Operators may authenticate either with its short-lived ``autonews_admin``
 cookie or with a user account explicitly marked as an administrator. Ordinary
-nickname login is password-less, so administrator accounts are protected from
-nickname-only token reissuance and their user token is rotated on promotion.
+accounts use personal passwords. Administrator user tokens are still rotated
+on promotion, and a legacy administrator without a password needs an existing
+user session or the shared recovery session before setting one.
 The shared-secret cookie stores a ``sha256`` digest (see :func:`session_value`),
 so the plaintext token never rides in a cookie and the check stays stateless
 across restarts and workers.
@@ -34,6 +35,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import orjson
 
@@ -428,12 +430,19 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
     """Assemble the panel's site status, totals, trend, runs, and health."""
 
     now = datetime.now(UTC)
-    totals = await localdb.admin_totals(db_path)
+    totals = await localdb.admin_totals(
+        db_path, analytics_timezone=settings.analytics_timezone
+    )
     avatar_totals = await localdb.avatar_storage_totals(db_path)
-    activity = await localdb.admin_daily_activity(db_path)
+    activity = await localdb.admin_daily_activity(
+        db_path, analytics_timezone=settings.analytics_timezone
+    )
     runs = await localdb.admin_list_runs(db_path)
     source_health = await personalize.build_source_health_digest(db_path)
     top_items = await localdb.admin_top_items(db_path)
+    top_pages = await localdb.admin_top_pages(
+        db_path, analytics_timezone=settings.analytics_timezone
+    )
     comments = await localdb.admin_recent_comments(db_path)
     pending_requests = await localdb.admin_list_source_requests(
         db_path, status="pending"
@@ -449,16 +458,18 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
     ]
     latest = run_payloads[0] if run_payloads else None
     age_hours = _age_hours(latest["generatedAt"], now=now) if latest else None
+    analytics_today = now.astimezone(ZoneInfo(settings.analytics_timezone)).date()
     wal = db_path.with_name(f"{db_path.name}-wal")
 
     return {
         "site": {
             "serverTime": now.isoformat(),
+            "analyticsTimezone": settings.analytics_timezone,
             "freshness": _freshness(age_hours),
             "latestRun": latest,
             "latestRunAgeHours": age_hours,
             "todayHasRun": bool(
-                latest and latest["reportDate"] == now.date().isoformat()
+                latest and latest["reportDate"] == analytics_today.isoformat()
             ),
             "missingDates": [
                 entry["date"] for entry in activity if not entry["has_run"]
@@ -478,6 +489,15 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
             "userEditions": totals["user_editions"],
             "feedback": totals["feedback"],
             "feedbackBySignal": totals["feedback_by_signal"],
+            "interactionEvents30d": totals["interaction_events_30d"],
+            "interactionEventsByType30d": totals[
+                "interaction_events_by_type_30d"
+            ],
+            "pageViews30d": totals["page_views_30d"],
+            "uniqueVisitors30d": totals["unique_visitors_30d"],
+            "sessions30d": totals["sessions_30d"],
+            "registeredVisitors30d": totals["registered_visitors_30d"],
+            "anonymousVisitors30d": totals["anonymous_visitors_30d"],
             "favorites": totals["favorites"],
             "comments": totals["comments"],
             "notifications": totals["notifications"],
@@ -495,7 +515,14 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
                 "editionItems": entry["edition_items"],
                 "feedback": entry["feedback"],
                 "activeUsers": entry["active_users"],
+                "originalOpens": entry["original_opens"],
+                "expands": entry["expands"],
                 "comments": entry["comments"],
+                "pageViews": entry["page_views"],
+                "uniqueVisitors": entry["unique_visitors"],
+                "sessions": entry["sessions"],
+                "registeredVisitors": entry["registered_visitors"],
+                "anonymousVisitors": entry["anonymous_visitors"],
                 "personalEditions": entry["personal_editions"],
                 "completePersonalEditions": entry["complete_personal_editions"],
             }
@@ -524,10 +551,21 @@ async def build_overview(settings: AppSettings, db_path: Path) -> dict[str, Any]
                 "likes": row["likes"],
                 "dislikes": row["dislikes"],
                 "clicks": row["clicks"],
+                "originalOpens30d": row["original_opens_30d"],
+                "expands30d": row["expands_30d"],
                 "favorites": row["favorites"],
                 "comments": row["comments"],
             }
             for row in top_items
+        ],
+        "topPages30d": [
+            {
+                "path": row["path"],
+                "pageViews": row["page_views"],
+                "uniqueVisitors": row["unique_visitors"],
+                "sessions": row["sessions"],
+            }
+            for row in top_pages
         ],
         "recentComments": [
             {
@@ -574,12 +612,23 @@ def _user_summary(row: dict[str, Any], *, now: datetime) -> dict[str, Any]:
         "createdAt": row["created_at"],
         "lastActiveAt": row["last_active_at"],
         "lastActiveAgeHours": _age_hours(row["last_active_at"], now=now),
+        "pageViewCount30d": row["page_view_count_30d"],
+        "sessionCount30d": row["session_count_30d"],
+        "visitActiveDays30d": row["visit_active_days_30d"],
+        "lastVisitedAt": row["last_visited_at"],
+        "lastVisitAgeHours": _age_hours(row["last_visited_at"], now=now),
+        "topPaths30d": [
+            {"path": entry["path"], "pageViews": entry["page_views"]}
+            for entry in row["top_paths_30d"]
+        ],
         "hasProfile": row["has_profile"],
         "profileUpdatedAt": row["profile_updated_at"],
         "feedbackCount": row["feedback_count"],
         "likeCount": row["like_count"],
         "dislikeCount": row["dislike_count"],
         "clickCount": row["click_count"],
+        "originalOpenCount30d": row["original_open_count_30d"],
+        "expandCount30d": row["expand_count_30d"],
         "favoriteCount": row["favorite_count"],
         "commentCount": row["comment_count"],
         "sourceCount": row["source_count"],
@@ -599,13 +648,22 @@ def _user_summary(row: dict[str, Any], *, now: datetime) -> dict[str, Any]:
     }
 
 
-async def build_user_list(db_path: Path) -> dict[str, Any]:
+async def build_user_list(
+    db_path: Path, *, analytics_timezone: str = "Asia/Shanghai"
+) -> dict[str, Any]:
     now = datetime.now(UTC)
-    rows = await localdb.admin_list_users(db_path)
+    rows = await localdb.admin_list_users(
+        db_path, analytics_timezone=analytics_timezone
+    )
     return {"users": [_user_summary(row, now=now) for row in rows]}
 
 
-async def build_user_detail(db_path: Path, user_id: int) -> dict[str, Any] | None:
+async def build_user_detail(
+    db_path: Path,
+    user_id: int,
+    *,
+    analytics_timezone: str = "Asia/Shanghai",
+) -> dict[str, Any] | None:
     """Drill-down for one user, or None when the id is unknown."""
 
     user = await localdb.admin_get_user(db_path, user_id)
@@ -613,7 +671,9 @@ async def build_user_detail(db_path: Path, user_id: int) -> dict[str, Any] | Non
         return None
 
     now = datetime.now(UTC)
-    summaries = await localdb.admin_list_users(db_path)
+    summaries = await localdb.admin_list_users(
+        db_path, analytics_timezone=analytics_timezone
+    )
     summary = next(
         (_user_summary(row, now=now) for row in summaries if row["id"] == user_id),
         None,
@@ -631,6 +691,9 @@ async def build_user_detail(db_path: Path, user_id: int) -> dict[str, Any] | Non
     favorites = await localdb.list_favorite_items(db_path, user_id)
     editions = await localdb.admin_user_edition_history(db_path, user_id)
     login_history = await localdb.list_user_login_history(db_path, user_id)
+    visits = await localdb.admin_user_visit_detail(
+        db_path, user_id, analytics_timezone=analytics_timezone
+    )
 
     return {
         "user": summary,
@@ -643,6 +706,24 @@ async def build_user_detail(db_path: Path, user_id: int) -> dict[str, Any] | Non
                 "loggedInAt": row["logged_in_at"],
             }
             for row in login_history
+        ],
+        "firstVisitedAt": visits["first_visited_at"],
+        "lastVisitedAt": visits["last_visited_at"],
+        "topPath": (
+            {
+                "path": visits["top_path"]["path"],
+                "pageViews": visits["top_path"]["page_views"],
+            }
+            if visits["top_path"]
+            else None
+        ),
+        "visitHistory": [
+            {
+                "date": row["analytics_date"],
+                "pageViews": row["page_views"],
+                "sessions": row["sessions"],
+            }
+            for row in visits["visit_history"]
         ],
         "topicWeights": [
             {
