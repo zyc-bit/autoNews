@@ -73,12 +73,12 @@ export default function Home() {
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
 
   const [starredSignals, setStarredSignals] = useState<ItemSummary[]>([]);
-  const [starredOwnerId, setStarredOwnerId] = useState<string | null>(null);
+  const [starredOwnerId, setStarredOwnerId] = useState<number | null>(null);
   const [starredLoading, setStarredLoading] = useState(false);
   const [starredError, setStarredError] = useState<DataQueryError | null>(null);
   const [starredRetry, setStarredRetry] = useState(0);
 
-  const userKey = user?.id ?? null;
+  const userKey = user?.id == null ? null : String(user.id);
   const { ids: readIds, add: markRead } = useLocalIdSet(
     `autonews.read.v1:${userKey ?? "anonymous"}`,
   );

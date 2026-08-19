@@ -8,6 +8,7 @@ import { useState, type FormEvent } from "react";
 import { broadcastAdminMessage } from "@/lib/admin/adminApi";
 import { formatDateTime } from "@/lib/shared/format";
 import { Panel, SectionTitle } from "./Primitives";
+import SiteNoticeEditor from "./SiteNoticeEditor";
 
 const TITLE_MAX_LENGTH = 100;
 const CONTENT_MAX_LENGTH = 5_000;
@@ -88,6 +89,8 @@ export default function MessagesTab({ recipientCount }: { recipientCount: number
 
   return (
     <div className="space-y-4">
+      <SiteNoticeEditor />
+
       <Panel className="card-holo">
         <SectionTitle
           kicker="Broadcast"

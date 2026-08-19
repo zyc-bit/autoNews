@@ -53,7 +53,7 @@ quality setting rather than changing the provider's current default. Use
 
 内网版本以**本地 SQLite 业务库**为唯一数据底座（默认 `.runtime/autonews_web.sqlite3`，可用 `AUTO_NEWS_LOCAL_WEB_DB` 覆盖，WAL 模式），日报、用户、反馈、画像都存这一个文件。每个非 dry-run 的 `run` 在本地落盘后自动写入该库（幂等：同日重跑整体替换当日 edition），无需任何额外配置。
 
-Web 服务由 FastAPI 提供（`uvicorn autonews.webapi:app`，`0.0.0.0:8000`）：`/api/*` 输出日报/条目/登录/反馈/收藏/评论/我要发帖/画像 JSON（姓名 + 密码登录、HttpOnly cookie 记住身份）并托管用户头像字节，其余路径托管 `web/out` 的 Next.js 静态产物（SPA fallback，`/_next/` 长缓存；目录可用 `AUTO_NEWS_WEB_STATIC_DIR` 覆盖）。`/board` 为「我要发帖」（公开浏览帖子与回复，登录后发帖/回复），数据持久化在同一 SQLite 业务库。删除用户时会同时删除其独立主题、其在其他主题下的回复，以及其主题下的整条回复串。开发环境可以直接访问 `http://<内网 IP>:8000`；正式让用户输入密码前必须在可信反向代理上启用 HTTPS，避免口令在网络中明文传输。
+Web 服务由 FastAPI 提供（`uvicorn autonews.webapi:app`，`0.0.0.0:8000`）：`/api/*` 输出日报/条目/登录/反馈/收藏/评论/我要发帖/画像 JSON（姓名 + 密码登录、HttpOnly cookie 记住身份）并托管用户头像字节，其余路径托管 `web/out` 的 Next.js 静态产物（SPA fallback，`/_next/` 长缓存；目录可用 `AUTO_NEWS_WEB_STATIC_DIR` 覆盖）。`/board` 为「我要发帖」：公开浏览帖子与回复，登录后可发帖、回复指定成员、管理本人内容，并通过信箱提醒和主题深链回到讨论；数据持久化在同一 SQLite 业务库。删除用户时会同时删除其独立主题、其在其他主题下的回复，以及其主题下的整条回复串。开发环境可以直接访问 `http://<内网 IP>:8000`；正式让用户输入密码前必须在可信反向代理上启用 HTTPS，避免口令在网络中明文传输。
 
 页面访问统计同样完全走本站的一方接口，不加载第三方分析脚本。浏览器在首屏、客户端
 路由变化，以及标签页闲置超过 30 分钟后重新可见时向 `/api/analytics/page-view` 上报

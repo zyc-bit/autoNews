@@ -193,7 +193,7 @@ class BoardPostRequest(BaseModel):
 
 
 class BoardReplyRequest(BaseModel):
-    """Create one reply in a board thread (``content`` is an alias)."""
+    """Create a thread reply, optionally directed at an existing reply."""
 
     model_config = ConfigDict(
         populate_by_name=True,
@@ -203,6 +203,7 @@ class BoardReplyRequest(BaseModel):
 
     body: str | None = Field(default=None, max_length=BOARD_REPLY_MAX_LENGTH)
     content: str | None = Field(default=None, max_length=BOARD_REPLY_MAX_LENGTH)
+    parent_id: int | None = Field(default=None, alias="parentId", ge=1)
 
     @model_validator(mode="after")
     def _normalise_body(self) -> "BoardReplyRequest":
@@ -256,6 +257,13 @@ class AdminBroadcastRequest(BaseModel):
 
     title: str = Field(min_length=1, max_length=100)
     content: str = Field(min_length=1, max_length=5000)
+
+
+class AdminSiteNoticeRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, str_strip_whitespace=True)
+
+    content: str = Field(min_length=1, max_length=localdb.SITE_NOTICE_MAX_LENGTH)
+    expected_revision: int = Field(alias="expectedRevision", ge=1, strict=True)
 
 
 class AdminSessionRequest(BaseModel):
@@ -331,6 +339,14 @@ def _registration_request_payload(
     return payload
 
 
+def _site_notice_payload(notice: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "content": notice["content"],
+        "revision": notice["revision"],
+        "updatedAt": notice["updated_at"],
+    }
+
+
 def _signal_summary(item: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": item["id"],
@@ -402,8 +418,8 @@ def _board_reply_payload(reply: dict[str, Any]) -> dict[str, Any]:
         "avatarVersion": reply.get("avatar_version"),
         "body": reply["body"],
         "createdAt": reply["created_at"],
-        # Kept for clients that share the article-comment renderer.  Board
-        # replies are one level deep today, so this is always null.
+        # These fields let clients render directed replies in a flat thread,
+        # using the same mention treatment as article comments.
         "parentId": reply.get("parent_id"),
         "replyToNickname": reply.get("reply_to_nickname"),
         "author": _board_author_payload(reply),
@@ -717,6 +733,15 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             return item
         # Do not reveal whether a private item exists.
         raise HTTPException(status_code=404, detail="item not found")
+
+    # ------------------------------------------------------------------
+    # Public site notice
+    # ------------------------------------------------------------------
+
+    @app.get("/api/site-notice")
+    async def site_notice() -> dict:
+        db_path = await ensure_db()
+        return _site_notice_payload(await localdb.get_site_notice(db_path))
 
     # ------------------------------------------------------------------
     # Identity
@@ -1489,7 +1514,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 int(user["id"]),
                 post_id,
                 body=payload.body or "",
+                parent_id=payload.parent_id,
             )
+        except localdb.InvalidBoardReplyParentError:
+            raise HTTPException(
+                status_code=400, detail="invalid parent board reply"
+            ) from None
         except LookupError:
             raise HTTPException(
                 status_code=404, detail="board post not found"
@@ -1766,6 +1796,34 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         return await admin.build_user_list(
             db_path, analytics_timezone=app.state.settings.analytics_timezone
         )
+
+    @app.put("/api/admin/site-notice")
+    async def admin_update_site_notice(request: Request) -> dict:
+        # Preserve the hidden-admin contract by authenticating before parsing
+        # or validating the body, matching the broadcast endpoint below.
+        await require_admin(request)
+        try:
+            raw_payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid JSON body") from exc
+        try:
+            payload = AdminSiteNoticeRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors(), body=raw_payload) from exc
+        db_path = await ensure_db()
+        try:
+            notice = await localdb.update_site_notice(
+                db_path,
+                payload.content,
+                expected_revision=payload.expected_revision,
+            )
+        except localdb.StaleSiteNoticeError:
+            raise HTTPException(
+                status_code=409,
+                detail="站点通知已被其他管理员更新，请重新载入后再编辑",
+            ) from None
+        logger.info("admin published site notice revision=%s", notice["revision"])
+        return _site_notice_payload(notice)
 
     @app.post("/api/admin/notifications/broadcast")
     async def admin_broadcast_notification(request: Request) -> dict:

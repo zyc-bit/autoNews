@@ -5,6 +5,7 @@ import { UserProvider } from "@/lib/auth/user";
 import AskAssistant from "@/components/ui/AskAssistant";
 import MotionProvider from "@/components/ui/MotionProvider";
 import PageViewTracker from "@/components/ui/PageViewTracker";
+import SiteNoticeGate from "@/components/ui/SiteNoticeGate";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -46,13 +47,15 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       </head>
       <body className="font-sans antialiased bg-canvas text-ink">
         <MotionProvider>
-          <UserProvider>
-            <PageViewTracker />
-            {children}
-          </UserProvider>
-          {/* 面向读者的右下角助手浮标（占位版，见组件注释）。
-              组件自己按路由决定是否出现——/admin 运维台不显示。 */}
-          <AskAssistant />
+          <SiteNoticeGate>
+            <UserProvider>
+              <PageViewTracker />
+              {children}
+            </UserProvider>
+            {/* 面向读者的右下角助手浮标（占位版，见组件注释）。
+                组件自己按路由决定是否出现——/admin 运维台不显示。 */}
+            <AskAssistant />
+          </SiteNoticeGate>
         </MotionProvider>
       </body>
     </html>

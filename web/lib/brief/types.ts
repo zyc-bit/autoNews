@@ -42,12 +42,25 @@ export type CommentReplyNotification = NotificationBase & {
   comment_id: number; // 触发通知的回复评论 id
 };
 
+/** 留言板互动提醒；post_id 为 null 表示收到无法安全定位的旧/异常元数据。 */
+export type BoardReplyNotification = NotificationBase & {
+  type: "board_reply";
+  post_id: number | null;
+  item_title: string | null;
+  from_nickname: string | null;
+  excerpt: string | null;
+  comment_id: number | null;
+};
+
 /** 系统投递的公告或订阅状态消息。 */
 export type SystemNotification = NotificationBase & {
   type: "announcement" | "source_no_update";
 };
 
-export type Notification = CommentReplyNotification | SystemNotification;
+export type Notification =
+  | CommentReplyNotification
+  | BoardReplyNotification
+  | SystemNotification;
 
 export type Item = {
   id: string;

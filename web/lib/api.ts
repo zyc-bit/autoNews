@@ -58,8 +58,15 @@ export async function request<T>(method: string, path: string, body?: unknown): 
 
 // ---------- 契约 DTO（与后端字段名完全一致） ----------
 
+/** 当前全站强制通知；revision 在管理员修改正文后单调递增。 */
+export type ApiSiteNotice = {
+  content: string;
+  revision: number;
+  updatedAt: string;
+};
+
 export type ApiUser = {
-  id: string;
+  id: number;
   nickname: string;
   isAdmin: boolean;
   /** 头像内容版本（sha256 前缀）；null 表示未设置头像。配合 avatarUrl() 使用。 */
@@ -173,6 +180,24 @@ export type ApiCommentReplyNotification = ApiNotificationBase & {
   commentId: number;
 };
 
+/** 留言板回复通知；主题定位只信任 metadata.postId 的运行时校验结果。 */
+export type ApiBoardReplyNotification = ApiNotificationBase & {
+  type: "board_reply";
+  itemId: null;
+  itemTitle: string | null;
+  /** 触发通知的人（回复者）昵称；旧数据异常时可能缺失。 */
+  fromNickname: string | null;
+  excerpt: string | null;
+  /** 触发通知的留言板回复 id；缺失时仍可定位到主题。 */
+  commentId: number | null;
+  metadata: Record<string, unknown> & {
+    postId: unknown;
+    parentId?: unknown;
+    parentReplyId?: unknown;
+    targetType?: unknown;
+  };
+};
+
 /** 系统投递的信箱消息：管理员公告或订阅源无更新提醒。 */
 export type ApiSystemNotification = ApiNotificationBase & {
   type: "announcement" | "source_no_update";
@@ -184,7 +209,29 @@ export type ApiSystemNotification = ApiNotificationBase & {
 };
 
 /** 站内信箱的可辨识联合，type 决定可用的定位字段。 */
-export type ApiNotification = ApiCommentReplyNotification | ApiSystemNotification;
+export type ApiNotification =
+  | ApiCommentReplyNotification
+  | ApiBoardReplyNotification
+  | ApiSystemNotification;
+
+/**
+ * 从不受信任的通知 metadata 中解析留言板主题 id。
+ * JSON number 与仅含十进制数字的字符串都兼容，其余值一律拒绝。
+ */
+export function boardNotificationPostId(
+  notification: ApiBoardReplyNotification,
+): number | null {
+  const metadata: unknown = notification.metadata;
+  if (typeof metadata !== "object" || metadata === null) return null;
+  const raw = (metadata as Record<string, unknown>).postId;
+  const value =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && /^[1-9]\d*$/.test(raw)
+        ? Number(raw)
+        : Number.NaN;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
 
 export type ApiSignalDetail = ApiSignalSummary & {
   bodyZh: string | null;
@@ -223,6 +270,8 @@ export type ApiBoardPost = {
   nickname: string;
   avatarVersion: string | null;
   createdAt: string;
+  /** 最近一次主题或回复活动时间。 */
+  updatedAt: string;
   replyCount: number;
   replies?: ApiBoardReply[];
   /** Optional nested author object retained by the board API for shared clients. */
@@ -297,6 +346,11 @@ export type ApiInterestSubscription = {
 };
 
 // ---------- 端点 ----------
+
+/** 当前全站强制通知；公开读取，客户端据 revision 判断本机是否已读。 */
+export function getSiteNotice(): Promise<ApiSiteNotice> {
+  return request("GET", "/api/site-notice");
+}
 
 /**
  * 密码登录：已有用户校验密码；尚未设密的旧用户/白名单新用户先返回确认步骤；
@@ -450,8 +504,12 @@ export function createBoardPost(title: string | null, body: string): Promise<{ p
 export function createBoardReply(
   postId: number,
   body: string,
+  parentId?: number | null,
 ): Promise<{ reply: ApiBoardReply }> {
-  return request("POST", `/api/board/posts/${encodeURIComponent(postId)}/replies`, { body });
+  return request("POST", `/api/board/posts/${encodeURIComponent(postId)}/replies`, {
+    body,
+    parentId: parentId ?? null,
+  });
 }
 
 /** 拉取单个主题（含完整回复），供深链接/增量展开的客户端使用。 */

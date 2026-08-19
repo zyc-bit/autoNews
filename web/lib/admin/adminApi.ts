@@ -12,7 +12,7 @@
 //
 // 下面的 DTO 与 src/autonews/web/admin.py 产出的 camelCase 逐字段对齐，改动必须同步。
 
-import { request } from "../api";
+import { request, type ApiSiteNotice } from "../api";
 
 // ---------- 站点状态 ----------
 
@@ -374,6 +374,9 @@ export type AdminMessageBroadcastResult = {
   createdAt: string;
 };
 
+/** 管理员更新后的站点浮窗通知；与公开读取接口共用同一份 DTO。 */
+export type AdminSiteNotice = ApiSiteNotice;
+
 // ---------- 请求函数 ----------
 
 export function adminLogin(token: string): Promise<{ ok: boolean; expiresIn: number }> {
@@ -429,4 +432,12 @@ export function broadcastAdminMessage(body: {
   content: string;
 }): Promise<AdminMessageBroadcastResult> {
   return request("POST", "/api/admin/notifications/broadcast", body);
+}
+
+/** 保存站点浮窗通知；内容实际变化时服务端生成一个需要重新确认的新版本。 */
+export function updateAdminSiteNotice(
+  content: string,
+  expectedRevision: number,
+): Promise<AdminSiteNotice> {
+  return request("PUT", "/api/admin/site-notice", { content, expectedRevision });
 }

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import AmbientBackground from "@/components/ui/AmbientBackground";
 import MessageBoard from "@/components/board/MessageBoard";
+import NotificationCenter from "@/components/auth/NotificationCenter";
 import ThemeToggle from "@/components/ui/ThemeToggle";
 import UserMenu from "@/components/auth/UserMenu";
 
@@ -50,6 +51,7 @@ export default function BoardPage() {
             Open discussion channel
           </span>
           <div className="ml-auto flex shrink-0 items-center gap-2 md:ml-0">
+            <NotificationCenter />
             <ThemeToggle compact />
             <UserMenu compact />
           </div>

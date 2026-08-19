@@ -44,6 +44,8 @@ INTERACTION_EVENT_RETENTION_DAYS = 30
 PAGE_VIEW_EVENT_RETENTION_DAYS = 90
 PAGE_VIEW_ANALYTICS_DAYS = 30
 PAGE_VIEW_ANALYTICS_TIMEZONE_META_KEY = "page_view_analytics_timezone"
+DEFAULT_SITE_NOTICE_CONTENT = "欢迎来到HEICS前沿信息网站"
+SITE_NOTICE_MAX_LENGTH = 5000
 MAX_REGISTRATION_REJECTIONS_PER_IP = 3
 REDACTED_REGISTRATION_NICKNAME = "[redacted]"
 # Board limits are duplicated in the HTTP request models so direct data-layer
@@ -51,6 +53,15 @@ REDACTED_REGISTRATION_NICKNAME = "[redacted]"
 BOARD_TITLE_MAX_LENGTH = 120
 BOARD_BODY_MAX_LENGTH = 2000
 BOARD_REPLY_MAX_LENGTH = 1000
+
+
+class InvalidBoardReplyParentError(ValueError):
+    """A requested board reply parent is missing or belongs to another post."""
+
+
+class StaleSiteNoticeError(RuntimeError):
+    """The notice changed after an administrator loaded the editor."""
+
 
 _INIT_LOCKS_BY_LOOP: WeakKeyDictionary[object, dict[Path, asyncio.Lock]] = (
     WeakKeyDictionary()
@@ -69,6 +80,16 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS app_metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- Singleton notice shown before readers can interact with any public page.
+-- ``revision`` only advances when the content actually changes, giving the
+-- browser a stable acknowledgement key across reloads and page navigation.
+CREATE TABLE IF NOT EXISTS site_notice (
+    singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
+    content TEXT NOT NULL
+        CHECK(length(trim(content)) BETWEEN 1 AND 5000),
+    revision INTEGER NOT NULL CHECK(revision >= 1),
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS items (
@@ -253,6 +274,7 @@ CREATE TABLE IF NOT EXISTS board_replies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     post_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
+    parent_id INTEGER,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -264,7 +286,9 @@ CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
     type TEXT NOT NULL
-        CHECK(type IN ('comment_reply', 'announcement', 'source_no_update')),
+        CHECK(type IN (
+            'comment_reply', 'board_reply', 'announcement', 'source_no_update'
+        )),
     title TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL DEFAULT '',
     item_id TEXT,
@@ -652,6 +676,38 @@ def _restrict_db_file_permissions(db_path: Path) -> None:
             ) from exc
 
 
+async def _ensure_board_reply_schema_locked(db: aiosqlite.Connection) -> None:
+    """Add directed-reply support while the caller holds the init write lock."""
+
+    if not db.in_transaction:
+        raise RuntimeError("board reply schema migration requires a transaction")
+    cursor = await db.execute("PRAGMA table_info(board_replies)")
+    columns = {str(row["name"]) for row in await cursor.fetchall()}
+    if "parent_id" not in columns:
+        await db.execute("ALTER TABLE board_replies ADD COLUMN parent_id INTEGER")
+    await db.execute(
+        """
+        CREATE INDEX IF NOT EXISTS board_replies_parent_idx
+        ON board_replies (parent_id, id ASC)
+        """
+    )
+
+
+async def _ensure_site_notice_locked(db: aiosqlite.Connection) -> None:
+    """Write the initial public notice once without replacing admin edits."""
+
+    if not db.in_transaction:
+        raise RuntimeError("site notice initialization requires a transaction")
+    await db.execute(
+        """
+        INSERT OR IGNORE INTO site_notice (
+            singleton_id, content, revision, updated_at
+        ) VALUES (1, ?, 1, ?)
+        """,
+        (DEFAULT_SITE_NOTICE_CONTENT, _utc_now()),
+    )
+
+
 async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
     """Detect/rebuild the inbox schema while the caller holds a write lock.
 
@@ -671,8 +727,11 @@ async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
         if notification_schema_row is not None
         else ""
     )
-    if "source_no_update" not in notification_schema:
+    cursor = await db.execute("PRAGMA table_info(notifications)")
+    notification_columns = {str(row["name"]) for row in await cursor.fetchall()}
+    if "board_reply" not in notification_schema:
         await db.execute("DROP INDEX IF EXISTS notifications_user_idx")
+        await db.execute("DROP INDEX IF EXISTS notifications_user_dedupe_idx")
         await db.execute(
             "ALTER TABLE notifications RENAME TO notifications_legacy"
         )
@@ -682,7 +741,8 @@ async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 type TEXT NOT NULL CHECK(type IN (
-                    'comment_reply', 'announcement', 'source_no_update'
+                    'comment_reply', 'board_reply', 'announcement',
+                    'source_no_update'
                 )),
                 title TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL DEFAULT '',
@@ -698,17 +758,43 @@ async def _ensure_notification_schema_locked(db: aiosqlite.Connection) -> None:
             )
             """
         )
-        await db.execute(
-            """
-            INSERT INTO notifications (
-                id, user_id, type, title, content, item_id, comment_id,
-                actor_nickname, excerpt, metadata_json, created_at, read_at
+        modern_columns = {
+            "title",
+            "content",
+            "metadata_json",
+            "dedupe_key",
+            "broadcast_id",
+        }
+        if modern_columns.issubset(notification_columns):
+            # The immediately previous schema already supports system inbox
+            # entries. Preserve every column while widening only the CHECK.
+            await db.execute(
+                """
+                INSERT INTO notifications (
+                    id, user_id, type, title, content, item_id, comment_id,
+                    actor_nickname, excerpt, metadata_json, dedupe_key,
+                    broadcast_id, created_at, read_at
+                )
+                SELECT id, user_id, type, title, content, item_id, comment_id,
+                       actor_nickname, excerpt, metadata_json, dedupe_key,
+                       broadcast_id, created_at, read_at
+                FROM notifications_legacy
+                """
             )
-            SELECT id, user_id, type, '收到新回复', excerpt, item_id,
-                   comment_id, actor_nickname, excerpt, '{}', created_at, read_at
-            FROM notifications_legacy
-            """
-        )
+        else:
+            # The original inbox table only carried article-comment replies.
+            await db.execute(
+                """
+                INSERT INTO notifications (
+                    id, user_id, type, title, content, item_id, comment_id,
+                    actor_nickname, excerpt, metadata_json, created_at, read_at
+                )
+                SELECT id, user_id, type, '收到新回复', excerpt, item_id,
+                       comment_id, actor_nickname, excerpt, '{}', created_at,
+                       read_at
+                FROM notifications_legacy
+                """
+            )
         await db.execute("DROP TABLE notifications_legacy")
     await db.execute(
         """
@@ -761,14 +847,13 @@ async def _init_web_db_locked(db_path: Path) -> None:
         _restrict_db_file_permissions(db_path)
         await db.execute("PRAGMA journal_mode=WAL")
         await db.executescript(SCHEMA_DDL)
-        # ``notifications`` originally only supported comment replies and its
-        # CHECK constraint cannot be widened with ALTER TABLE.  Rebuild it once
-        # so announcements and source-update notices share the existing inbox
-        # endpoint without losing historical reply notifications. Acquire the
-        # cross-process SQLite write lock *before* detection, then re-check and
-        # conditionally swap the table in the same crash-safe transaction.
+        # Both directed board replies and the inbox type CHECK need migrations
+        # that are serialized across workers. Acquire the SQLite write lock
+        # *before* detection, then alter/rebuild within the same transaction.
         await db.execute("BEGIN IMMEDIATE")
         try:
+            await _ensure_board_reply_schema_locked(db)
+            await _ensure_site_notice_locked(db)
             await _ensure_notification_schema_locked(db)
             await _backfill_legacy_click_events_locked(db)
             await db.commit()
@@ -1063,6 +1148,97 @@ async def _init_web_db_locked(db_path: Path) -> None:
         )
         await db.commit()
         _restrict_db_file_permissions(db_path)
+
+
+# ---------------------------------------------------------------------------
+# Public site notice
+# ---------------------------------------------------------------------------
+
+
+def _site_notice_from_row(row: aiosqlite.Row) -> dict[str, Any]:
+    return {
+        "content": str(row["content"]),
+        "revision": int(row["revision"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+async def get_site_notice(db_path: Path) -> dict[str, Any]:
+    """Return the singleton notice after ``init_web_db`` has initialized it."""
+
+    async with _connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT content, revision, updated_at
+            FROM site_notice
+            WHERE singleton_id = 1
+            """
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        raise LocalDbError("site notice is not initialized")
+    return _site_notice_from_row(row)
+
+
+async def update_site_notice(
+    db_path: Path,
+    content: str,
+    *,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    """Publish changed notice text and advance its acknowledgement revision."""
+
+    normalized = content.strip()
+    if not normalized or len(normalized) > SITE_NOTICE_MAX_LENGTH:
+        raise ValueError("site notice content must contain 1..5000 characters")
+    if expected_revision is not None and (
+        type(expected_revision) is not int or expected_revision < 1
+    ):
+        raise ValueError("site notice expected_revision must be a positive integer")
+
+    await init_web_db(db_path)
+    async with _connect(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                """
+                SELECT content, revision, updated_at
+                FROM site_notice
+                WHERE singleton_id = 1
+                """
+            )
+            current = await cursor.fetchone()
+            if current is None:
+                raise LocalDbError("site notice is not initialized")
+            if str(current["content"]) != normalized:
+                if (
+                    expected_revision is not None
+                    and int(current["revision"]) != expected_revision
+                ):
+                    raise StaleSiteNoticeError("site notice revision changed")
+                await db.execute(
+                    """
+                    UPDATE site_notice
+                    SET content = ?, revision = revision + 1, updated_at = ?
+                    WHERE singleton_id = 1
+                    """,
+                    (normalized, _utc_now()),
+                )
+                cursor = await db.execute(
+                    """
+                    SELECT content, revision, updated_at
+                    FROM site_notice
+                    WHERE singleton_id = 1
+                    """
+                )
+                current = await cursor.fetchone()
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+    if current is None:  # Defensive type narrowing; the transaction raises above.
+        raise LocalDbError("site notice is not initialized")
+    return _site_notice_from_row(current)
 
 
 def run_row_from_newsrun(run: NewsRun, date: str) -> dict[str, Any]:
@@ -2270,18 +2446,31 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
                 (user_id,),
             )
 
-            # comment_id identifies the notification actor's comment.  Also
-            # match the denormalized actor nickname to scrub any legacy orphan.
+            # comment_id identifies the actor's article comment or board reply;
+            # type scopes those independent integer id spaces. Also match the
+            # denormalized nickname to scrub any legacy orphan.
             await db.execute(
                 """
                 DELETE FROM notifications
                 WHERE user_id = ?
-                   OR comment_id IN (
-                       SELECT id FROM comments WHERE user_id = ?
+                   OR (
+                       type = 'comment_reply'
+                       AND comment_id IN (
+                           SELECT id FROM comments WHERE user_id = ?
+                       )
+                   )
+                   OR (
+                       type = 'board_reply'
+                       AND comment_id IN (
+                           SELECT r.id
+                           FROM board_replies r
+                           LEFT JOIN board_posts p ON p.id = r.post_id
+                           WHERE r.user_id = ? OR p.user_id = ?
+                       )
                    )
                    OR actor_nickname = ?
                 """,
-                (user_id, user_id, user["nickname"]),
+                (user_id, user_id, user_id, user_id, user["nickname"]),
             )
             await db.execute(
                 """
@@ -2300,6 +2489,16 @@ async def delete_user(db_path: Path, user_id: int) -> bool:
             # left pointing at a thread that is about to disappear.  Replies
             # written by other users under the deleted user's posts are part
             # of that thread and are removed with it as well.
+            await db.execute(
+                """
+                UPDATE board_replies
+                SET parent_id = NULL
+                WHERE parent_id IN (
+                    SELECT id FROM board_replies WHERE user_id = ?
+                )
+                """,
+                (user_id,),
+            )
             await db.execute(
                 """
                 DELETE FROM board_replies
@@ -3129,10 +3328,13 @@ async def list_board_replies(
     async with _connect(db_path) as db:
         cursor = await db.execute(
             """
-            SELECT r.id, r.post_id, r.user_id, r.body, r.created_at,
-                   u.nickname, u.avatar_version
+            SELECT r.id, r.post_id, r.user_id, r.parent_id, r.body,
+                   r.created_at, u.nickname, u.avatar_version,
+                   pu.nickname AS reply_to_nickname
             FROM board_replies r
             LEFT JOIN users u ON u.id = r.user_id
+            LEFT JOIN board_replies p ON p.id = r.parent_id
+            LEFT JOIN users pu ON pu.id = p.user_id
             WHERE r.post_id = ?
             ORDER BY r.created_at ASC, r.id ASC
             """,
@@ -3160,10 +3362,13 @@ async def list_board_replies_for_posts(
     async with _connect(db_path) as db:
         cursor = await db.execute(
             f"""
-            SELECT r.id, r.post_id, r.user_id, r.body, r.created_at,
-                   u.nickname, u.avatar_version
+            SELECT r.id, r.post_id, r.user_id, r.parent_id, r.body,
+                   r.created_at, u.nickname, u.avatar_version,
+                   pu.nickname AS reply_to_nickname
             FROM board_replies r
             LEFT JOIN users u ON u.id = r.user_id
+            LEFT JOIN board_replies p ON p.id = r.parent_id
+            LEFT JOIN users pu ON pu.id = p.user_id
             WHERE r.post_id IN ({placeholders})
             ORDER BY r.post_id ASC, r.created_at ASC, r.id ASC
             """,
@@ -3184,10 +3389,13 @@ async def get_board_reply(
     async with _connect(db_path) as db:
         cursor = await db.execute(
             """
-            SELECT r.id, r.post_id, r.user_id, r.body, r.created_at,
-                   u.nickname, u.avatar_version
+            SELECT r.id, r.post_id, r.user_id, r.parent_id, r.body,
+                   r.created_at, u.nickname, u.avatar_version,
+                   pu.nickname AS reply_to_nickname
             FROM board_replies r
             LEFT JOIN users u ON u.id = r.user_id
+            LEFT JOIN board_replies p ON p.id = r.parent_id
+            LEFT JOIN users pu ON pu.id = p.user_id
             WHERE r.id = ?
             """,
             (reply_id,),
@@ -3202,8 +3410,9 @@ async def create_board_reply(
     post_id: int,
     *,
     body: str,
+    parent_id: int | None = None,
 ) -> dict[str, Any]:
-    """Insert one reply after atomically checking the post and author."""
+    """Insert one reply and its recipient notification in one transaction."""
 
     normalized_body = _validate_board_text(
         body, name="body", maximum=BOARD_REPLY_MAX_LENGTH
@@ -3213,27 +3422,77 @@ async def create_board_reply(
         await db.execute("BEGIN IMMEDIATE")
         try:
             post_cursor = await db.execute(
-                "SELECT 1 FROM board_posts WHERE id = ?", (post_id,)
+                "SELECT user_id FROM board_posts WHERE id = ?", (post_id,)
             )
-            if await post_cursor.fetchone() is None:
+            post = await post_cursor.fetchone()
+            if post is None:
                 await db.rollback()
                 raise LookupError("board post not found")
-            user_cursor = await db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,))
-            if await user_cursor.fetchone() is None:
+            notification_user_id = int(post["user_id"])
+            if parent_id is not None:
+                parent_cursor = await db.execute(
+                    "SELECT post_id, user_id FROM board_replies WHERE id = ?",
+                    (parent_id,),
+                )
+                parent = await parent_cursor.fetchone()
+                if parent is None or int(parent["post_id"]) != int(post_id):
+                    await db.rollback()
+                    raise InvalidBoardReplyParentError("invalid board reply parent")
+                notification_user_id = int(parent["user_id"])
+            user_cursor = await db.execute(
+                "SELECT nickname FROM users WHERE id = ?", (user_id,)
+            )
+            user = await user_cursor.fetchone()
+            if user is None:
                 await db.rollback()
                 raise ValueError("user not found")
             cursor = await db.execute(
                 """
-                INSERT INTO board_replies (post_id, user_id, body, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO board_replies (
+                    post_id, user_id, parent_id, body, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (post_id, user_id, normalized_body, created_at),
+                (post_id, user_id, parent_id, normalized_body, created_at),
             )
             reply_id = int(cursor.lastrowid)
             await db.execute(
                 "UPDATE board_posts SET updated_at = ? WHERE id = ?",
                 (created_at, post_id),
             )
+            if notification_user_id != int(user_id):
+                excerpt = normalized_body[:120]
+                metadata_json = _json_dumps(
+                    {
+                        "postId": int(post_id),
+                        "replyId": reply_id,
+                        "parentId": (
+                            int(parent_id) if parent_id is not None else None
+                        ),
+                    }
+                )
+                await db.execute(
+                    """
+                    INSERT INTO notifications (
+                        user_id, type, title, content, item_id, comment_id,
+                        actor_nickname, excerpt, metadata_json, dedupe_key,
+                        created_at
+                    )
+                    SELECT id, 'board_reply', '收到帖子回复', ?, NULL, ?, ?, ?,
+                           ?, ?, ?
+                    FROM users WHERE id = ?
+                    """,
+                    (
+                        excerpt,
+                        reply_id,
+                        str(user["nickname"]),
+                        excerpt,
+                        metadata_json,
+                        f"board_reply:{reply_id}",
+                        created_at,
+                        notification_user_id,
+                    ),
+                )
             await db.commit()
         except BaseException:
             if db.in_transaction:
@@ -3243,6 +3502,7 @@ async def create_board_reply(
         "id": reply_id,
         "post_id": post_id,
         "user_id": user_id,
+        "parent_id": parent_id,
         "body": normalized_body,
         "created_at": created_at,
     }
@@ -3333,8 +3593,24 @@ async def delete_board_post(db_path: Path, post_id: int, user_id: int) -> bool:
             if await cursor.fetchone() is None:
                 await db.rollback()
                 return False
-            await db.execute("DELETE FROM board_replies WHERE post_id = ?", (post_id,))
-            deleted = await db.execute("DELETE FROM board_posts WHERE id = ?", (post_id,))
+            # A board notification deep-links to the reply that created it.
+            # Remove those rows before the thread itself disappears.
+            await db.execute(
+                """
+                DELETE FROM notifications
+                WHERE type = 'board_reply'
+                  AND comment_id IN (
+                      SELECT id FROM board_replies WHERE post_id = ?
+                  )
+                """,
+                (post_id,),
+            )
+            await db.execute(
+                "DELETE FROM board_replies WHERE post_id = ?", (post_id,)
+            )
+            deleted = await db.execute(
+                "DELETE FROM board_posts WHERE id = ?", (post_id,)
+            )
             await db.commit()
             return deleted.rowcount == 1
         except BaseException:
@@ -3358,7 +3634,31 @@ async def delete_board_reply(db_path: Path, reply_id: int, user_id: int) -> bool
                 await db.rollback()
                 return False
             post_id = int(row["post_id"])
-            deleted = await db.execute("DELETE FROM board_replies WHERE id = ?", (reply_id,))
+            # Replies to this reply remain useful. Detach them to thread-level
+            # replies and keep their notification metadata authoritative.
+            await db.execute(
+                "UPDATE board_replies SET parent_id = NULL WHERE parent_id = ?",
+                (reply_id,),
+            )
+            await db.execute(
+                """
+                UPDATE notifications
+                SET metadata_json = json_set(metadata_json, '$.parentId', NULL)
+                WHERE type = 'board_reply'
+                  AND json_extract(metadata_json, '$.parentId') = ?
+                """,
+                (reply_id,),
+            )
+            await db.execute(
+                """
+                DELETE FROM notifications
+                WHERE type = 'board_reply' AND comment_id = ?
+                """,
+                (reply_id,),
+            )
+            deleted = await db.execute(
+                "DELETE FROM board_replies WHERE id = ?", (reply_id,)
+            )
             if deleted.rowcount == 1:
                 latest_cursor = await db.execute(
                     "SELECT MAX(created_at) AS latest FROM board_replies WHERE post_id = ?",

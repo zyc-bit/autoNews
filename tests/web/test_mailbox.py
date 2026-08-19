@@ -63,7 +63,66 @@ async def test_notification_schema_migration_preserves_comment_replies(tmp_path)
             row[1] for row in db.execute("PRAGMA index_list(notifications)")
         }
     assert "source_no_update" in schema
+    assert "board_reply" in schema
     assert "notifications_user_dedupe_idx" in indexes
+
+
+async def test_notification_schema_migration_preserves_modern_system_rows(tmp_path):
+    db_path = tmp_path / "modern-inbox.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                type TEXT NOT NULL CHECK(type IN (
+                    'comment_reply', 'announcement', 'source_no_update'
+                )),
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                item_id TEXT,
+                comment_id INTEGER,
+                actor_nickname TEXT,
+                excerpt TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                dedupe_key TEXT,
+                broadcast_id TEXT,
+                created_at TEXT NOT NULL,
+                read_at TEXT
+            );
+            INSERT INTO notifications (
+                user_id, type, title, content, metadata_json, dedupe_key,
+                created_at
+            ) VALUES (
+                7, 'source_no_update', '订阅提醒', '昨日无更新',
+                '{"sourceId":3}', 'source:3', '2026-07-20T00:00:00+00:00'
+            );
+            INSERT INTO notifications (
+                user_id, type, title, content, metadata_json, broadcast_id,
+                created_at, read_at
+            ) VALUES (
+                7, 'announcement', '系统公告', '维护通知', '{"severity":"info"}',
+                'broadcast-1', '2026-07-21T00:00:00+00:00',
+                '2026-07-22T00:00:00+00:00'
+            );
+            """
+        )
+
+    await localdb.init_web_db(db_path)
+    await localdb.init_web_db(db_path)
+
+    rows, unread = await localdb.list_notifications(db_path, 7)
+    assert unread == 1
+    assert [row["type"] for row in rows] == ["announcement", "source_no_update"]
+    assert rows[0]["metadata"] == {"severity": "info"}
+    assert rows[0]["broadcast_id"] == "broadcast-1"
+    assert rows[1]["metadata"] == {"sourceId": 3}
+    assert rows[1]["dedupe_key"] == "source:3"
+    with sqlite3.connect(db_path) as db:
+        schema = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='notifications'"
+        ).fetchone()[0]
+    assert "board_reply" in schema
 
 
 async def test_notification_schema_detection_runs_inside_write_lock(
@@ -108,6 +167,7 @@ async def test_notification_schema_detection_runs_inside_write_lock(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='notifications'"
         ).fetchone()[0]
     assert "source_no_update" in schema
+    assert "board_reply" in schema
 
 
 async def test_legacy_notification_migration_is_safe_across_event_loops(tmp_path):

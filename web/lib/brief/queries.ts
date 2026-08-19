@@ -4,6 +4,7 @@
 
 import {
   ApiError,
+  boardNotificationPostId,
   getLatestBrief as apiGetLatestBrief,
   getSignal as apiGetSignal,
   listFavorites as apiListFavorites,
@@ -142,18 +143,35 @@ function mapNotification(d: ApiNotification): Notification {
     created_at: d.createdAt,
     read_at: d.readAt ?? null,
   };
-  if (d.type === "comment_reply") {
-    return {
-      ...common,
-      type: d.type,
-      item_id: d.itemId,
-      item_title: d.itemTitle ?? null,
-      from_nickname: d.fromNickname,
-      excerpt: d.excerpt,
-      comment_id: d.commentId,
-    };
+  switch (d.type) {
+    case "comment_reply":
+      return {
+        ...common,
+        type: d.type,
+        item_id: d.itemId,
+        item_title: d.itemTitle ?? null,
+        from_nickname: d.fromNickname,
+        excerpt: d.excerpt,
+        comment_id: d.commentId,
+      };
+    case "board_reply":
+      return {
+        ...common,
+        type: d.type,
+        post_id: boardNotificationPostId(d),
+        item_title: d.itemTitle ?? null,
+        from_nickname: d.fromNickname,
+        excerpt: d.excerpt,
+        comment_id: d.commentId,
+      };
+    case "announcement":
+    case "source_no_update":
+      return { ...common, type: d.type };
+    default: {
+      const unsupported: never = d;
+      return unsupported;
+    }
   }
-  return { ...common, type: d.type };
 }
 
 function mapDetail(d: ApiSignalDetail): Item {

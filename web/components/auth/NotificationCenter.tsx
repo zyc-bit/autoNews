@@ -67,6 +67,28 @@ function notificationError(cause: unknown, fallback: string): string {
   return cause.message || fallback;
 }
 
+function positiveInteger(value: unknown): number | null {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^[1-9]\d*$/.test(value)
+        ? Number(value)
+        : Number.NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** parentId 表示定向回复；同时兼容可能出现的 targetType/parentReplyId。 */
+function boardReplyTargetsReply(notification: api.ApiBoardReplyNotification): boolean {
+  const metadata: unknown = notification.metadata;
+  if (typeof metadata !== "object" || metadata === null) return false;
+  const values = metadata as Record<string, unknown>;
+  return (
+    values.targetType === "reply" ||
+    positiveInteger(values.parentId) !== null ||
+    positiveInteger(values.parentReplyId) !== null
+  );
+}
+
 export default function NotificationCenter({
   onOpenItem,
 }: {
@@ -320,6 +342,23 @@ export default function NotificationCenter({
     onOpenItem?.(notification.itemId);
   };
 
+  const openBoardReply = async (notification: api.ApiBoardReplyNotification) => {
+    if (loading || markingAll || markingIds.size > 0) return;
+    const postId = api.boardNotificationPostId(notification);
+    if (postId === null) {
+      setActionError("这条互动提醒缺少讨论定位信息");
+      return;
+    }
+    if (notification.readAt === null) await markOneRead(notification);
+    setOpen(false);
+    const replyId = positiveInteger(notification.commentId);
+    window.location.assign(
+      replyId === null
+        ? `/board/#post-${postId}`
+        : `/board/?thread=${postId}#reply-${replyId}`,
+    );
+  };
+
   return (
     <div className="relative">
       <button
@@ -444,6 +483,10 @@ export default function NotificationCenter({
                     {notifications.map((notification) => {
                       const unread = notification.readAt === null;
                       const isCommentReply = notification.type === "comment_reply";
+                      const isBoardReply = notification.type === "board_reply";
+                      const boardPostId = isBoardReply
+                        ? api.boardNotificationPostId(notification)
+                        : null;
                       return (
                         <motion.li key={notification.id} variants={itemVariants}>
                           <article
@@ -468,13 +511,17 @@ export default function NotificationCenter({
                             <h3 className="mt-2 text-[13px] font-semibold leading-snug text-ink">
                               {isCommentReply && notification.fromNickname
                                 ? `${notification.fromNickname} 回复了你的评论`
+                                : isBoardReply
+                                  ? `${notification.fromNickname || "有人"} 回复了你的${
+                                      boardReplyTargetsReply(notification) ? "回复" : "帖子"
+                                    }`
                                 : notification.title}
                             </h3>
                             <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink-2">
                               {notification.content}
                             </p>
                             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
-                              {isCommentReply && notification.itemTitle && (
+                              {(isCommentReply || isBoardReply) && notification.itemTitle && (
                                 <p className="min-w-0 flex-1 truncate text-xs text-ink-3">
                                   <span className="text-brand-ink/80">↳</span> {notification.itemTitle}
                                 </p>
@@ -497,6 +544,22 @@ export default function NotificationCenter({
                                     className="text-xs font-medium text-brand-ink transition-colors hover:text-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
                                   >
                                     查看讨论
+                                  </button>
+                                )}
+                                {isBoardReply && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void openBoardReply(notification)}
+                                    disabled={
+                                      boardPostId === null ||
+                                      loading ||
+                                      markingAll ||
+                                      markingIds.size > 0
+                                    }
+                                    title={boardPostId === null ? "这条提醒缺少讨论定位信息" : undefined}
+                                    className="text-xs font-medium text-brand-ink transition-colors hover:text-brand disabled:cursor-not-allowed disabled:text-ink-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                                  >
+                                    {markingIds.has(notification.id) ? "正在打开…" : "查看讨论"}
                                   </button>
                                 )}
                               </div>

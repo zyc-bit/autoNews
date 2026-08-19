@@ -177,6 +177,98 @@ async def test_board_round_trip_uses_authenticated_author_and_plain_text(
     assert replies.json()["replies"] == listed_post["replies"]
 
 
+async def test_board_directed_replies_validate_parent_and_notify_target(
+    board_client: httpx.AsyncClient,
+    make_board_client,
+):
+    await _login(board_client, "贺泽宇")
+    first = (
+        await board_client.post("/api/board/posts", json={"body": "主题一"})
+    ).json()["post"]
+    second = (
+        await board_client.post("/api/board/posts", json={"body": "主题二"})
+    ).json()["post"]
+
+    # A top-level self-reply is valid but must not create an inbox entry.
+    self_reply = await board_client.post(
+        f"/api/board/posts/{first['id']}/replies", json={"body": "楼主补充"}
+    )
+    assert self_reply.status_code == 200
+    assert self_reply.json()["reply"]["parentId"] is None
+    assert self_reply.json()["reply"]["replyToNickname"] is None
+    assert (await board_client.get("/api/notifications")).json() == {
+        "notifications": [],
+        "unreadCount": 0,
+    }
+
+    bob = await make_board_client()
+    await _login(bob, "马振翔")
+    top = await bob.post(
+        f"/api/board/posts/{first['id']}/replies", json={"body": "Bob 的观点"}
+    )
+    assert top.status_code == 200
+    top_reply = top.json()["reply"]
+    assert top_reply["parentId"] is None
+
+    alice_inbox = (await board_client.get("/api/notifications")).json()
+    assert alice_inbox["unreadCount"] == 1
+    top_notice = alice_inbox["notifications"][0]
+    assert top_notice["type"] == "board_reply"
+    assert top_notice["itemId"] is None
+    assert top_notice["commentId"] == top_reply["id"]
+    assert top_notice["fromNickname"] == "马振翔"
+    assert top_notice["metadata"] == {
+        "postId": first["id"],
+        "replyId": top_reply["id"],
+        "parentId": None,
+    }
+
+    # Replying directly to another user's reply targets that author and exposes
+    # authoritative parent/mention fields to every reader.
+    directed = await board_client.post(
+        f"/api/board/posts/{first['id']}/replies",
+        json={"body": "回复 Bob", "parentId": top_reply["id"]},
+    )
+    assert directed.status_code == 200
+    directed_reply = directed.json()["reply"]
+    assert directed_reply["parentId"] == top_reply["id"]
+    assert directed_reply["replyToNickname"] == "马振翔"
+
+    bob_inbox = (await bob.get("/api/notifications")).json()
+    assert bob_inbox["unreadCount"] == 1
+    directed_notice = bob_inbox["notifications"][0]
+    assert directed_notice["type"] == "board_reply"
+    assert directed_notice["commentId"] == directed_reply["id"]
+    assert directed_notice["metadata"] == {
+        "postId": first["id"],
+        "replyId": directed_reply["id"],
+        "parentId": top_reply["id"],
+    }
+
+    # A parent id from another thread is not silently accepted or reparented.
+    rejected = await bob.post(
+        f"/api/board/posts/{second['id']}/replies",
+        json={"body": "错误跨帖回复", "parentId": top_reply["id"]},
+    )
+    assert rejected.status_code == 400
+    assert rejected.json()["detail"] == "invalid parent board reply"
+    missing_parent = await bob.post(
+        f"/api/board/posts/{second['id']}/replies",
+        json={"body": "不存在的父回复", "parentId": 999_999},
+    )
+    assert missing_parent.status_code == 400
+    second_detail = await bob.get(f"/api/board/posts/{second['id']}")
+    assert second_detail.json()["post"]["replies"] == []
+
+    # Bob replying to Bob targets himself, so no second notification appears.
+    self_directed = await bob.post(
+        f"/api/board/posts/{first['id']}/replies",
+        json={"body": "Bob 自回", "parentId": top_reply["id"]},
+    )
+    assert self_directed.status_code == 200
+    assert (await bob.get("/api/notifications")).json()["unreadCount"] == 1
+
+
 async def test_board_payload_limits_aliases_and_title_fallback(
     board_client: httpx.AsyncClient,
 ):
