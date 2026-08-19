@@ -24,6 +24,7 @@ import { categoryOf, countCategories, type CategoryCount } from "@/lib/brief/cat
 import { useSignalRiver } from "@/lib/brief/useSignalRiver";
 import { useUser } from "@/lib/auth/user";
 import AmbientBackground from "@/components/ui/AmbientBackground";
+import LatestBoardPosts from "@/components/board/LatestBoardPosts";
 import Broadsheet from "@/components/brief/Broadsheet";
 import CategoryRail from "@/components/brief/CategoryRail";
 import CommandPalette, { type RiverView } from "@/components/brief/CommandPalette";
@@ -322,31 +323,33 @@ export default function Home() {
       />
 
       <main id="top" className="relative z-10 mx-auto w-full max-w-[1440px] px-4 pb-24 sm:px-7 xl:px-10">
+        {/* 学术头版仍是首页第一叙事；社区动态随后出现，并且独立于新闻空态。 */}
+        {!appIsEmpty && showBroadsheet && (
+          <Broadsheet
+            brief={brief}
+            briefLoading={briefLoading}
+            briefError={briefError ? queryErrorMessage(briefError) : null}
+            onRetryBrief={loadBrief}
+            picks={briefPicks}
+            personalizedFor={user?.nickname ?? null}
+            briefOpen={briefOpen}
+            onToggleBrief={() => setBriefOpen((value) => !value)}
+            leads={leads}
+            details={details}
+            expandedIds={expandedIds}
+            readIds={readIds}
+            onToggleSignal={toggleExpanded}
+            onOpenSignal={openSignal}
+          />
+        )}
+        {showBroadsheet && <LatestBoardPosts />}
+
         {appIsEmpty ? (
           <div className="py-20">
             <EmptyState />
           </div>
         ) : (
           <>
-            {showBroadsheet && (
-              <Broadsheet
-                brief={brief}
-                briefLoading={briefLoading}
-                briefError={briefError ? queryErrorMessage(briefError) : null}
-                onRetryBrief={loadBrief}
-                picks={briefPicks}
-                personalizedFor={user?.nickname ?? null}
-                briefOpen={briefOpen}
-                onToggleBrief={() => setBriefOpen((value) => !value)}
-                leads={leads}
-                details={details}
-                expandedIds={expandedIds}
-                readIds={readIds}
-                onToggleSignal={toggleExpanded}
-                onOpenSignal={openSignal}
-              />
-            )}
-
             {/* 上下两区之间唯一的一条粗墨线：往下就是长河。
                 没有头版（筛选/收藏视图）时不画，否则它会紧贴栏目导航变成一条多余的线。 */}
             {showBroadsheet && <div className="rule-heavy mt-1" aria-hidden="true" />}

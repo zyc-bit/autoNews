@@ -177,6 +177,45 @@ async def test_board_round_trip_uses_authenticated_author_and_plain_text(
     assert replies.json()["replies"] == listed_post["replies"]
 
 
+async def test_board_list_can_omit_reply_payloads_without_losing_reply_count(
+    board_client: httpx.AsyncClient,
+    monkeypatch,
+):
+    await _login(board_client, "贺泽宇")
+    post = (
+        await board_client.post("/api/board/posts", json={"body": "首页预览主题"})
+    ).json()["post"]
+    reply_body = "只应出现在默认完整响应里的回复正文"
+    reply = await board_client.post(
+        f"/api/board/posts/{post['id']}/replies", json={"body": reply_body}
+    )
+    assert reply.status_code == 200
+
+    # Omitting includeReplies keeps the historical response contract.
+    complete = await board_client.get("/api/board")
+    assert complete.status_code == 200
+    complete_post = complete.json()["posts"][0]
+    assert complete_post["replyCount"] == 1
+    assert [row["body"] for row in complete_post["replies"]] == [reply_body]
+
+    async def unexpected_reply_query(*_args, **_kwargs):
+        raise AssertionError("lightweight board listing queried full replies")
+
+    monkeypatch.setattr(
+        "autonews.web.webapi.localdb.list_board_replies_for_posts",
+        unexpected_reply_query,
+    )
+    lightweight = await board_client.get(
+        "/api/board", params={"includeReplies": "false"}
+    )
+    assert lightweight.status_code == 200
+    lightweight_post = lightweight.json()["posts"][0]
+    assert lightweight_post["id"] == post["id"]
+    assert lightweight_post["replyCount"] == 1
+    assert lightweight_post["replies"] == []
+    assert reply_body not in lightweight.text
+
+
 async def test_board_directed_replies_validate_parent_and_notify_target(
     board_client: httpx.AsyncClient,
     make_board_client,

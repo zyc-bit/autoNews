@@ -1423,8 +1423,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         limit: int = Query(
             default=BOARD_DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE
         ),
+        include_replies: bool = Query(default=True, alias="includeReplies"),
     ) -> dict:
-        """Public board listing with stable pagination and nested replies."""
+        """Public board listing with stable pagination and optional replies."""
 
         db_path = await ensure_db()
         normalized_sort = normalize_board_sort(sort)
@@ -1436,8 +1437,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             limit=limit + 1,
         )
         page = rows[:limit]
-        reply_map = await localdb.list_board_replies_for_posts(
-            db_path, [int(post["id"]) for post in page]
+        reply_map = (
+            await localdb.list_board_replies_for_posts(
+                db_path, [int(post["id"]) for post in page]
+            )
+            if include_replies
+            else {}
         )
         posts = [
             _board_post_payload(post, reply_map.get(int(post["id"]), []))

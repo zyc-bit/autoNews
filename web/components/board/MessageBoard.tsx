@@ -9,6 +9,7 @@ import * as api from "@/lib/api";
 import { relativeTime } from "@/lib/shared/format";
 import { useUser } from "@/lib/auth/user";
 import UserAvatar from "@/components/auth/UserAvatar";
+import PostComposer from "@/components/board/PostComposer";
 
 type BoardSort = "latest" | "popular";
 
@@ -652,8 +653,6 @@ export default function MessageBoard() {
   const sortRef = useRef<BoardSort>(sort);
   const currentUserIdRef = useRef<string | null>(normalizedUserId);
 
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set());
@@ -763,8 +762,6 @@ export default function MessageBoard() {
     deletingKeyRef.current = null;
     sharingRef.current.clear();
     replyDraftsRef.current = {};
-    setTitle("");
-    setBody("");
     setPosting(false);
     setLoading(false);
     setLoadingMore(false);
@@ -979,16 +976,19 @@ export default function MessageBoard() {
     };
   }, [activateDeepLink, loading]);
 
-  const submitPost = async () => {
+  const submitPost = async (
+    title: string,
+    body: string,
+  ): Promise<{ id: number; label: string } | null> => {
     const trimmedBody = body.trim();
     const trimmedTitle = title.trim();
     // 后端允许标题-only 的短消息；提交时把标题作为正文回退，避免给 API
     // 发送空 body，同时仍保留「标题」字段用于列表层级。
     const message = trimmedBody || trimmedTitle;
-    if (!message || postingRef.current) return;
+    if (!message || postingRef.current) return null;
     if (!user) {
       requestLogin();
-      return;
+      return null;
     }
     const accountId = String(user.id);
     const epoch = mutationEpoch.current;
@@ -997,13 +997,11 @@ export default function MessageBoard() {
     setPostError(null);
     try {
       const result = await api.createBoardPost(trimmedTitle || null, message);
-      if (!mutationIsCurrent(epoch, accountId)) return;
+      if (!mutationIsCurrent(epoch, accountId)) return null;
       invalidateBoardReads();
       const created = normalizePost(result.post);
       setPosts((previous) => [created, ...previous.filter((post) => post.id !== created.id)]);
       setTotal((value) => value + 1);
-      setTitle("");
-      setBody("");
       setLiveMessage(`帖子“${created.title ?? created.body.slice(0, 24)}”已发布，编号 ${created.id}`);
       setExpandedIds((previous) => {
         const next = new Set(previous);
@@ -1014,14 +1012,19 @@ export default function MessageBoard() {
       // 确保成功反馈不会马上被热门榜的服务端校正覆盖掉。
       if (sortRef.current === "popular") setSort("latest");
       else setRetry((value) => value + 1);
+      return {
+        id: created.id,
+        label: (created.title ?? created.body).replace(/\s+/g, " ").slice(0, 24),
+      };
     } catch (cause) {
-      if (!mutationIsCurrent(epoch, accountId)) return;
+      if (!mutationIsCurrent(epoch, accountId)) return null;
       if (api.isApiError(cause, 401)) {
         requestLogin();
         setPostError("登录已失效，请重新登录后再试");
       } else {
         setPostError(api.isApiError(cause) ? cause.message : "发布失败，请稍后重试");
       }
+      return null;
     } finally {
       if (mutationIsCurrent(epoch, accountId)) {
         postingRef.current = false;
@@ -1456,7 +1459,7 @@ export default function MessageBoard() {
           <section
             id="compose"
             ref={composeRef}
-            className="rounded-pop border border-line bg-surface/90 p-4 shadow-card backdrop-blur-sm sm:p-5"
+            className="scroll-mt-28 rounded-pop border border-line bg-surface/90 p-4 shadow-card backdrop-blur-sm sm:p-5"
           >
             <div className="flex items-start gap-3">
               {identityChanging ? (
@@ -1470,85 +1473,51 @@ export default function MessageBoard() {
                   badgeClassName="bg-surface-2 text-sm font-semibold text-ink-3 ring-1 ring-line-2"
                 />
               )}
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div>
-                    <p className="font-data text-[10px] uppercase tracking-[0.25em] text-brand/75">
-                      Write a post
-                    </p>
-                    <h2 className="mt-1 text-[15px] font-semibold text-ink">写一篇帖子</h2>
-                  </div>
-                  {!user && !identityChanging && (
-                    <button
-                      type="button"
-                      onClick={requestLogin}
-                      className={`rounded-chip border border-brand/35 bg-brand-soft/65 px-3 py-1.5 text-xs font-medium text-brand-ink transition-all duration-[180ms] hover:border-brand/60 hover:glow-brand ${FOCUS_RING}`}
-                    >
-                      登录后发帖
-                    </button>
-                  )}
+              <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <p className="font-data text-[10px] uppercase tracking-[0.25em] text-brand/75">
+                    Write a post
+                  </p>
+                  <h2 className="mt-1 text-[15px] font-semibold text-ink">写一篇帖子</h2>
                 </div>
-                {identityChanging ? (
-                  <div
-                    className="mt-3 h-24 animate-shimmer rounded-card bg-surface-2/70"
-                    aria-label="正在确认登录状态"
-                  />
-                ) : user ? (
-                  <form
-                    className="mt-3"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      void submitPost();
-                    }}
-                  >
-                    <input
-                      ref={titleInputRef}
-                      value={title}
-                      onChange={(event) => setTitle(event.target.value)}
-                      maxLength={120}
-                      disabled={posting}
-                      placeholder="标题（可选）"
-                      aria-label="讨论标题"
-                      className="w-full rounded-card border border-line bg-surface-2/45 px-3 py-2 text-sm font-medium text-ink outline-none transition-colors duration-[180ms] placeholder:font-normal placeholder:text-ink-3 focus:border-brand/50 focus-visible:ring-2 focus-visible:ring-brand/50 disabled:cursor-wait disabled:opacity-60"
-                    />
-                    <textarea
-                      value={body}
-                      onChange={(event) => setBody(event.target.value)}
-                      rows={3}
-                      maxLength={2000}
-                      disabled={posting}
-                      placeholder={`以「${user.nickname}」的身份说点什么…`}
-                      aria-label="讨论正文"
-                      className="mt-2 w-full resize-y rounded-card border border-line bg-surface px-3 py-2.5 text-sm leading-relaxed text-ink outline-none transition-colors duration-[180ms] placeholder:text-ink-3 focus:border-brand/50 focus-visible:ring-2 focus-visible:ring-brand/50 disabled:cursor-wait disabled:opacity-60"
-                    />
-                    {postError && <p role="alert" className="mt-1.5 text-xs text-danger">{postError}</p>}
-                    <div className="mt-2 flex items-center justify-between gap-3">
-                      <span className="text-[11px] text-ink-3">保持友善，分享可验证的线索</span>
-                      <div className="flex items-center gap-3">
-                        <span className="font-data text-[10px] tabular-nums text-ink-3">{body.length}/2000</span>
-                        <button
-                          type="submit"
-                          disabled={posting || (!body.trim() && !title.trim())}
-                          className={`rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-canvas transition-all duration-[180ms] hover:bg-brand-ink hover:glow-brand disabled:cursor-not-allowed disabled:opacity-45 ${FOCUS_RING}`}
-                        >
-                          {posting ? "发布中…" : "发帖"}
-                        </button>
-                      </div>
-                    </div>
-                  </form>
-                ) : (
+                {!user && !identityChanging && (
                   <button
-                    ref={guestCtaRef}
                     type="button"
                     onClick={requestLogin}
-                    className={`mt-3 flex min-h-16 w-full items-center justify-between rounded-card border border-dashed border-line-2/80 bg-surface-2/35 px-3.5 text-left text-sm text-ink-3 transition-colors duration-[180ms] hover:border-brand/50 hover:bg-brand-soft/30 hover:text-brand-ink ${FOCUS_RING}`}
+                    className={`rounded-chip border border-brand/35 bg-brand-soft/65 px-3 py-1.5 text-xs font-medium text-brand-ink transition-all duration-[180ms] hover:border-brand/60 hover:glow-brand ${FOCUS_RING}`}
                   >
-                    <span>登录后就可以发帖，和大家交流。</span>
-                    <span aria-hidden="true" className="text-lg text-brand-ink">→</span>
+                    登录后发帖
                   </button>
                 )}
               </div>
             </div>
+            {identityChanging ? (
+              <div
+                className="mt-3 h-32 animate-shimmer rounded-card bg-surface-2/70"
+                aria-label="正在确认登录状态"
+              />
+            ) : user ? (
+              <PostComposer
+                key={user.id}
+                userId={user.id}
+                nickname={user.nickname}
+                posting={posting}
+                error={postError}
+                titleInputRef={titleInputRef}
+                onDraftChange={() => setPostError(null)}
+                onSubmit={submitPost}
+              />
+            ) : (
+              <button
+                ref={guestCtaRef}
+                type="button"
+                onClick={requestLogin}
+                className={`mt-3 flex min-h-16 w-full items-center justify-between rounded-card border border-dashed border-line-2/80 bg-surface-2/35 px-3.5 text-left text-sm text-ink-3 transition-colors duration-[180ms] hover:border-brand/50 hover:bg-brand-soft/30 hover:text-brand-ink ${FOCUS_RING}`}
+              >
+                <span>登录后就可以发帖，和大家交流。</span>
+                <span aria-hidden="true" className="text-lg text-brand-ink">→</span>
+              </button>
+            )}
           </section>
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3">

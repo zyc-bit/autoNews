@@ -24,7 +24,12 @@ export function isApiError(error: unknown, status?: number): error is ApiError {
 }
 
 /** 内部请求原语。导出仅供 admin/adminApi.ts 复用（共享 ApiError 与同源凭据语义）。 */
-export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, {
@@ -35,6 +40,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
       cache: method === "GET" ? "no-store" : undefined,
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: options?.signal,
     });
   } catch (cause) {
     throw new ApiError(0, "无法连接后端服务", { cause });
@@ -482,6 +488,10 @@ export function listBoardPosts(options?: {
   sort?: "latest" | "popular";
   cursor?: string | null;
   limit?: number;
+  /** 首页摘要无需下载每个主题的完整回复正文。默认 true，保留留言板行为。 */
+  includeReplies?: boolean;
+  /** 允许低频轮询在组件卸载或超时时取消请求。 */
+  signal?: AbortSignal;
 }): Promise<{
   posts: ApiBoardPost[];
   total: number;
@@ -491,8 +501,16 @@ export function listBoardPosts(options?: {
   if (options?.sort) params.set("sort", options.sort);
   if (options?.cursor) params.set("cursor", options.cursor);
   if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  if (options?.includeReplies !== undefined) {
+    params.set("includeReplies", String(options.includeReplies));
+  }
   const query = params.toString();
-  return request("GET", `/api/board${query ? `?${query}` : ""}`);
+  return request(
+    "GET",
+    `/api/board${query ? `?${query}` : ""}`,
+    undefined,
+    { signal: options?.signal },
+  );
 }
 
 /** 发布留言板主题。需登录。title 可留空，正文由服务端做长度/安全校验。 */
