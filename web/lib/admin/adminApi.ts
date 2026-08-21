@@ -364,6 +364,41 @@ export type AdminUserDetail = {
   }[];
 };
 
+// ---------- 社区帖子 ----------
+
+export type AdminBoardSort = "latest" | "popular";
+
+/** 管理列表里的作者快照；昵称与头像版本随帖子一起返回，避免额外查询用户列表。 */
+export type AdminBoardAuthor = {
+  id: number | null;
+  nickname: string | null;
+  avatarVersion: string | null;
+};
+
+/**
+ * 社区帖子管理列表项。管理员列表刻意不携带回复正文，删除确认只需要回复总数；
+ * 完整讨论仍从公开的帖子详情页查看。
+ */
+export type AdminBoardPost = {
+  id: number;
+  title: string | null;
+  body: string;
+  userId: number;
+  nickname: string;
+  avatarVersion: string | null;
+  createdAt: string;
+  updatedAt: string;
+  replyCount: number;
+  author: AdminBoardAuthor;
+  replies: [];
+};
+
+export type AdminBoardPostPage = {
+  posts: AdminBoardPost[];
+  total: number;
+  nextCursor: string | null;
+};
+
 // ---------- 全员消息 ----------
 
 /** 管理员群发完成后的摘要。recipientCount 是发送时实际写入的用户数。 */
@@ -424,6 +459,27 @@ export function rejectAdminRegistrationRequest(
   requestId: number,
 ): Promise<{ ok: boolean; registrationRequest: AdminRegistrationRequest }> {
   return request("POST", `/api/admin/registration-requests/${requestId}/reject`);
+}
+
+/** 管理员社区帖子列表；cursor 是后端签发的不透明游标，前端只负责原样回传。 */
+export function listAdminBoardPosts(options?: {
+  sort?: AdminBoardSort;
+  cursor?: string | null;
+  limit?: number;
+  signal?: AbortSignal;
+}): Promise<AdminBoardPostPage> {
+  const params = new URLSearchParams();
+  params.set("sort", options?.sort ?? "latest");
+  params.set("limit", String(options?.limit ?? 20));
+  if (options?.cursor) params.set("cursor", options.cursor);
+  return request("GET", `/api/admin/board/posts?${params.toString()}`, undefined, {
+    signal: options?.signal,
+  });
+}
+
+/** 管理员可删除任意成员的主题；服务端会同时清理该主题下的全部回复。 */
+export function deleteAdminBoardPost(postId: number): Promise<{ ok: boolean }> {
+  return request("DELETE", `/api/admin/board/posts/${encodeURIComponent(String(postId))}`);
 }
 
 /** 向当前所有用户的站内信箱投递一条管理员消息。 */

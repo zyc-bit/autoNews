@@ -9,7 +9,7 @@
 //
 // 版式是「铺满宽屏的三栏」，不是居中的单列：
 //   左栏（常驻）= 告警中心 + 系统健康  →「有没有出问题」
-//   中栏（按 tab 切换）= 概览/管线/用户/信源/消息/配置  →「细节」
+//   中栏（按 tab 切换）= 概览/管线/用户/信源/社区帖子/消息/配置  →「细节」
 //   右栏（常驻）= 评论流 + 待处理请求 + 互动排行  →「现在有人在用吗」
 // 两侧栏在 tab 之间不重渲内容，所以切分区时上下文不丢；宽表全部留在中栏，
 // 那里才有横向空间。
@@ -38,6 +38,7 @@ import AmbientBackground from "@/components/ui/AmbientBackground";
 import DataError from "@/components/ui/DataError";
 import ThemeToggle from "@/components/ui/ThemeToggle";
 import AlertRail from "@/components/admin/AlertRail";
+import BoardTab from "@/components/admin/BoardTab";
 import ConfigTab from "@/components/admin/ConfigTab";
 import LiveRail from "@/components/admin/LiveRail";
 import MessagesTab from "@/components/admin/MessagesTab";
@@ -258,6 +259,16 @@ export default function AdminPage() {
     setTab(next);
     closeDetail();
     window.history.replaceState(null, "", `#${next}`);
+  }, [closeDetail]);
+
+  const lockAdmin = useCallback(() => {
+    closeDetail();
+    setGate("locked");
+  }, [closeDetail]);
+
+  const disableAdmin = useCallback(() => {
+    closeDetail();
+    setGate("disabled");
   }, [closeDetail]);
 
   const alerts = useMemo(
@@ -501,6 +512,14 @@ export default function AdminPage() {
                           sourceHealth={overview.sourceHealth}
                           runs={overview.runs}
                           canonicalSources={overview.totals.canonicalSources}
+                        />
+                      ) : null}
+                      {tab === "board" ? (
+                        <BoardTab
+                          refreshKey={loadedAt}
+                          onSelectUser={(id) => void openUser(id)}
+                          onUnauthorized={lockAdmin}
+                          onDisabled={disableAdmin}
                         />
                       ) : null}
                       {tab === "messages" ? (

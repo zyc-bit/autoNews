@@ -11,6 +11,7 @@ export const ADMIN_TABS = [
   { key: "pipeline", label: "管线" },
   { key: "users", label: "用户" },
   { key: "sources", label: "信源" },
+  { key: "board", label: "社区帖子" },
   { key: "messages", label: "消息" },
   { key: "config", label: "配置" },
 ] as const;

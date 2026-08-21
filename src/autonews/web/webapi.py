@@ -1718,7 +1718,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         return {"ok": True, "avatarVersion": None}
 
     # ------------------------------------------------------------------
-    # Admin dashboard (monitoring plus user deletion; other views are read-only)
+    # Admin dashboard (monitoring plus explicitly scoped moderation writes)
     # ------------------------------------------------------------------
 
     def require_admin_enabled() -> str:
@@ -1801,6 +1801,75 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         return await admin.build_user_list(
             db_path, analytics_timezone=app.state.settings.analytics_timezone
         )
+
+    @app.get("/api/admin/board/posts")
+    async def admin_board_posts(request: Request) -> dict:
+        """List discussion posts for moderation without loading reply bodies."""
+
+        # Parse only after authentication so malformed query strings cannot
+        # reveal whether a deployment has the otherwise hidden admin panel.
+        await require_admin(request)
+        raw_sort = request.query_params.get("sort", "latest")
+        raw_cursor = request.query_params.get("cursor")
+        raw_limit = request.query_params.get("limit", str(BOARD_DEFAULT_PAGE_SIZE))
+        if len(raw_sort) > 32:
+            raise HTTPException(status_code=400, detail="invalid board sort")
+        if raw_cursor is not None and len(raw_cursor) > 512:
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        if len(raw_limit) > 2 or not re.fullmatch(r"[1-9]\d*", raw_limit):
+            raise HTTPException(status_code=400, detail="invalid limit")
+        limit = int(raw_limit)
+        if limit > MAX_PAGE_SIZE:
+            raise HTTPException(status_code=400, detail="invalid limit")
+
+        db_path = await ensure_db()
+        normalized_sort = normalize_board_sort(raw_sort)
+        after = decode_board_cursor(raw_cursor, normalized_sort)
+        rows, total = await localdb.list_board_posts(
+            db_path,
+            sort=normalized_sort,
+            after=after,
+            limit=limit + 1,
+        )
+        page = rows[:limit]
+        next_cursor = None
+        if len(rows) > limit and page:
+            last = page[-1]
+            order_key = (
+                int(last.get("reply_count") or 0)
+                if normalized_sort == "popular"
+                else int(last["id"])
+            )
+            next_cursor = _encode_cursor(
+                {"b": [normalized_sort, order_key, int(last["id"])]}
+            )
+        return {
+            "posts": [_board_post_payload(post) for post in page],
+            "total": total,
+            "nextCursor": next_cursor,
+        }
+
+    @app.delete("/api/admin/board/posts/{post_id}")
+    async def admin_delete_board_post(post_id: str, request: Request) -> dict:
+        """Delete any discussion thread while preserving its author's account."""
+
+        await require_admin(request)
+        if not re.fullmatch(r"[1-9]\d{0,18}", post_id):
+            raise HTTPException(status_code=400, detail="invalid board post id")
+        post_id_value = int(post_id)
+        if post_id_value > 2**63 - 1:
+            raise HTTPException(status_code=400, detail="invalid board post id")
+        db_path = await ensure_db()
+        post = await localdb.get_board_post(db_path, post_id_value)
+        if post is None:
+            raise HTTPException(status_code=404, detail="board post not found")
+        author_id = int(post["user_id"])
+        if not await localdb.delete_board_post(db_path, post_id_value, author_id):
+            raise HTTPException(status_code=404, detail="board post not found")
+        logger.info(
+            "admin deleted board post id=%s author_id=%s", post_id_value, author_id
+        )
+        return {"ok": True}
 
     @app.put("/api/admin/site-notice")
     async def admin_update_site_notice(request: Request) -> dict:

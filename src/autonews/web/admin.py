@@ -2,8 +2,9 @@
 
 The panel (``/admin``) is an operator view over the same SQLite business
 database that backs the public site. Its management writes are registration
-review and permanent user deletion; monitoring, configuration, and
-source-request views remain read-only. The panel is **disabled unless**
+review, announcements, avatar/user moderation, and permanent discussion-thread
+deletion; monitoring, configuration, and source-request views remain read-only.
+The panel is **disabled unless**
 ``AUTO_NEWS_ADMIN_TOKEN`` is set in the project root ``.env``. When the token
 is unset, ``webapi`` answers every ``/api/admin/*`` path with 404 so the
 feature's existence is not observable.

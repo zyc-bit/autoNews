@@ -63,9 +63,9 @@ class AppSettings(BaseSettings):
     # 本地业务库（网页/API 数据底座）：与用户反馈、画像、评论等同库。
     local_web_db_path: Path = Field(default=Path(".runtime/autonews_web.sqlite3"))
     web_static_dir: Path = Field(default=Path("web/out"))
-    # 管理员监控与用户管理面板（/admin）的口令。写操作限于全员公告、
-    # 注册审核与删除用户；其余运维与配置视图只读。为 None 时所有
-    # /api/admin/* 返回 404。
+    # 管理员监控与内容/用户管理面板（/admin）的口令。写操作限于公告、
+    # 注册审核、头像/用户处置与社区帖子删除；其余运维与配置视图只读。
+    # 为 None 时所有 /api/admin/* 返回 404。
     admin_token: str | None = None
     # 每日追加到报告末尾的探索位条数（0 关闭）。
     web_explore_slots: int = Field(default=2, ge=0, le=20)
