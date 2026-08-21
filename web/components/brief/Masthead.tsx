@@ -12,6 +12,24 @@ import NotificationCenter from "../auth/NotificationCenter";
 import ThemeToggle from "../ui/ThemeToggle";
 import UserMenu from "../auth/UserMenu";
 
+const WORLD_MODEL_TOPIC = TOPICS.find((topic) => topic.id === "world_model");
+const OTHER_TOPICS = TOPICS.filter((topic) => topic.id !== "world_model");
+
+function HotFlame() {
+  return (
+    <span className="inline-flex shrink-0 text-gold" title="当前热门">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className="size-4">
+        <path
+          fillRule="evenodd"
+          d="M12.963 2.286a.75.75 0 0 0-1.071-.136 9.742 9.742 0 0 0-3.539 6.177 7.547 7.547 0 0 1-1.705-1.893.75.75 0 0 0-1.152-.082A9 9 0 1 0 15.68 4.534a7.46 7.46 0 0 1-2.717-2.248ZM15.75 14.25a3.75 3.75 0 1 1-7.313-1.172c.628.465 1.35.81 2.133 1a5.99 5.99 0 0 1 1.925-3.545 3.75 3.75 0 0 1 3.255 3.717Z"
+          clipRule="evenodd"
+        />
+      </svg>
+      <span className="sr-only">当前热门</span>
+    </span>
+  );
+}
+
 export default function Masthead({
   reportDate,
   topicId,
@@ -31,6 +49,8 @@ export default function Masthead({
   const reduceMotion = useReducedMotion();
   const { scrollYProgress } = useScroll();
   const progress = useSpring(scrollYProgress, { stiffness: 180, damping: 32, restDelta: 0.001 });
+  const activeOtherTopic = OTHER_TOPICS.find((topic) => topic.id === topicId);
+  const otherTopicActive = Boolean(activeOtherTopic);
 
   const navItemClass = (active: boolean) =>
     `relative shrink-0 whitespace-nowrap px-4 py-2.5 text-[17px] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brand ${
@@ -82,9 +102,8 @@ export default function Masthead({
         </div>
       </div>
 
-      {/* 栏目导航：窄屏可横向滑动，滚动条隐藏（左右两端有渐隐遮罩提示还有内容）。
-          发帖入口不是一个「领域」，所以它固定在滚动区之外的右侧——栏目再多也挤不掉它，
-          辉光也不会被滚动容器的裁剪吃掉。 */}
+      {/* 栏目导航：世界模型作为热门领域常驻，其余领域收进原生下拉框；下拉框在窄屏
+          横向滚动时也不会裁剪选项。发帖入口不是一个「领域」，所以固定在滚动区之外。 */}
       <nav aria-label="领域与社区导航" className="relative border-t border-line/70">
         <div className="mx-auto flex max-w-[1440px] items-stretch gap-1 px-2 sm:px-5 xl:px-8">
           <div className="flex min-w-0 flex-1 items-stretch overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -96,18 +115,63 @@ export default function Masthead({
               全部
               {topicId === null && !starredActive && underline}
             </button>
-            {TOPICS.map((topic) => (
+
+            {WORLD_MODEL_TOPIC ? (
               <button
-                key={topic.id}
                 type="button"
-                onClick={() => onTopicChange(topicId === topic.id ? null : topic.id)}
-                aria-pressed={topicId === topic.id}
-                className={navItemClass(topicId === topic.id)}
+                onClick={() =>
+                  onTopicChange(topicId === WORLD_MODEL_TOPIC.id ? null : WORLD_MODEL_TOPIC.id)
+                }
+                aria-pressed={topicId === WORLD_MODEL_TOPIC.id}
+                className={navItemClass(topicId === WORLD_MODEL_TOPIC.id)}
               >
-                {topic.label}
-                {topicId === topic.id && underline}
+                <span className="inline-flex items-center gap-1">
+                  {WORLD_MODEL_TOPIC.label}
+                  <HotFlame />
+                </span>
+                {topicId === WORLD_MODEL_TOPIC.id && underline}
               </button>
-            ))}
+            ) : null}
+
+            <div
+              className={`relative shrink-0 whitespace-nowrap px-4 py-2.5 text-[17px] transition-colors duration-150 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-[-2px] has-[:focus-visible]:outline-brand ${
+                otherTopicActive
+                  ? "font-semibold text-brand-ink"
+                  : "text-ink-2 hover:text-ink"
+              }`}
+            >
+              <span aria-hidden="true" className="inline-flex items-center gap-2">
+                {activeOtherTopic?.label ?? "其他板块"}
+                <svg viewBox="0 0 20 20" fill="currentColor" className="size-4 text-ink-3">
+                  <path
+                    fillRule="evenodd"
+                    d="M5.22 7.22a.75.75 0 0 1 1.06 0L10 10.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 8.28a.75.75 0 0 1 0-1.06Z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+              </span>
+              <select
+                aria-label="选择其他板块"
+                value={otherTopicActive ? (topicId ?? "") : ""}
+                onChange={(event) => onTopicChange(event.currentTarget.value || null)}
+                className="absolute inset-0 size-full cursor-pointer opacity-0"
+              >
+                <option value="">全部板块</option>
+                {OTHER_TOPICS.map((topic) => (
+                  <option key={topic.id} value={topic.id}>
+                    {topic.label}
+                  </option>
+                ))}
+              </select>
+              {otherTopicActive && underline}
+            </div>
+
+            <a
+              href="https://pta.pjlab.org.cn:21443/"
+              className={navItemClass(false)}
+            >
+              pjlab内部工作
+            </a>
           </div>
 
           <span aria-hidden="true" className="my-2 w-px shrink-0 bg-line-2/80" />
