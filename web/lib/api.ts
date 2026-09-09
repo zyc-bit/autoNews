@@ -8,6 +8,35 @@
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE ?? "").replace(/\/+$/, "");
 
+/** Browser event emitted when an ordinary user-authenticated request returns
+ * 401. The auth provider listens and replaces the page with its mandatory
+ * login gate; admin/session probes and the initial /api/me check are excluded
+ * because they have independent/expected authentication semantics. */
+export const USER_AUTH_REQUIRED_EVENT = "autonews:user-auth-required";
+
+function requestPath(path: string): string {
+  try {
+    return new URL(path, "http://autonews.invalid").pathname;
+  } catch {
+    return path.split(/[?#]/, 1)[0];
+  }
+}
+
+function notifyUserAuthRequired(path: string): void {
+  if (typeof window === "undefined") return;
+  const pathname = requestPath(path);
+  if (
+    pathname === "/api/me" ||
+    pathname === "/api/users" ||
+    pathname === "/api/analytics/page-view" ||
+    pathname === "/api/admin/session" ||
+    pathname.startsWith("/api/admin/")
+  ) {
+    return;
+  }
+  window.dispatchEvent(new Event(USER_AUTH_REQUIRED_EVENT));
+}
+
 /** HTTP 层错误：status=0 表示网络层失败（请求根本没发出去/无响应）。 */
 export class ApiError extends Error {
   readonly status: number;
@@ -46,6 +75,7 @@ export async function request<T>(
     throw new ApiError(0, "无法连接后端服务", { cause });
   }
   if (!res.ok) {
+    if (res.status === 401) notifyUserAuthRequired(path);
     // FastAPI 的错误体一般是 {detail: string}；取不到就用状态码兜底。
     let detail = "";
     try {
@@ -425,6 +455,7 @@ async function trackEvent(
   }
 
   if (!res.ok) {
+    if (res.status === 401) notifyUserAuthRequired(path);
     let detail = "";
     try {
       const data: unknown = await res.json();

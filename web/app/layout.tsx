@@ -47,15 +47,15 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       </head>
       <body className="font-sans antialiased bg-canvas text-ink">
         <MotionProvider>
-          <SiteNoticeGate>
-            <UserProvider>
-              <PageViewTracker />
+          <UserProvider>
+            <PageViewTracker />
+            <SiteNoticeGate>
               {children}
-            </UserProvider>
-            {/* 面向读者的右下角助手浮标（占位版，见组件注释）。
-                组件自己按路由决定是否出现——/admin 运维台不显示。 */}
-            <AskAssistant />
-          </SiteNoticeGate>
+              {/* 面向读者的右下角助手浮标（占位版，见组件注释）。
+                  组件自己按路由决定是否出现——/admin 运维台不显示。 */}
+              <AskAssistant />
+            </SiteNoticeGate>
+          </UserProvider>
         </MotionProvider>
       </body>
     </html>

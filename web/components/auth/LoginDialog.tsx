@@ -16,6 +16,7 @@ export default function LoginDialog({
   open,
   onClose,
   onLogin,
+  mandatory = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -24,6 +25,8 @@ export default function LoginDialog({
     password: string,
     passwordConfirmation?: string,
   ) => Promise<ApiLoginResponse>;
+  /** When true, the dialog cannot be dismissed until authentication succeeds. */
+  mandatory?: boolean;
 }) {
   const [nickname, setNickname] = useState("");
   const [password, setPassword] = useState("");
@@ -57,11 +60,11 @@ export default function LoginDialog({
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !mandatory) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [mandatory, open, onClose]);
 
   const passwordLengthError = (value: string): string | null => {
     if (value.length < MIN_PASSWORD_LEN || value.length > MAX_PASSWORD_LEN) {
@@ -142,7 +145,9 @@ export default function LoginDialog({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.2 }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-canvas/70 p-4 backdrop-blur-md"
-          onClick={onClose}
+          onClick={() => {
+            if (!mandatory) onClose();
+          }}
           role="presentation"
         >
           <motion.div
@@ -173,11 +178,11 @@ export default function LoginDialog({
                   <div className="mt-5 flex justify-end">
                     <button
                       type="button"
-                      onClick={onClose}
+                      onClick={mandatory ? restart : onClose}
                       autoFocus
                       className="rounded-lg bg-brand px-4 py-1.5 text-sm font-medium text-canvas transition-all duration-[180ms] hover:bg-brand-ink hover:glow-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
                     >
-                      知道了
+                      {mandatory ? "返回登录" : "知道了"}
                     </button>
                   </div>
                 </div>
@@ -188,7 +193,9 @@ export default function LoginDialog({
                   </h2>
                   <p className="mt-1.5 text-xs leading-relaxed text-ink-3">
                     {setupName === null
-                      ? "输入姓名和密码。尚未设置密码的原有账号，会在下一步请你确认并启用密码。"
+                      ? mandatory
+                        ? "请先登录后查看网站内容。输入姓名和密码；尚未设置密码的原有账号，会在下一步请你确认并启用密码。"
+                        : "输入姓名和密码。尚未设置密码的原有账号，会在下一步请你确认并启用密码。"
                       : `请再次输入密码。确认后，“${setupName}”将启用密码登录，原有免密会话会失效。`}
                   </p>
                   <form
@@ -242,13 +249,23 @@ export default function LoginDialog({
                       </p>
                     )}
                     <div className="mt-5 flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={setupName === null ? onClose : restart}
-                        className="rounded-lg bg-surface-2 px-3.5 py-1.5 text-sm text-ink-2 transition-colors duration-[180ms] hover:bg-line hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-                      >
-                        {setupName === null ? "取消" : "返回"}
-                      </button>
+                      {!mandatory ? (
+                        <button
+                          type="button"
+                          onClick={setupName === null ? onClose : restart}
+                          className="rounded-lg bg-surface-2 px-3.5 py-1.5 text-sm text-ink-2 transition-colors duration-[180ms] hover:bg-line hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                        >
+                          {setupName === null ? "取消" : "返回"}
+                        </button>
+                      ) : setupName !== null ? (
+                        <button
+                          type="button"
+                          onClick={restart}
+                          className="rounded-lg bg-surface-2 px-3.5 py-1.5 text-sm text-ink-2 transition-colors duration-[180ms] hover:bg-line hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                        >
+                          返回
+                        </button>
+                      ) : null}
                       <button
                         type="submit"
                         disabled={submitting}

@@ -3,8 +3,8 @@
 // 用户身份 + 反馈状态的全局 context（在 app/layout.tsx 挂一次，所有页面共享）。
 // 职责：
 //   1. 身份：首渲染调 /api/me 判定登录态；login() 走 POST /api/users 密码认证。
-//   2. 登录引导：任何需要登录的操作（反馈/收藏/评论）在未登录时调 requestLogin()
-//      弹出昵称输入框，由 Provider 统一渲染 <LoginDialog>。
+//   2. 登录门控：读者页面在 /api/me 完成且确认有身份前不挂载；未登录时由
+//      Provider 统一渲染不可关闭的 <LoginDialog>。需要登录的操作仍可调用 requestLogin()。
 //   3. 收藏：登录后从 GET /api/favorites 加载为 Set，toggle 乐观更新、失败回滚；
 //      首次登录时把旧 localStorage 收藏（autonews.starred.v1）一次性合并上传。
 //   4. 👍/👎：按 itemId 维护覆盖层（服务端返回的计数为展示起点，用户操作乐观叠加，
@@ -20,6 +20,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { usePathname } from "next/navigation";
 import * as api from "../api";
 import LoginDialog from "@/components/auth/LoginDialog";
 import type { FeedbackSignal } from "../brief/types";
@@ -84,7 +85,29 @@ function readLegacyStarred(): string[] {
   }
 }
 
+/** The admin console has an independent shared-token gate. Keep it reachable
+ * without an ordinary user session so operators can perform password recovery
+ * for legacy administrator accounts. Reader-facing routes remain fail-closed. */
+function isAdminRoute(pathname: string | null): boolean {
+  return pathname === "/admin" || pathname?.startsWith("/admin/") === true;
+}
+
+function AuthLoadingScreen() {
+  return (
+    <main
+      className="flex min-h-screen items-center justify-center bg-canvas px-4 text-sm text-ink-3"
+      role="status"
+      aria-live="polite"
+    >
+      <span aria-hidden="true" className="mr-2.5 size-2 animate-blink rounded-full bg-brand" />
+      正在验证登录状态…
+    </main>
+  );
+}
+
 export function UserProvider({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  const adminRoute = isAdminRoute(pathname);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -93,6 +116,24 @@ export function UserProvider({ children }: { children: ReactNode }) {
   const [feedbackOverlay, setFeedbackOverlay] = useState<Map<string, FeedbackState>>(new Map());
   // 防止旧身份的 /api/me 响应覆盖新登录态（切换账号时序保护）。
   const authEpoch = useRef(0);
+
+  // The API layer broadcasts ordinary-session 401s (excluding the expected
+  // /api/me probe, login, and independent admin endpoints). Invalidate every
+  // identity-scoped cache before opening the mandatory gate so an expired
+  // cookie can never leave the current page usable behind a login prompt.
+  useEffect(() => {
+    const handleSessionExpired = () => {
+      authEpoch.current += 1;
+      setUser(null);
+      setFavorites(new Set());
+      setFavoritesLoaded(false);
+      setFeedbackOverlay(new Map());
+      setLoginOpen(true);
+    };
+    window.addEventListener(api.USER_AUTH_REQUIRED_EVENT, handleSessionExpired);
+    return () =>
+      window.removeEventListener(api.USER_AUTH_REQUIRED_EVENT, handleSessionExpired);
+  }, []);
 
   const refreshFavorites = useCallback(async (epoch: number) => {
     try {
@@ -117,7 +158,7 @@ export function UserProvider({ children }: { children: ReactNode }) {
         void refreshFavorites(epoch);
       })
       .catch(() => {
-        // 401 = 未登录；其他错误也按游客降级，不阻塞内容浏览
+        // 401 或网络异常都保持未登录态；内容门控会在核验结束后停在登录界面。
       })
       .finally(() => {
         if (epoch === authEpoch.current) setAuthLoading(false);
@@ -157,6 +198,12 @@ export function UserProvider({ children }: { children: ReactNode }) {
   );
 
   const requestLogin = useCallback(() => setLoginOpen(true), []);
+
+  // A reader login dialog must not remain over the independently gated admin
+  // console when navigation happens before the reader finishes signing in.
+  useEffect(() => {
+    if (adminRoute) setLoginOpen(false);
+  }, [adminRoute]);
 
   // 不重新拉 /api/me：上传/删除的响应已带权威版本号，省一个往返。
   const applyAvatarVersion = useCallback(
@@ -319,11 +366,18 @@ export function UserProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  // Do not mount reader-facing page content while identity is unresolved or
+  // absent. /admin is intentionally exempt because it has its own gate and
+  // must remain usable with the shared recovery token alone.
+  const contentAllowed = adminRoute || (!authLoading && user !== null);
+  const mandatoryLogin = !adminRoute && !authLoading && user === null;
+
   return (
     <UserContext.Provider value={value}>
-      {children}
+      {contentAllowed ? children : <AuthLoadingScreen />}
       <LoginDialog
-        open={loginOpen}
+        open={mandatoryLogin || (!adminRoute && !authLoading && loginOpen)}
+        mandatory={mandatoryLogin}
         onClose={() => setLoginOpen(false)}
         onLogin={login}
       />
